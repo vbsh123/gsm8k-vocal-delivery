@@ -5,9 +5,10 @@ model="${1:-}"
 case "$model" in
   audio) label=kimi-ifbench-recordings; python="${DIFFA_PYTHON:-.venv-diffa/bin/python}" ;;
   diffa) label=diffa-ifbench-flipped; python="${DIFFA_PYTHON:-.venv-diffa/bin/python}" ;;
+  pbif-steer) label=diffa-ifbench-flipped-pbif-angry-x1; python="${DIFFA_PYTHON:-.venv-diffa/bin/python}" ;;
   diffa-spoken) label=diffa-ifbench-spoken; python="${DIFFA_PYTHON:-.venv-diffa/bin/python}" ;;
   kimi) label=kimi-ifbench-spoken; python="${KIMI_PYTHON:-/venv/kimi-audio/bin/python}" ;;
-  *) echo 'Use bash ifbench.sh {audio|diffa|diffa-spoken|kimi} {start|log|summary}' >&2; exit 2 ;;
+  *) echo 'Use bash ifbench.sh {audio|diffa|diffa-spoken|kimi|pbif-steer} {start|log|summary}' >&2; exit 2 ;;
 esac
 action="${2:-start}"
 log="outputs/$label.log"
@@ -26,4 +27,5 @@ fi
 if [[ "$model" != audio && "$action" == run ]] && ! "$python" -c 'import absl, emoji, immutabledict, langdetect, nltk, syllapy' 2>/dev/null; then
   "$python" -m pip install absl-py emoji immutabledict langdetect nltk syllapy
 fi
+if [[ "$model" == pbif-steer ]]; then exec "$python" -u diffa_ifbench_transfer.py "$action"; fi
 exec "$python" -u ifbench_placement.py "$model" "$action"

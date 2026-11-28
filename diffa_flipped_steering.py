@@ -150,10 +150,10 @@ def fit_vectors(folder, plan, source, layer, generate, receipt):
     return vectors
 
 
-def evaluate(folder, plan, rows, layers, generate, vectors, receipt):
+def evaluate(folder, plan, rows, layers, generate, vectors, receipt, *, vector_file=None):
     target = next(layers[LAYER].parameters())
     vectors = {s:v.to(target) for s,v in vectors.items()}
-    checksum = digest(folder/"style-vectors.pt")
+    checksum = digest(vector_file or folder/"style-vectors.pt")
     if any(r["vectors_sha256"] != checksum for r in rows.values()):
         raise ValueError("Saved responses refer to different vectors")
     count = len(rows)
