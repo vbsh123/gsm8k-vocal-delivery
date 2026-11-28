@@ -12,6 +12,16 @@ scorer="${DIFFA_PYTHON:-.venv-diffa/bin/python}"
 if [[ ! -x "$scorer" ]]; then scorer="$native"; fi
 case "${1:-}" in
   both)
+    if [[ "${2:-start}" == summary ]]; then
+      status=0
+      echo 'Spoken IFEval → PBIF · answer steering transfer'
+      bash "$0" transfer summary || status=$?
+      echo 'Spoken IFEval · held-out answer steering'
+      bash "$0" answer summary || status=$?
+      echo 'Spoken IFEval · audio-token steering'
+      bash "$0" audio summary || status=$?
+      exit "$status"
+    fi
     bash "$0" answer "${2:-start}"
     bash "$0" audio "${2:-start}"
     exit ;;
