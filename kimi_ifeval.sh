@@ -16,6 +16,10 @@ elif [[ ${1:-} == flip ]]; then
   shift
   prefix=(flip)
   log=outputs/kimi-ifeval-written-carrier.log
+elif [[ ${1:-} == audio-sweep ]]; then
+  shift
+  prefix=(audio-sweep)
+  log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log
 elif [[ ${1:-} == sweep ]]; then
   shift
   prefix=(sweep)
@@ -47,7 +51,7 @@ if [[ "$mode" == start && ${prefix[0]:-} != pbif ]]; then
   echo "PID $! · $log"
   exit
 fi
-if [[ "$mode" == log && ( ${prefix[0]:-} == sweep || ${prefix[0]:-} == collect || ${prefix[0]:-} == flip || ${prefix[0]:-} == pbif-spoken ) ]]; then exec tail -n 30 -F "$log"; fi
+if [[ "$mode" == log && ( ${prefix[0]:-} == audio-sweep || ${prefix[0]:-} == sweep || ${prefix[0]:-} == collect || ${prefix[0]:-} == flip || ${prefix[0]:-} == pbif-spoken ) ]]; then exec tail -n 30 -F "$log"; fi
 if [[ "$mode" == setup ]]; then
   bash setup_kimi_audio.sh
 fi
@@ -60,6 +64,17 @@ if [[ -z "${DIFFA_PYTHON:-}" && ! -x "$scorer" ]]; then scorer="$native"; fi
 require_python() {
   if [[ ! -x "$1" ]]; then echo 'Run bash kimi_ifeval.sh setup on the new machine first.' >&2; exit 1; fi
 }
+if [[ ${prefix[0]:-} == audio-sweep ]]; then
+  require_python "$scorer"
+  case "$mode" in
+    summary) exec "$scorer" -u kimi_ifeval_audio_sweep.py summary ;;
+    run)
+      require_python "$native"
+      "$native" -u kimi_ifeval_audio_sweep.py run
+      exec "$scorer" -u kimi_ifeval_audio_sweep.py summary ;;
+    *) echo 'Usage: bash kimi_ifeval.sh audio-sweep [start|run|summary|log]' >&2; exit 2 ;;
+  esac
+fi
 if [[ ${prefix[0]:-} == sweep ]]; then
   require_python "$scorer"
   case "$mode" in

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+unset PYTHONHOME PYTHONPATH TRANSFORMERS_CACHE
+if [[ -z "${HF_HOME:-}" && -d /workspace/.hf_home/hub ]]; then export HF_HOME=/workspace/.hf_home; fi
+if [[ -n "${HF_HOME:-}" ]]; then export HF_HUB_CACHE="$HF_HOME/hub" HUGGINGFACE_HUB_CACHE="$HF_HOME/hub"; fi
+native="${KIMI_PYTHON:-/venv/kimi-audio/bin/python}"
+if [[ ! -x "$native" ]] && command -v conda >/dev/null; then
+  native="$(conda run -n kimi-audio python -c 'import sys; print(sys.executable)')"
+fi
+scorer="${DIFFA_PYTHON:-.venv-diffa/bin/python}"
+if [[ ! -x "$scorer" ]]; then scorer="$native"; fi
+case "${1:-}" in
+  both)
+    bash "$0" answer "${2:-start}"
+    bash "$0" audio "${2:-start}"
+    exit ;;
+  answer) script=kimi_pbif_answer_transfer.py; log=outputs/kimi-pbif-spoken-ifeval-answer-x1.log ;;
+  audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
+  *) echo "Usage: bash $0 {both|answer|audio} {start|summary|log}"; exit 2 ;;
+esac
+case "${2:-start}" in
+  start)
+    mkdir -p outputs
+    nohup bash "$0" "$1" run >> "$log" 2>&1 < /dev/null &
+    echo "$1 PID $! · $log" ;;
+  run)
+    "$native" -u "$script" run
+    exec "$scorer" -u "$script" summary ;;
+  summary) exec "$scorer" -u "$script" summary ;;
+  log) exec tail -n 20 -F "$log" ;;
+  *) exit 2 ;;
+esac
