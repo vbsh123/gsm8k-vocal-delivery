@@ -15,9 +15,10 @@ case "${1:-}" in
     bash "$0" answer "${2:-start}"
     bash "$0" audio "${2:-start}"
     exit ;;
-  answer) script=kimi_pbif_answer_transfer.py; log=outputs/kimi-pbif-spoken-ifeval-answer-x1.log ;;
+  answer) script=kimi_ifeval_answer_heldout.py; log=outputs/kimi-spoken-ifeval-answer-heldout-x1.log ;;
+  transfer) script=kimi_pbif_answer_transfer.py; log=outputs/kimi-pbif-spoken-ifeval-answer-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|answer|audio} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|answer|audio|transfer} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)

@@ -14,30 +14,6 @@ LAYERS = (15, 27)
 OUT = Path("outputs/kimi-pbif-spoken-ifeval-answer-x1")
 
 
-def source_vector(base):
-    import torch
-    config = fit.OUTPUT/"run_config.json"
-    path = fit.OUTPUT/"style-vectors.pt"
-    plan = json.loads(config.read_text())
-    split = json.loads(fit.spoken.SPLIT.read_text())
-    ids, test = split["collection_ids"], split["test_ids"]
-    if (len(ids) != 254 or len(test) != 254 or len(set(ids+test)) != 508
-            or plan["collection_ids"] != ids or plan["test_ids"] != test
-            or plan["split_sha256"] != digest(fit.spoken.SPLIT)):
-        raise ValueError("Expected the original disjoint 254/254 IFEval split.")
-    for field in ("model", "revision", "source_revision", "tokenizer_revision", "params", "prompt", "seed"):
-        if plan[field] != base[field]:
-            raise ValueError(f"IFEval fit and PBIF target differ in {field}")
-    artifact = torch.load(path, map_location="cpu", weights_only=True)
-    vector = artifact["mean_differences"]["angry"]
-    if (artifact["group"] != "answer" or artifact["sign"] != "emotion minus neutral"
-            or artifact["collection_ids"] != ids or artifact["config_sha256"] != digest(config)
-            or artifact["layers"] != list(range(28)) or vector.shape != (28,3584)
-            or not vector.isfinite().all()):
-        raise ValueError("Incompatible IFEval answer vectors.")
-    return vector, digest(path)
-
-
 def run_layer(base, layer, direction, vector_hash, folder):
     label = f"neutral-L{layer}-answer-x1"
     records = [dict(r, condition=f"{r['order']}/{label}", steering=label)
@@ -66,7 +42,7 @@ def main():
     if len(base["bank"]) != 198 or controls.keys() != expected:
         raise ValueError("Expected complete spoken PBIF neutral/angry controls for 198 requests.")
     if action == "run":
-        vector, checksum = source_vector(base)
+        vector, checksum = fit.source_vector(base)
         for layer in LAYERS:
             folder = OUT/f"L{layer}"
             with job_lock(folder):

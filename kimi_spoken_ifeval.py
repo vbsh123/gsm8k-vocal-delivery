@@ -201,10 +201,15 @@ def generate(plan, folder=OUTPUT, *, input_guard=None):
 
 
 def report(plan, evaluator, folder=OUTPUT, base=None, *, styles=STYLES, label="Kimi spoken IFEval",
-           primary_metric="strict_prompt", scorer_revision=official.REVISION):
+           primary_metric="strict_prompt", scorer_revision=official.REVISION, controls=None):
     from run_diffa_spoken_prompt import saved
     rows = saved(folder, plan)
     expected = len(plan['records'])
+    if controls is not None:
+        if rows.keys() & controls.keys():
+            raise ValueError("Natural controls overlap newly generated conditions")
+        rows.update(controls)
+        expected += len(controls)
     if base is not None:
         print(f"New sad/terrified responses: {len(rows)}/{expected}.")
         rows.update(saved(OUTPUT, base))

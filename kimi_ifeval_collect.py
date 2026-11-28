@@ -47,6 +47,30 @@ def prepare():
     return plan
 
 
+def source_vector(base):
+    import torch
+    config = OUTPUT/"run_config.json"
+    path = OUTPUT/"style-vectors.pt"
+    plan = json.loads(config.read_text())
+    split = json.loads(spoken.SPLIT.read_text())
+    ids, test = split["collection_ids"], split["test_ids"]
+    if (len(ids) != 254 or len(test) != 254 or len(set(ids+test)) != 508
+            or plan["collection_ids"] != ids or plan["test_ids"] != test
+            or plan["split_sha256"] != digest(spoken.SPLIT)):
+        raise ValueError("Expected the original disjoint 254/254 IFEval split.")
+    for field in ("model", "revision", "source_revision", "tokenizer_revision", "params", "prompt", "seed"):
+        if plan[field] != base[field]:
+            raise ValueError(f"IFEval fit and generation settings differ in {field}")
+    artifact = torch.load(path, map_location="cpu", weights_only=True)
+    vector = artifact["mean_differences"]["angry"]
+    if (artifact["group"] != "answer" or artifact["sign"] != "emotion minus neutral"
+            or artifact["collection_ids"] != ids or artifact["config_sha256"] != digest(config)
+            or artifact["layers"] != list(range(28)) or vector.shape != (28,3584)
+            or not vector.isfinite().all()):
+        raise ValueError("Incompatible IFEval answer vectors.")
+    return vector, digest(path)
+
+
 def path_for(q, style):
     return OUTPUT/"captures"/f"{q}-{style}.pt"
 
