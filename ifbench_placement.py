@@ -1,4 +1,4 @@
-"""Evaluate DIFFA flipped and Kimi spoken on the full IFBench test split."""
+"""Evaluate DIFFA flipped, DIFFA spoken and Kimi spoken on the full IFBench test split."""
 import argparse
 import json
 import os
@@ -14,7 +14,8 @@ from steer import read_rows
 from winning_diffa_sweeps import digest, freeze
 
 STYLES = ("neutral", "angry")
-FOLDERS = {"diffa": Path("outputs/diffa-ifbench-flipped"), "kimi": Path("outputs/kimi-ifbench-spoken")}
+FOLDERS = {"diffa": Path("outputs/diffa-ifbench-flipped"), "kimi": Path("outputs/kimi-ifbench-spoken"),
+           "diffa-spoken": Path("outputs/diffa-ifbench-spoken")}
 VOICE = "en-US-JennyNeural"
 
 
@@ -54,6 +55,18 @@ def make_plan(model, folder, bank):
         plan.update(model="diffa", recipe=dict(pilot.evaluation.night.vanilla.RECIPE, max_new_tokens=1024))
         plan["records"] = [dict(clips[s], question_id=q, condition=s, style=s, voice=VOICE,
                                 prompt=item["prompt"], spoken_prompt=PHRASE, carrier_rate=0)
+                           for q, item in bank.items() for s in STYLES]
+    elif model == "diffa-spoken":
+        audio = Path(os.environ.get("IFBENCH_AUDIO_DIR", FOLDERS["kimi"]/"audio"))
+        for row in read_rows(audio/"plan.jsonl"):
+            if row["provider"] == "azure" and row["style"] in STYLES:
+                expected = azure_ssml(row["question"], row["style"], VOICE, 1.5)
+                if row["voice"] != VOICE or row["request"] != expected:
+                    raise ValueError(f"Unexpected IFBench delivery for {row['question_id']}/{row['style']}")
+        questions = {q: dict(question=item["prompt"], answer="") for q, item in bank.items()}
+        clips = source_records(audio, questions, STYLES)
+        plan.update(model="diffa", recipe=dict(pilot.evaluation.night.vanilla.RECIPE, max_new_tokens=1024))
+        plan["records"] = [dict(clips[q,s], condition=s, prompt=benchmark.PROMPT, spoken_prompt=item["prompt"])
                            for q, item in bank.items() for s in STYLES]
     else:
         from evaluate_kimi_audio import MODEL, REVISION, SOURCE_REVISION, TOKENIZER_MODEL, TOKENIZER_REVISION

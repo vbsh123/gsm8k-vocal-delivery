@@ -5,8 +5,9 @@ model="${1:-}"
 case "$model" in
   audio) label=kimi-ifbench-recordings; python="${DIFFA_PYTHON:-.venv-diffa/bin/python}" ;;
   diffa) label=diffa-ifbench-flipped; python="${DIFFA_PYTHON:-.venv-diffa/bin/python}" ;;
+  diffa-spoken) label=diffa-ifbench-spoken; python="${DIFFA_PYTHON:-.venv-diffa/bin/python}" ;;
   kimi) label=kimi-ifbench-spoken; python="${KIMI_PYTHON:-/venv/kimi-audio/bin/python}" ;;
-  *) echo 'Use bash ifbench.sh {audio|diffa|kimi} {start|log|summary}' >&2; exit 2 ;;
+  *) echo 'Use bash ifbench.sh {audio|diffa|diffa-spoken|kimi} {start|log|summary}' >&2; exit 2 ;;
 esac
 action="${2:-start}"
 log="outputs/$label.log"
