@@ -1,0 +1,184 @@
+"""Within-task angry steering on flipped DIFFA MathIF and IFBench."""
+import argparse
+from collections import defaultdict
+import json
+from pathlib import Path
+import random
+from statistics import mean
+
+import diffa_flipped_steering as steer
+import ifbench_placement as ifbench
+import mathif_runs as mathif
+
+BASE = {"mathif": mathif.FOLDERS["diffa"], "ifbench": ifbench.FOLDERS["diffa"]}
+LABEL = "neutral-L31-answer-angry-x1"
+
+
+def split(task, bank):
+    rng = random.Random(42)
+    if task == "ifbench":
+        ids = sorted(bank)
+        rng.shuffle(ids)
+        return ids[:len(ids)//2], ids[len(ids)//2:]
+
+    # Keep repeated question text together even if its formatting requirements change.
+    groups = defaultdict(lambda: defaultdict(list))
+    for q, item in bank.items():
+        question = " ".join(item["question"].split())
+        groups[item["source"]][question].append(q)
+    fit, test = [], []
+    for source in sorted(groups):
+        keys = sorted(groups[source])
+        rng.shuffle(keys)
+        keys.sort(key=lambda k: -len(groups[source][k]))
+        halves = ([], [])
+        for key in keys:
+            min(halves, key=len).extend(sorted(groups[source][key]))
+        fit.extend(halves[0])
+        test.extend(halves[1])
+    rng.shuffle(fit)
+    rng.shuffle(test)
+    if {" ".join(bank[q]["question"].split()) for q in fit} & {" ".join(bank[q]["question"].split()) for q in test}:
+        raise ValueError("MathIF question overlaps fit and test across sources")
+    return fit, test
+
+
+def prepare(task, folder):
+    base = BASE[task]
+    config = base / "run_config.json"
+    source = json.loads(config.read_text())
+    pilot = ifbench.pilot
+    controls = pilot.saved(base, source)
+    if task == "mathif":
+        bank = mathif.release()
+        primary, expected = "correct", 420
+        if source["scorer_revision"] != mathif.CODE_REV or source["data_revision"] != mathif.DATA_REV:
+            raise ValueError("MathIF release changed")
+    else:
+        bench = ifbench.benchmark
+        bank = {f'ifbench_{r["key"]}':r for r in bench.setup_official()}
+        primary, expected = "loose_prompt", 300
+        if (source["data_revision"] != bench.REVISION or source["data_sha256"] != bench.DATA_SHA256
+                or source["verifier_hashes"] != {p:steer.digest(bench.UPSTREAM/p) for p in bench.FILES}):
+            raise ValueError("IFBench release changed")
+    keys = {(q,s) for q in bank for s in ("neutral", "angry")}
+    revisions = json.loads((base/"model-revisions.json").read_text())
+    recipe = dict(pilot.evaluation.night.vanilla.RECIPE, max_new_tokens=1024)
+    if (source["model"] != "diffa" or source["task"] != task or source["bank"] != bank
+            or len(bank) != expected or keys != controls.keys() or len(source["records"]) != len(keys)
+            or source["seed"] != 42 or source["max_new_tokens"] != 1024 or source["recipe"] != recipe
+            or revisions != steer.model_revisions()):
+        raise ValueError(f"Expected the complete original flipped DIFFA {task} run")
+    from pbif_placement_vectors import CARRIER_HASHES
+    for r in source["records"]:
+        item = bank[r["question_id"]]
+        prompt = mathif.prompt(item) if task == "mathif" else item["prompt"]
+        if (r["style"] != r["condition"] or r["prompt"] != prompt
+                or r["audio_sha256"] != CARRIER_HASHES[r["style"]]):
+            raise ValueError(f"Unexpected original input for {r['question_id']}")
+    for path, checksum in {(r["audio_file"], r["audio_sha256"]) for r in source["records"]}:
+        if steer.digest(path) != checksum:
+            raise ValueError(f"Changed carrier WAV: {path}")
+    fit, test = split(task, bank)
+    if len(fit) != expected//2 or len(test) != expected//2 or set(fit) & set(test) or set(fit+test) != set(bank):
+        raise ValueError("Unexpected fit/test split")
+    inputs = {(r["question_id"],r["style"]):r for r in source["records"]}
+    plan = dict(protocol="diffa-within-task-flipped-angry-x1-v1", task=task, layer=steer.LAYER,
+                group="answer", strength=1., primary_metric=primary, model_revisions=revisions,
+                source_sha256=steer.digest(config), controls_sha256=steer.digest(base/"deliveries.jsonl"),
+                recipe=recipe, max_new_tokens=1024, collection_ids=fit, test_ids=test,
+                styles=["angry"], orders=[""], records=[
+                    dict(inputs[q,"neutral"], condition=LABEL, vector_style="angry") for q in test])
+    steer.freeze(folder/"run_config.json", plan)
+    print(f"{task}: {len(fit)} fit pairs, {len(test)} held-out neutral inputs; primary metric {primary}.", flush=True)
+    return plan, source
+
+
+def score(task, items, responses):
+    if task == "mathif":
+        return mathif.official_scores(items, responses)
+    bench = ifbench.benchmark
+    evaluator = bench.official_scorer()
+    values = [bench.score(item, text, evaluator) for item,text in zip(items, responses, strict=True)]
+    return {mode+"_prompt":[r[mode]["prompt"] for r in values] for mode in ("loose","strict")}
+
+
+def summary(task, folder, plan):
+    import torch
+    base = BASE[task]
+    fit = folder/"fit.pt"
+    n = len(torch.load(fit, map_location="cpu", weights_only=True)["ids"]) if fit.exists() else 0
+    steered = steer.saved(folder, plan)
+    ids = [q for q in plan["test_ids"] if (q,LABEL) in steered]
+    print(f"{task} angry ×1: fit {n}/{len(plan['collection_ids'])}; steered {len(ids)}/{len(plan['test_ids'])}.", flush=True)
+    if not ids:
+        return
+    if (steer.digest(base/"run_config.json") != plan["source_sha256"]
+            or steer.digest(base/"deliveries.jsonl") != plan["controls_sha256"]):
+        raise ValueError("Original controls changed")
+    vector_hash = steer.digest(folder/"style-vectors.pt")
+    if any(r["vectors_sha256"] != vector_hash or r["steered_forwards"] <= 0 for r in steered.values()):
+        raise ValueError("Steered response does not match the fitted vector")
+    source = json.loads((base/"run_config.json").read_text())
+    controls = steer.saved(base, source)
+    items = [source["bank"][q] for q in ids]
+    scored = {style:score(task, items, [rows[q,style]["response"] for q in ids])
+              for style,rows in (("neutral",controls),("angry",controls),(LABEL,steered))}
+    comparisons = {}
+    for metric in sorted(scored["neutral"], key=lambda k:k != plan["primary_metric"]):
+        before = scored["neutral"][metric]
+        for label in (LABEL, "angry"):
+            after = scored[label][metric]
+            diffs = [y-x for x,y in zip(before,after)]
+            if metric == "soft":
+                stats = steer.pbif.paired_mean(diffs)
+                if all(v == 0 for v in diffs):
+                    stats.update(ci95_pp=[0,0], p=1.)
+                ci, p = stats["ci95_pp"], stats["p"]
+            else:
+                stats = steer.carrier.paired(list(zip(before,after)))
+                ci, p = stats["ci95_gain_pp"], stats["mcnemar_exact_p"]
+            comparisons[f"{metric}/{label}"] = stats
+            name = "steered neutral" if label == LABEL else "natural angry"
+            flips = "" if metric == "soft" else f", {stats['wins']} rescued / {stats['losses']} broken"
+            print(f"{metric}, {name} vs unsteered neutral: {mean(before):.1%} → {mean(after):.1%}, "
+                  f"{100*mean(diffs):+.2f} pp, 95% CI {ci}, p={p}{flips}")
+    steer.atomic_text(folder/"summary.json", json.dumps(dict(ids=ids, scores=scored, comparisons=comparisons),indent=2)+"\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("task", choices=BASE)
+    parser.add_argument("action",choices=("run","prepare","summary"))
+    args = parser.parse_args()
+    folder = Path("outputs")/f"diffa-{args.task}-flipped-angry-x1"
+    config = folder/"run_config.json"
+    if args.action == "summary":
+        if config.exists():
+            summary(args.task, folder, json.loads(config.read_text()))
+        else:
+            print(f"{args.task}: awaiting preparation.")
+        return
+    with steer.job_lock(folder):
+        plan, source = prepare(args.task, folder)
+        if args.action == "prepare":
+            return
+        rows = steer.saved(folder, plan, repair=True)
+        if len(rows) < len(plan["records"]):
+            import torch
+            from src.dataloader import build_chat_prompt
+            with steer.gpu_queue(), torch.inference_mode():
+                backend = steer.carrier.night.DiffaBackend()
+                for prompt in {r["prompt"] for r in source["records"]}:
+                    ifbench.pilot.evaluation.context_guard(backend.tokenizer, prompt, build_chat_prompt)
+                def generate(record):
+                    return backend.generate(record, dict(source, prompt=record["prompt"]), capture=False)
+                layers = backend.model.llm_model.model.transformer.blocks
+                receipt = steer.digest(config)
+                vectors = steer.fit_vectors(folder, plan, source, layers[steer.LAYER], generate, receipt)
+                steer.evaluate(folder, plan, rows, layers, generate, vectors, receipt)
+        summary(args.task, folder, plan)
+
+
+if __name__ == "__main__":
+    main()

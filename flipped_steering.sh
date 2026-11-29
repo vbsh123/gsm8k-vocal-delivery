@@ -2,16 +2,35 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 task="${1:-}"
-case "$task" in ifeval|pbif) ;; *) echo "Usage: bash flipped_steering.sh {ifeval|pbif} {start|run|summary|log|prepare}"; exit 2 ;; esac
+script=diffa_flipped_steering.py
+suffix=emotion-x1
+case "$task" in
+  ifeval|pbif) ;;
+  mathif|ifbench|mathif-ifbench) script=diffa_task_steering.py; suffix=angry-x1 ;;
+  *) echo "Usage: bash flipped_steering.sh {ifeval|pbif|mathif|ifbench|mathif-ifbench} {start|run|summary|log|prepare}"; exit 2 ;;
+esac
 mkdir -p outputs
-log="outputs/diffa-${task}-flipped-emotion-x1.log"
+log="outputs/diffa-${task}-flipped-${suffix}.log"
 case "${2:-start}" in
   start) nohup bash "$0" "$task" run >> "$log" 2>&1 </dev/null & echo "$task PID $! · $log"; exit ;;
   log) exec tail -n 25 -F "$log" ;;
   run|prepare|summary) ;;
   *) exit 2 ;;
 esac
+if [[ "$task" == mathif-ifbench ]]; then
+  action="$2"
+  if [[ "$action" == run ]]; then
+    exec 9>outputs/diffa-mathif-ifbench-queue.lock
+    flock -n 9 || { echo "MathIF → IFBench queue already running."; exit 0; }
+  fi
+  status=0
+  for next in mathif ifbench; do
+    echo "DIFFA flipped $next · $action"
+    bash "$0" "$next" "$action" || status=$?
+  done
+  exit "$status"
+fi
 unset PYTHONHOME PYTHONPATH TRANSFORMERS_CACHE
 export HF_HOME="${HF_HOME:-/workspace/.hf_home}"
 export HF_HUB_CACHE="$HF_HOME/hub" HUGGINGFACE_HUB_CACHE="$HF_HOME/hub"
-exec "${DIFFA_PYTHON:-.venv-diffa/bin/python}" -u diffa_flipped_steering.py "$task" "$2"
+exec "${DIFFA_PYTHON:-.venv-diffa/bin/python}" -u "$script" "$task" "$2"
