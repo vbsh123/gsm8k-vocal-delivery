@@ -40,7 +40,7 @@ case "${1:-}" in
         done
         exec bash "$0" answer-timing summary ;;
       summary)
-        for schedule in all first every-third; do
+        for schedule in first every-third; do
           "$scorer" -u "$script" summary --layer 27 --schedule "$schedule" --brief
         done
         exit ;;
