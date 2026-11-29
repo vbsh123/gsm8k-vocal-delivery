@@ -1,4 +1,4 @@
-"""Within-task angry steering on flipped DIFFA MathIF and IFBench."""
+"""Within-task and transferred steering on flipped DIFFA MathIF and IFBench."""
 import argparse
 from collections import defaultdict
 import json
@@ -12,6 +12,38 @@ import mathif_runs as mathif
 
 BASE = {"mathif": mathif.FOLDERS["diffa"], "ifbench": ifbench.FOLDERS["diffa"]}
 LABEL = "neutral-L31-answer-angry-x1"
+
+
+# Normal-rate Jenny carriers from the original five-style PBIF carrier manifest.
+ADDED_HASHES = {
+    "happy": "3a533c4b983b4f5436064090ae79ddeabe9de9694f2917c6dccc42bf2cf6a821",
+    "sad": "e3edda6426e3c003602be1c2411fdcd37920380cdceea5b58d94e9ff4d8af7c2",
+    "terrified": "2e2ff5313864e7a70c0c8689a94645f9c491cf5a57ec33631ec46c484161a74f",
+}
+
+
+def added_carriers(folder):
+    from zipfile import ZipFile
+    from collie_placement import copy_member
+    from kimi_pbif import BUNDLE
+
+    clips = {}
+    for style, checksum in ADDED_HASHES.items():
+        name = f"{style}.wav"
+        cached = folder/"audio"/name
+        existing = (cached, Path("outputs/diffa-pbif-flipped-emotion-x1/audio")/name,
+                    steer.pbif.EXTENDED/"audio"/"rate+0"/f"q00000-azure-{style}.wav")
+        path = next((p for p in existing if p.is_file() and steer.digest(p) == checksum), None)
+        if path is None:
+            archive = next((d/BUNDLE for d in (steer.INPUTS, Path("/workspace"), Path("outputs"), Path("."))
+                            if (d/BUNDLE).is_file()), None)
+            if archive is None:
+                raise FileNotFoundError(f"Missing verified {name}; place {BUNDLE} in /workspace")
+            with ZipFile(archive) as z:
+                copy_member(z, name, cached, checksum)
+            path = cached
+        clips[style] = dict(audio_file=str(path.resolve()), audio_sha256=checksum)
+    return clips
 
 
 def split(task, bank):
@@ -43,7 +75,7 @@ def split(task, bank):
     return fit, test
 
 
-def prepare(task, folder, *, transfer=False):
+def prepare(task, folder, *, transfer=False, added=False):
     base = BASE[task]
     config = base / "run_config.json"
     source = json.loads(config.read_text())
@@ -89,6 +121,20 @@ def prepare(task, folder, *, transfer=False):
                 recipe=recipe, max_new_tokens=1024, collection_ids=fit, test_ids=test,
                 styles=["angry"], orders=[""], records=[
                     dict(inputs[q,"neutral"], condition=LABEL, vector_style="angry") for q in test])
+    if added:
+        clips = added_carriers(folder)
+        records = []
+        for q in fit:
+            neutral = inputs[q, "neutral"]
+            records.append(neutral)
+            for style, clip in clips.items():
+                records.append(dict(neutral, style=style, condition=style, **clip))
+        source = dict(source, records=records)
+        steer.freeze(folder/"fitting-inputs.json", records)
+        plan.update(protocol="diffa-flipped-added-directions-x1-v1", styles=list(clips),
+                    fitting_inputs_sha256=steer.digest(folder/"fitting-inputs.json"),
+                    records=[dict(inputs[q,"neutral"], condition=f"neutral-L31-answer-{style}-x1",
+                                  vector_style=style) for q in test for style in clips])
     if transfer:
         import diffa_ifbench_transfer as pbif
         _, receipt, _ = pbif.pbif_vector(recipe, plan["max_new_tokens"], bank)
@@ -106,7 +152,9 @@ def prepare(task, folder, *, transfer=False):
                     within_sha256=steer.digest(within/"deliveries.jsonl"),
                     within_config_sha256=steer.digest(within/"run_config.json"))
     steer.freeze(folder/"run_config.json", plan)
-    if transfer:
+    if added:
+        print(f"{task}: {len(fit)} fit prompts per direction; {len(plan['records'])} steered neutral responses.")
+    elif transfer:
         print(f"Frozen PBIF vector verified; {len(test)} held-out MathIF inputs.", flush=True)
     else:
         print(f"{task}: {len(fit)} fit pairs, {len(test)} held-out neutral inputs; primary metric {primary}.", flush=True)
@@ -128,8 +176,13 @@ def summary(task, folder, plan):
     fit = folder/"fit.pt"
     n = len(torch.load(fit, map_location="cpu", weights_only=True)["ids"]) if fit.exists() else 0
     steered = steer.saved(folder, plan)
-    ids = [q for q in plan["test_ids"] if (q,LABEL) in steered]
-    if "vector_file" in plan:
+    added = plan.get("protocol") == "diffa-flipped-added-directions-x1-v1"
+    labels = {r["condition"]:r["vector_style"] for r in plan["records"]}
+    ids = [q for q in plan["test_ids"] if all((q,label) in steered for label in labels)]
+    if added:
+        print(f"{task}: fit {n}/{len(plan['collection_ids'])}; {len(steered)}/{len(plan['records'])} steered "
+              f"neutral responses, {len(ids)}/{len(plan['test_ids'])} held-out prompts matched across directions.")
+    elif "vector_file" in plan:
         print(f"PBIF → MathIF: {len(ids)}/{len(plan['test_ids'])} steered responses.", flush=True)
     else:
         print(f"{task} angry ×1: fit {n}/{len(plan['collection_ids'])}; steered {len(ids)}/{len(plan['test_ids'])}.", flush=True)
@@ -144,10 +197,14 @@ def summary(task, folder, plan):
     source = json.loads((base/"run_config.json").read_text())
     controls = steer.saved(base, source)
     items = [source["bank"][q] for q in ids]
-    scored = {style:score(task, items, [rows[q,style]["response"] for q in ids])
-              for style,rows in (("neutral",controls),("angry",controls),(LABEL,steered))}
-    pairs = [("neutral", LABEL), ("neutral", "angry")]
-    names = {"neutral":"unsteered neutral", LABEL:"steered neutral", "angry":"natural angry"}
+    arms = {"neutral":controls}
+    arms.update({label:steered for label in labels})
+    if not added:
+        arms["angry"] = controls
+    scored = {style:score(task, items, [rows[q,style]["response"] for q in ids]) for style,rows in arms.items()}
+    pairs = [("neutral", label) for label in arms if label != "neutral"]
+    names = {"neutral":"unsteered neutral", "angry":"natural angry"}
+    names.update({label:f"{style} ×1 steered neutral" if added else "steered neutral" for label,style in labels.items()})
     if "within_folder" in plan:
         within = Path(plan["within_folder"])
         if (steer.digest(within/"deliveries.jsonl") != plan["within_sha256"]
@@ -182,12 +239,15 @@ def summary(task, folder, plan):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("task", choices=(*BASE, "pbif-mathif"))
+    parser.add_argument("task", choices=(*BASE, "pbif-mathif", "mathif-emotions", "ifbench-emotions"))
     parser.add_argument("action",choices=("run","prepare","summary"))
     args = parser.parse_args()
-    folder = Path("outputs")/f"diffa-{args.task}-flipped-angry-x1"
+    added = args.task.endswith("-emotions")
+    name = args.task.removesuffix("-emotions")
+    suffix = "added-emotions-x1" if added else "angry-x1"
+    folder = Path("outputs")/f"diffa-{name}-flipped-{suffix}"
     transfer = args.task == "pbif-mathif"
-    task = "mathif" if transfer else args.task
+    task = "mathif" if transfer else name
     config = folder/"run_config.json"
     if args.action == "summary":
         if config.exists():
@@ -196,7 +256,7 @@ def main():
             print(f"{args.task}: awaiting preparation.")
         return
     with steer.job_lock(folder):
-        plan, source = prepare(task, folder, transfer=transfer)
+        plan, source = prepare(task, folder, transfer=transfer, added=added)
         if args.action == "prepare":
             return
         rows = steer.saved(folder, plan, repair=True)
@@ -205,7 +265,7 @@ def main():
             from src.dataloader import build_chat_prompt
             with steer.gpu_queue(), torch.inference_mode():
                 backend = steer.carrier.night.DiffaBackend()
-                for prompt in {r["prompt"] for r in source["records"]}:
+                for prompt in {r["prompt"] for r in source["records"] + plan["records"]}:
                     ifbench.pilot.evaluation.context_guard(backend.tokenizer, prompt, build_chat_prompt)
                 def generate(record):
                     return backend.generate(record, dict(source, prompt=record["prompt"]), capture=False)

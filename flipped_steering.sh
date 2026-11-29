@@ -6,27 +6,28 @@ script=diffa_flipped_steering.py
 suffix=emotion-x1
 case "$task" in
   ifeval|pbif) ;;
+  mathif-emotions|ifbench-emotions|mathif-ifbench-emotions) script=diffa_task_steering.py; suffix=added-emotions-x1 ;;
   mathif|ifbench|pbif-mathif|mathif-ifbench) script=diffa_task_steering.py; suffix=angry-x1 ;;
-  *) echo "Usage: bash flipped_steering.sh {ifeval|pbif|mathif|ifbench|pbif-mathif|mathif-ifbench} {start|run|summary|log|prepare}"; exit 2 ;;
+  *) echo "Usage: bash flipped_steering.sh {ifeval|pbif|mathif|ifbench|pbif-mathif|mathif-ifbench|mathif-emotions|ifbench-emotions|mathif-ifbench-emotions} {start|run|summary|log|prepare}"; exit 2 ;;
 esac
 mkdir -p outputs
-log="outputs/diffa-${task}-flipped-${suffix}.log"
+log="outputs/diffa-${task%-emotions}-flipped-${suffix}.log"
 case "${2:-start}" in
   start) nohup bash "$0" "$task" run >> "$log" 2>&1 </dev/null & echo "$task PID $! · $log"; exit ;;
   log) exec tail -n 25 -F "$log" ;;
   run|prepare|summary) ;;
   *) exit 2 ;;
 esac
-if [[ "$task" == mathif-ifbench ]]; then
+if [[ "$task" == mathif-ifbench || "$task" == mathif-ifbench-emotions ]]; then
   action="$2"
   if [[ "$action" == run ]]; then
-    exec 9>outputs/diffa-mathif-ifbench-queue.lock
+    exec 9>"outputs/diffa-${task}-queue.lock"
     flock -n 9 || { echo "MathIF → IFBench queue already running."; exit 0; }
   fi
   status=0
   for next in mathif ifbench; do
     echo "DIFFA flipped $next · $action"
-    bash "$0" "$next" "$action" || status=$?
+    bash "$0" "${next}${task#mathif-ifbench}" "$action" || status=$?
   done
   exit "$status"
 fi
