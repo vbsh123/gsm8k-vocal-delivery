@@ -2,6 +2,7 @@
 import argparse
 from contextlib import nullcontext
 from hashlib import sha256
+from itertools import combinations
 import json
 from pathlib import Path
 import random
@@ -210,13 +211,73 @@ def summary(folder, plan):
     atomic_text(folder/"summary.json", json.dumps(results, indent=2)+"\n")
 
 
+def overlap_groups(eligible, changed, styles):
+    """Group eligible prompts by the exact set of directions that changed their outcome."""
+    patterns = {}
+    for q in eligible:
+        pattern = tuple(s for s in styles if q in changed[s])
+        patterns.setdefault(pattern, []).append(q)
+    histogram = [sum(len(ids) for group, ids in patterns.items() if len(group) == n)
+                 for n in range(len(styles)+1)]
+    pairs = []
+    for a,b in combinations(styles, 2):
+        left, right = changed[a], changed[b]
+        union = len(left | right)
+        shared = len(left & right)
+        pairs.append(dict(pair=[a,b], shared=shared, union=union,
+                          jaccard=shared/union if union else None,
+                          expected_uniform=len(left)*len(right)/len(eligible) if eligible else None))
+    return dict(eligible=len(eligible), counts={s:len(changed[s]) for s in styles},
+                by_number_of_directions=histogram, pairs=pairs,
+                patterns=[dict(directions=list(group), ids=ids) for group,ids in patterns.items()])
+
+
+def overlap(folder, plan):
+    src = folder/"source.json"
+    if digest(src) != plan["source_sha256"]:
+        raise ValueError("Source prompt bank changed")
+    bank = json.loads(src.read_text())["bank"]
+    ids, styles = plan["test_ids"], plan["styles"]
+    rows = saved(folder, plan)
+    expected = {(q,s) for q in ids for s in ("neutral", *styles)}
+    if set(rows) != expected:
+        raise ValueError(f"Overlap requires the matched held-out outputs: {len(rows)}/{len(expected)} saved")
+    evaluator = carrier.official.official_scorer()
+    scores = {key:carrier.official.score(bank[key[0]], row["response"], evaluator) for key,row in rows.items()}
+    report = {}
+    for mode in ("strict", "loose"):
+        for label, baseline in (("rescues", False), ("breaks", True)):
+            eligible = [q for q in ids if scores[q,"neutral"][mode]["prompt"] == baseline]
+            changed = {s:{q for q in eligible if scores[q,s][mode]["prompt"] != baseline} for s in styles}
+            group = overlap_groups(eligible, changed, styles)
+            report[f"{mode}/{label}"] = group
+            hist = group["by_number_of_directions"]
+            print(f"{mode} {label} on {len(eligible)} eligible prompts · "
+                  f"{sum(hist[1:])} changed by any, {hist[1]} by exactly one, "
+                  f"{sum(hist[2:])} by at least two, {hist[-1]} by all four.")
+            print("  Totals: " + ", ".join(f"{s} {n}" for s,n in group["counts"].items()))
+            for pair in group["pairs"]:
+                expected_count = pair["expected_uniform"]
+                ref = "—" if expected_count is None else f"{expected_count:.1f}"
+                print(f"  {' / '.join(pair['pair'])}: {pair['shared']}/{pair['union']} shared/union "
+                      f"(uniform random overlap at these counts: {ref} prompts)")
+    path = folder/"overlap.json"
+    atomic_text(path, json.dumps(report, indent=2)+"\n")
+    print(f"Prompt IDs by exact combination: {path}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", choices=tuple(MANIFESTS))
-    parser.add_argument("action", choices=("prepare","run","summary"))
+    parser.add_argument("action", choices=("prepare","run","summary","overlap"))
     args = parser.parse_args()
     folder = Path("outputs")/f"diffa-{args.task}-flipped-emotion-x1"
     config = folder/"run_config.json"
+    if args.action == "overlap":
+        if args.task != "ifeval":
+            parser.error("overlap uses binary IFEval prompt passes")
+        overlap(folder, json.loads(config.read_text()))
+        return
     if args.action == "summary":
         if config.is_file():
             summary(folder, json.loads(config.read_text()))
