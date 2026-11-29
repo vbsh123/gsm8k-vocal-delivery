@@ -30,13 +30,28 @@ case "${1:-}" in
     bash "$0" answer "${2:-start}"
     bash "$0" audio "${2:-start}"
     exit ;;
+  answer-strengths)
+    script=kimi_ifeval_answer_heldout.py
+    log=outputs/kimi-spoken-ifeval-answer-L27-strengths.log
+    case "${2:-start}" in
+      run)
+        for strength in 0.5 1.5; do
+          "$native" -u "$script" run --layer 27 --strength "$strength"
+        done
+        exec bash "$0" answer-strengths summary ;;
+      summary)
+        for strength in 0.5 1 1.5; do
+          "$scorer" -u "$script" summary --layer 27 --strength "$strength" --brief
+        done
+        exit ;;
+    esac ;;
   answer) script=kimi_ifeval_answer_heldout.py; log=outputs/kimi-spoken-ifeval-answer-heldout-x1.log ;;
   transfer) script=kimi_pbif_answer_transfer.py; log=outputs/kimi-pbif-spoken-ifeval-answer-x1.log ;;
   answer-regressions) script=kimi_ifeval_answer_regressions.py; log=outputs/kimi-spoken-ifeval-answer-regressions.log ;;
   regressions) script=kimi_ifeval_audio_regressions.py; log=outputs/kimi-spoken-ifeval-audio-regressions.log ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|answer|audio|audio-heldout|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|answer|answer-strengths|audio|audio-heldout|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)

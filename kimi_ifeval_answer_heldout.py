@@ -14,29 +14,35 @@ spoken = fit.spoken
 OUT = Path("outputs/kimi-spoken-ifeval-answer-heldout-x1")
 
 
-def layer_plan(base, ids, layer, source_hash, vector_hash, *, group="answer"):
+def layer_plan(base, ids, layer, source_hash, vector_hash, *, group="answer", strength=1.):
     records = {r["question_id"]:r for r in base["records"] if r["condition"] == "neutral"}
-    label = f"neutral-L{layer}-{group}-x1"
-    return dict(base, protocol=f"kimi-spoken-ifeval-heldout-{group}-x1-v1",
+    label = f"neutral-L{layer}-{group}-x{strength:g}"
+    return dict(base, protocol=f"kimi-spoken-ifeval-heldout-{group}-x{strength:g}-v1",
                 bank={q:base["bank"][q] for q in ids},
                 records=[dict(records[q], condition=label, steering=label) for q in ids],
                 source_sha256=source_hash, split_sha256=digest(spoken.SPLIT),
-                vector_sha256=vector_hash, layer=layer, group=group, strength=1.)
+                vector_sha256=vector_hash, layer=layer, group=group, strength=strength)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run","summary"))
     parser.add_argument("--layer", type=int, choices=LAYERS, help="Run a single layer in this worker.")
+    parser.add_argument("--strength", type=float, choices=(.5, 1., 1.5), default=1.)
+    parser.add_argument("--brief", action="store_true", help="Print only strict and loose prompt changes versus neutral.")
     args = parser.parse_args()
+    if args.strength != 1. and args.layer is None:
+        parser.error("--strength requires an explicit --layer")
+    if args.brief and args.action != "summary":
+        parser.error("--brief applies only to summary")
     if args.action == "run" and args.layer is None:
         fit.run_layer_workers(__file__, LAYERS)
         return
-    if args.action == "summary" and args.layer is not None:
-        parser.error("--layer applies only to run")
     run = args.action == "run"
-    if not run and not any((OUT/f"L{l}"/"run_config.json").is_file() for l in LAYERS):
-        print("Awaiting preparation. L15 and L27 each have 254 held-out spoken IFEval prompts.")
+    layers = (args.layer,) if args.layer is not None else LAYERS
+    root = OUT if args.strength == 1. else OUT.with_name(f"kimi-spoken-ifeval-answer-heldout-x{args.strength:g}")
+    if not run and not any((root/f"L{layer}"/"run_config.json").is_file() for layer in layers):
+        print(f"Awaiting answer steering ×{args.strength:g} for layers {layers}.")
         return
     source = spoken.OUTPUT/"run_config.json"
     base = json.loads(source.read_text())
@@ -51,7 +57,7 @@ def main():
     controls = saved(spoken.OUTPUT, base)
     controls = {(q,s):controls[q,s] for q in ids for s in fit.STYLES}
 
-    with job_lock(OUT) if run else nullcontext():
+    with job_lock(root) if run else nullcontext():
         if run:
             fitted = json.loads((fit.OUTPUT/"run_config.json").read_text())
             if fitted["source_sha256"] != source_hash:
@@ -61,24 +67,37 @@ def main():
             spoken.official.setup_official()
             scorer = spoken.official.official_scorer()
             vector_hash = digest(fit.OUTPUT/"style-vectors.pt")
-        for layer in ((args.layer,) if run else LAYERS):
-            folder = OUT/f"L{layer}"
+        for layer in layers:
+            folder = root/f"L{layer}"
             config = folder/"run_config.json"
-            plan = layer_plan(base, ids, layer, source_hash, vector_hash)
+            plan = layer_plan(base, ids, layer, source_hash, vector_hash, strength=args.strength)
             if run:
                 freeze(config, plan)
                 def guard(model, settings):
                     return fit.kimi.steer_layer(fit.kimi.decoder_layers(model)[settings["layer"]],
-                                                vector[settings["layer"]])
+                                                vector[settings["layer"]], strength=settings["strength"])
                 spoken.generate(plan, folder, input_guard=guard)
             elif config.is_file():
                 if json.loads(config.read_text()) != plan:
                     raise ValueError(f"Incompatible L{layer} held-out configuration")
                 rows = saved(folder, plan)
-                print(f"L{layer}: {len(rows)}/254 steered neutral responses.")
-                if rows:
+                print(f"L{layer} ×{args.strength:g}: {len(rows)}/254 steered neutral responses.")
+                if rows and args.brief:
+                    from rescore_audio_steering import paired
+                    pairs = {"strict": [], "loose": []}
+                    for (q, _), row in rows.items():
+                        neutral = spoken.official.score(plan["bank"][q], controls[q, "neutral"]["response"], scorer)
+                        steered = spoken.official.score(plan["bank"][q], row["response"], scorer)
+                        for mode in pairs:
+                            pairs[mode].append((neutral[mode]["prompt"], steered[mode]["prompt"]))
+                    for mode, values in pairs.items():
+                        result = paired(values)
+                        print(f"  {mode}: {result['baseline_correct']} → {result['steered_correct']}, "
+                              f"{result['wins']} rescued / {result['losses']} broken, "
+                              f"{result['gain_pp']:+.2f} pp, exact p={result['mcnemar_exact_p']:.4g}")
+                elif rows:
                     spoken.report(plan, scorer, folder, styles=("neutral",plan["records"][0]["condition"],"angry"),
-                                  label=f"Kimi spoken IFEval L{layer} held-out", controls=controls)
+                                  label=f"Kimi spoken IFEval L{layer} ×{args.strength:g} held-out", controls=controls)
             else:
                 print(f"L{layer}: awaiting preparation")
 
