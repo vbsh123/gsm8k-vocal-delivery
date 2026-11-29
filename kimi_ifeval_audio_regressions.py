@@ -72,14 +72,18 @@ def summary(plan):
     rows = saved(OUT, plan)
     scorer = evaluator() if rows else None
     counts = {i:[0,0] for i in LAYERS}
-    total = len(plan["preserved_ids"])
-    counts[held.LAYER] = [total, plan["l6_broken"]]
+    counts[held.LAYER] = [len(plan["preserved_ids"]), plan["l6_broken"]]
     for (q,_), row in rows.items():
         i = row["audio_steering_layer"]
         ok = held.spoken.official.score(plan["bank"][q], row["response"], scorer)["strict"]["prompt"]
         counts[i][0] += 1
         counts[i][1] += not ok
-    print(f"{len(rows)}/{len(plan['records'])} new generations; L6 reused. Strict prompt scoring.")
+    print_summary(plan, len(rows), counts, "L6")
+
+
+def print_summary(plan, generated, counts, reused):
+    total = len(plan["preserved_ids"])
+    print(f"{generated}/{len(plan['records'])} new generations; {reused} reused. Strict prompt scoring.")
     print(f"Layer  Rescued/{len(plan['recovery_ids'])}   Checked/{total}   Kept   Broken   Net on angry passes")
     for i, (checked, broken) in counts.items():
         rescued = plan["strict_recovered"][str(i)]

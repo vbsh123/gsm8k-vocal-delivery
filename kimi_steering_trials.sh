@@ -32,10 +32,11 @@ case "${1:-}" in
     exit ;;
   answer) script=kimi_ifeval_answer_heldout.py; log=outputs/kimi-spoken-ifeval-answer-heldout-x1.log ;;
   transfer) script=kimi_pbif_answer_transfer.py; log=outputs/kimi-pbif-spoken-ifeval-answer-x1.log ;;
+  answer-regressions) script=kimi_ifeval_answer_regressions.py; log=outputs/kimi-spoken-ifeval-answer-regressions.log ;;
   regressions) script=kimi_ifeval_audio_regressions.py; log=outputs/kimi-spoken-ifeval-audio-regressions.log ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|answer|audio|audio-heldout|regressions|transfer} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|answer|audio|audio-heldout|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)
@@ -43,10 +44,10 @@ case "${2:-start}" in
     nohup bash "$0" "$1" run >> "$log" 2>&1 < /dev/null &
     echo "$1 PID $! · $log" ;;
   prepare)
-    [[ "$1" == regressions ]] || exit 2
+    [[ "$1" == regressions || "$1" == answer-regressions ]] || exit 2
     exec "$scorer" -u "$script" prepare ;;
   run)
-    if [[ "$1" == regressions ]]; then "$scorer" -u "$script" prepare; fi
+    if [[ "$1" == regressions || "$1" == answer-regressions ]]; then "$scorer" -u "$script" prepare; fi
     "$native" -u "$script" run
     exec "$scorer" -u "$script" summary ;;
   summary) exec "$scorer" -u "$script" summary ;;
