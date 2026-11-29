@@ -33,37 +33,33 @@ def inputs(task):
 def ifeval_audio(folder):
     from shutil import copyfile
     old = {**flipped_carriers(folder), **tasks.added_carriers(folder)}
-    all_clips = {}
+    directory = folder/"carriers"/"rate+0"
+    directory.mkdir(parents=True, exist_ok=True)
+    for style, clip in old.items():
+        path = directory/f"q00000-azure-{style}.wav"
+        if not path.exists():
+            tmp = path.with_suffix(".tmp")
+            copyfile(clip["audio_file"], tmp)
+            tmp.replace(path)
+        if digest(path) != clip["audio_sha256"]:
+            raise ValueError(f"Different rate-zero {style} carrier")
     e2v = []
-    for rate in carrier.RATES:
-        directory = folder/"carriers"/f"rate{rate:+d}"
-        directory.mkdir(parents=True, exist_ok=True)
-        if rate == 0:
-            for style, clip in old.items():
-                path = directory/f"q00000-azure-{style}.wav"
-                if not path.exists():
-                    tmp = path.with_suffix(".tmp")
-                    copyfile(clip["audio_file"], tmp)
-                    tmp.replace(path)
-                if digest(path) != clip["audio_sha256"]:
-                    raise ValueError(f"Different rate-zero {style} carrier")
-        clips = carrier.carrier_clips(folder/"carriers", SIX, phrase=PHRASE, rates=(rate,))
-        all_clips.update(clips)
-        freeze(directory/"classification-inputs.json", {s:clips[rate,s]["audio_sha256"] for s in SIX})
-        subprocess.run([os.getenv("EMOTION_PYTHON", ".venv-emotion/bin/python"), "-u", "classify_cloud_smoke.py",
-                        "--path", str(directory), "--device", "cpu"], check=True)
-        predictions = carrier.pilot.read_rows(directory/"results-emotion2vec.jsonl")
-        if len(predictions) != len(SIX) or {p["requested_style"] for p in predictions} != set(SIX):
-            raise ValueError("Incomplete carrier classifications")
-        for row in predictions:
-            style = row["requested_style"]
-            wav = Path(clips[rate,style]["audio_file"])
-            if row["audio_path"] != wav.name or row["voice"] != VOICE or row["model"] != "emotion2vec/emotion2vec_plus_large":
-                raise ValueError("Mismatched emotion2vec result")
-            e2v.append(dict(row, rate=rate, audio_sha256=clips[rate,style]["audio_sha256"]))
-            print(f"E2V {rate:+d}% {style}: {row['emotion']} ({max(row['scores']):.1%})", flush=True)
+    clips = carrier.carrier_clips(folder/"carriers", SIX, phrase=PHRASE, rates=(0,))
+    freeze(directory/"classification-inputs.json", {s:clips[0,s]["audio_sha256"] for s in SIX})
+    subprocess.run([os.getenv("EMOTION_PYTHON", ".venv-emotion/bin/python"), "-u", "classify_cloud_smoke.py",
+                    "--path", str(directory), "--device", "cpu"], check=True)
+    predictions = carrier.pilot.read_rows(directory/"results-emotion2vec.jsonl")
+    if len(predictions) != len(SIX) or {p["requested_style"] for p in predictions} != set(SIX):
+        raise ValueError("Incomplete carrier classifications")
+    for row in predictions:
+        style = row["requested_style"]
+        wav = Path(clips[0,style]["audio_file"])
+        if row["audio_path"] != wav.name or row["voice"] != VOICE or row["model"] != "emotion2vec/emotion2vec_plus_large":
+            raise ValueError("Mismatched emotion2vec result")
+        e2v.append(dict(row, rate=0, audio_sha256=clips[0,style]["audio_sha256"]))
+        print(f"E2V normal rate {style}: {row['emotion']} ({max(row['scores']):.1%})", flush=True)
     freeze(folder/"carrier-e2v.json", e2v)
-    return all_clips
+    return clips
 
 
 def make_plan(task, folder, ref, bank, clips):
@@ -79,13 +75,12 @@ def make_plan(task, folder, ref, bank, clips):
     records = []
     styles = SIX if task == "ifeval" else EXTRA
     for q in ids:
-        rate = ref["rates"][q] if task == "ifeval" else 0
         prompt = tasks.mathif.prompt(bank[q]) if task == "mathif" else bank[q]["prompt"]
         for style in styles:
-            clip = clips[rate,style]
+            clip = clips[0,style]
             records.append(dict(question_id=q, condition=style, style=style, voice=VOICE,
                                 audio_file=clip["audio_file"], audio_sha256=clip["audio_sha256"],
-                                carrier_rate=rate, spoken_prompt=PHRASE, prompt=prompt))
+                                carrier_rate=0, spoken_prompt=PHRASE, prompt=prompt))
     return dict(protocol="diffa-flipped-natural-long-carrier-v1", model="diffa", task=task,
                 name=folder.name, seed=42, recipe=ref["recipe"], max_new_tokens=ref["recipe"]["max_new_tokens"],
                 reference_sha256=digest(REFERENCE), bank=bank, records=records)
@@ -154,7 +149,7 @@ def main():
     parser.add_argument("action", choices=("run","summary"))
     args = parser.parse_args()
     task = args.task
-    folder = Path("outputs")/("diffa-ifeval-flipped-long-six" if task=="ifeval" else f"diffa-{task}-flipped-heldout-natural-emotions")
+    folder = Path("outputs")/("diffa-ifeval-flipped-long-six-rate0" if task=="ifeval" else f"diffa-{task}-flipped-heldout-natural-emotions")
     ref = json.loads(REFERENCE.read_text())[task]
     config = folder/"run_config.json"
     if args.action == "summary":
