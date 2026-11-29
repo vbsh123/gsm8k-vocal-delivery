@@ -14,14 +14,14 @@ spoken = fit.spoken
 OUT = Path("outputs/kimi-spoken-ifeval-answer-heldout-x1")
 
 
-def layer_plan(base, ids, layer, source_hash, vector_hash):
+def layer_plan(base, ids, layer, source_hash, vector_hash, *, group="answer"):
     records = {r["question_id"]:r for r in base["records"] if r["condition"] == "neutral"}
-    label = f"neutral-L{layer}-answer-x1"
-    return dict(base, protocol="kimi-spoken-ifeval-heldout-answer-x1-v1",
+    label = f"neutral-L{layer}-{group}-x1"
+    return dict(base, protocol=f"kimi-spoken-ifeval-heldout-{group}-x1-v1",
                 bank={q:base["bank"][q] for q in ids},
                 records=[dict(records[q], condition=label, steering=label) for q in ids],
                 source_sha256=source_hash, split_sha256=digest(spoken.SPLIT),
-                vector_sha256=vector_hash, layer=layer, group="answer", strength=1.)
+                vector_sha256=vector_hash, layer=layer, group=group, strength=1.)
 
 
 def main():
