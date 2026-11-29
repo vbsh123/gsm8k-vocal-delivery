@@ -13,6 +13,9 @@ if [[ ! -x "$scorer" ]]; then scorer="$native"; fi
 case "${1:-}" in
   both)
     if [[ "${2:-start}" == summary ]]; then
+      exec "$scorer" -u kimi_ifeval_audio_heldout.py brief
+    fi
+    if [[ "${2:-start}" == full-summary ]]; then
       status=0
       echo 'Spoken IFEval → PBIF · answer steering transfer'
       bash "$0" transfer summary || status=$?

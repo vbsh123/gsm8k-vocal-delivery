@@ -1,6 +1,7 @@
 """Apply the frozen Kimi L6 angry audio vector to neutral spoken IFEval prompts."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 
@@ -62,7 +63,7 @@ def run(plan):
     spoken.generate(plan, OUT, response_guard=guard)
 
 
-def summary(base, plan):
+def summary(base, plan, *, brief=False):
     if json.loads((OUT / "run_config.json").read_text()) != plan:
         raise ValueError("Held-out configuration differs from the frozen run.")
     controls = {k:r for k,r in saved(spoken.OUTPUT, base).items()
@@ -70,9 +71,14 @@ def summary(base, plan):
     if len(controls) != 2 * len(plan["bank"]):
         raise ValueError("Missing held-out natural controls.")
     spoken.official.setup_official()
-    scores = spoken.report(plan, spoken.official.official_scorer(), OUT, styles=("neutral", LABEL, "angry"),
-                           controls=controls, label="Kimi spoken IFEval L6 audio ×1")
+    if brief:
+        print("Kimi spoken IFEval · L6 audio ×1 vs unsteered neutral")
+    with redirect_stdout(StringIO()) if brief else nullcontext():
+        scores = spoken.report(plan, spoken.official.official_scorer(), OUT, styles=("neutral", LABEL, "angry"),
+                               controls=controls, label="Kimi spoken IFEval L6 audio ×1")
     if not scores:
+        if brief:
+            print(f"0/{len(plan['bank'])} steered responses.")
         return
     selected = set(plan["selection_ids"])
     results = {}
@@ -86,19 +92,21 @@ def summary(base, plan):
             stats = paired([(scores[q,"neutral"][mode]["prompt"], scores[q,LABEL][mode]["prompt"])
                             for q in matched])
             results[cohort][mode] = stats
-            print(f"{cohort} {mode} ({len(matched)}/{len(ids)}): {stats['wins']} rescued, "
+            print(f"{cohort} {mode} ({len(matched)}/{len(ids)}): {stats['baseline_correct']} → {stats['steered_correct']} passes, "
+                  f"{stats['wins']} rescued, "
                   f"{stats['losses']} broken, {stats['gain_pp']:+.2f} pp, exact p={stats['mcnemar_exact_p']:.4g}")
     atomic_text(OUT / "paired-cohorts.json", json.dumps(results, indent=2) + "\n")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "summary"))
-    if parser.parse_args().action == "run":
+    parser.add_argument("action", choices=("run", "summary", "brief"))
+    action = parser.parse_args().action
+    if action == "run":
         with job_lock(OUT):
             _, plan = prepare_plan()
             run(plan)
     elif (OUT / "run_config.json").exists():
-        summary(*prepare_plan())
+        summary(*prepare_plan(), brief=action == "brief")
     else:
         print("Awaiting L6 audio steering on 254 held-out spoken IFEval prompts.")
