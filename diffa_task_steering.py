@@ -43,7 +43,7 @@ def split(task, bank):
     return fit, test
 
 
-def prepare(task, folder):
+def prepare(task, folder, *, transfer=False):
     base = BASE[task]
     config = base / "run_config.json"
     source = json.loads(config.read_text())
@@ -89,8 +89,27 @@ def prepare(task, folder):
                 recipe=recipe, max_new_tokens=1024, collection_ids=fit, test_ids=test,
                 styles=["angry"], orders=[""], records=[
                     dict(inputs[q,"neutral"], condition=LABEL, vector_style="angry") for q in test])
+    if transfer:
+        import diffa_ifbench_transfer as pbif
+        _, receipt, _ = pbif.pbif_vector(recipe, plan["max_new_tokens"], bank)
+        within = BASE["mathif"].with_name("diffa-mathif-flipped-angry-x1")
+        if json.loads((within/"run_config.json").read_text()) != plan:
+            raise ValueError("Within-MathIF run differs in inputs, controls or held-out split")
+        reference = steer.saved(within, plan)
+        within_hash = steer.digest(within/"style-vectors.pt")
+        if (set(reference) != {(q, LABEL) for q in test}
+                or any(r["vectors_sha256"] != within_hash or r["steered_forwards"] <= 0 for r in reference.values())):
+            raise ValueError("Expected all 210 within-MathIF steered comparison responses")
+        plan.update(protocol="diffa-flipped-pbif-to-mathif-v1", collection_ids=[],
+                    vector_file=str(pbif.VECTOR), vector_sha256=steer.digest(pbif.VECTOR),
+                    vector_source_sha256=receipt, within_folder=str(within),
+                    within_sha256=steer.digest(within/"deliveries.jsonl"),
+                    within_config_sha256=steer.digest(within/"run_config.json"))
     steer.freeze(folder/"run_config.json", plan)
-    print(f"{task}: {len(fit)} fit pairs, {len(test)} held-out neutral inputs; primary metric {primary}.", flush=True)
+    if transfer:
+        print(f"Frozen PBIF vector verified; {len(test)} held-out MathIF inputs.", flush=True)
+    else:
+        print(f"{task}: {len(fit)} fit pairs, {len(test)} held-out neutral inputs; primary metric {primary}.", flush=True)
     return plan, source
 
 
@@ -110,13 +129,16 @@ def summary(task, folder, plan):
     n = len(torch.load(fit, map_location="cpu", weights_only=True)["ids"]) if fit.exists() else 0
     steered = steer.saved(folder, plan)
     ids = [q for q in plan["test_ids"] if (q,LABEL) in steered]
-    print(f"{task} angry ×1: fit {n}/{len(plan['collection_ids'])}; steered {len(ids)}/{len(plan['test_ids'])}.", flush=True)
+    if "vector_file" in plan:
+        print(f"PBIF → MathIF: {len(ids)}/{len(plan['test_ids'])} steered responses.", flush=True)
+    else:
+        print(f"{task} angry ×1: fit {n}/{len(plan['collection_ids'])}; steered {len(ids)}/{len(plan['test_ids'])}.", flush=True)
     if not ids:
         return
     if (steer.digest(base/"run_config.json") != plan["source_sha256"]
             or steer.digest(base/"deliveries.jsonl") != plan["controls_sha256"]):
         raise ValueError("Original controls changed")
-    vector_hash = steer.digest(folder/"style-vectors.pt")
+    vector_hash = plan.get("vector_sha256") or steer.digest(folder/"style-vectors.pt")
     if any(r["vectors_sha256"] != vector_hash or r["steered_forwards"] <= 0 for r in steered.values()):
         raise ValueError("Steered response does not match the fitted vector")
     source = json.loads((base/"run_config.json").read_text())
@@ -124,10 +146,22 @@ def summary(task, folder, plan):
     items = [source["bank"][q] for q in ids]
     scored = {style:score(task, items, [rows[q,style]["response"] for q in ids])
               for style,rows in (("neutral",controls),("angry",controls),(LABEL,steered))}
+    pairs = [("neutral", LABEL), ("neutral", "angry")]
+    names = {"neutral":"unsteered neutral", LABEL:"steered neutral", "angry":"natural angry"}
+    if "within_folder" in plan:
+        within = Path(plan["within_folder"])
+        if (steer.digest(within/"deliveries.jsonl") != plan["within_sha256"]
+                or steer.digest(within/"run_config.json") != plan["within_config_sha256"]):
+            raise ValueError("Within-MathIF reference changed")
+        rows = steer.saved(within, json.loads((within/"run_config.json").read_text()))
+        scored["within"] = score(task, items, [rows[q,LABEL]["response"] for q in ids])
+        names.update(within="MathIF-steered neutral")
+        names[LABEL] = "PBIF-steered neutral"
+        pairs.append(("within", LABEL))
     comparisons = {}
     for metric in sorted(scored["neutral"], key=lambda k:k != plan["primary_metric"]):
-        before = scored["neutral"][metric]
-        for label in (LABEL, "angry"):
+        for ref, label in pairs:
+            before = scored[ref][metric]
             after = scored[label][metric]
             diffs = [y-x for x,y in zip(before,after)]
             if metric == "soft":
@@ -138,29 +172,31 @@ def summary(task, folder, plan):
             else:
                 stats = steer.carrier.paired(list(zip(before,after)))
                 ci, p = stats["ci95_gain_pp"], stats["mcnemar_exact_p"]
-            comparisons[f"{metric}/{label}"] = stats
-            name = "steered neutral" if label == LABEL else "natural angry"
+            key = label if ref == "neutral" else f"{label}_vs_{ref}"
+            comparisons[f"{metric}/{key}"] = stats
             flips = "" if metric == "soft" else f", {stats['wins']} rescued / {stats['losses']} broken"
-            print(f"{metric}, {name} vs unsteered neutral: {mean(before):.1%} → {mean(after):.1%}, "
+            print(f"{metric}, {names[label]} vs {names[ref]}: {mean(before):.1%} → {mean(after):.1%}, "
                   f"{100*mean(diffs):+.2f} pp, 95% CI {ci}, p={p}{flips}")
     steer.atomic_text(folder/"summary.json", json.dumps(dict(ids=ids, scores=scored, comparisons=comparisons),indent=2)+"\n")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("task", choices=BASE)
+    parser.add_argument("task", choices=(*BASE, "pbif-mathif"))
     parser.add_argument("action",choices=("run","prepare","summary"))
     args = parser.parse_args()
     folder = Path("outputs")/f"diffa-{args.task}-flipped-angry-x1"
+    transfer = args.task == "pbif-mathif"
+    task = "mathif" if transfer else args.task
     config = folder/"run_config.json"
     if args.action == "summary":
         if config.exists():
-            summary(args.task, folder, json.loads(config.read_text()))
+            summary(task, folder, json.loads(config.read_text()))
         else:
             print(f"{args.task}: awaiting preparation.")
         return
     with steer.job_lock(folder):
-        plan, source = prepare(args.task, folder)
+        plan, source = prepare(task, folder, transfer=transfer)
         if args.action == "prepare":
             return
         rows = steer.saved(folder, plan, repair=True)
@@ -175,9 +211,17 @@ def main():
                     return backend.generate(record, dict(source, prompt=record["prompt"]), capture=False)
                 layers = backend.model.llm_model.model.transformer.blocks
                 receipt = steer.digest(config)
-                vectors = steer.fit_vectors(folder, plan, source, layers[steer.LAYER], generate, receipt)
-                steer.evaluate(folder, plan, rows, layers, generate, vectors, receipt)
-        summary(args.task, folder, plan)
+                if transfer:
+                    import diffa_ifbench_transfer as pbif
+                    vector, source_receipt, _ = pbif.pbif_vector(plan["recipe"], plan["max_new_tokens"], source["bank"])
+                    if source_receipt != plan["vector_source_sha256"] or steer.digest(pbif.VECTOR) != plan["vector_sha256"]:
+                        raise ValueError("PBIF source changed while queued")
+                    vectors = {"angry":vector}
+                else:
+                    vectors = steer.fit_vectors(folder, plan, source, layers[steer.LAYER], generate, receipt)
+                steer.evaluate(folder, plan, rows, layers, generate, vectors, receipt,
+                               vector_file=plan.get("vector_file"))
+        summary(task, folder, plan)
 
 
 if __name__ == "__main__":

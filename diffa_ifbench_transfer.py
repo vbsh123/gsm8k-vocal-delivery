@@ -51,26 +51,31 @@ def controls(target):
     return {q:{s:rows[q,s] for s in ("neutral","angry")} for q in target["bank"]}, checksum
 
 
-def prepare():
+def pbif_vector(recipe, max_new_tokens, bank):
     import torch
-    examples = benchmark.setup_official()
-    bank = {f'ifbench_{r["key"]}':r for r in examples}
-    if len(bank) != 300:
-        raise ValueError("Expected the complete 300-prompt IFBench release")
-    target = make_plan("diffa", BASE, bank)
-    scores, control_hash = controls(target)
     source_file = SOURCE/"run_config.json"
     source = json.loads(source_file.read_text())
     vector, meta = read_vector(VECTOR, "angry", LAYER, "answer")
     receipt = digest(source_file)
     if (source["protocol"] != "diffa-pbif-angry-x1-full-answer-v1"
             or (source["layer"], source["group"], source["strength"]) != (31, "answer", 1.)
-            or source["model_revisions"] != model_revisions() or source["recipe"] != target["recipe"]
+            or source["model_revisions"] != model_revisions() or source["recipe"] != recipe
             or meta["extraction_ids"] != source["collection_ids"] or len(set(meta["extraction_ids"])) != 99
             or set(meta["extraction_ids"]).intersection(bank) or meta["pairs"] != 99
-            or meta["collection_tokens"] != target["max_new_tokens"]
+            or meta["collection_tokens"] != max_new_tokens
             or torch.load(VECTOR, map_location="cpu", weights_only=True)["config_sha256"] != receipt):
         raise ValueError("Incompatible fitted PBIF angry vector or model/decoder settings")
+    return vector, receipt, source
+
+
+def prepare():
+    examples = benchmark.setup_official()
+    bank = {f'ifbench_{r["key"]}':r for r in examples}
+    if len(bank) != 300:
+        raise ValueError("Expected the complete 300-prompt IFBench release")
+    target = make_plan("diffa", BASE, bank)
+    scores, control_hash = controls(target)
+    vector, receipt, source = pbif_vector(target["recipe"], target["max_new_tokens"], bank)
     freeze(OUT/"controls.json", scores)
     records = [dict(r, condition="pbif-angry-x1", vector_style="angry") for r in target["records"] if r["style"] == "neutral"]
     plan = dict(target, protocol="diffa-flipped-pbif-to-ifbench-x1-v1", name=OUT.name, records=records,

@@ -30,6 +30,7 @@ case "${1:-}" in
     bash "$0" answer "${2:-start}"
     bash "$0" audio "${2:-start}"
     exit ;;
+  prefill) script=kimi_ifeval_prefill.py; log=outputs/kimi-spoken-ifeval-first-L27-audio-L0.log ;;
   answer-timing)
     script=kimi_ifeval_answer_heldout.py
     log=outputs/kimi-spoken-ifeval-answer-L27-timing.log
@@ -68,7 +69,7 @@ case "${1:-}" in
     if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)

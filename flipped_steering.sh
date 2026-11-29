@@ -6,8 +6,8 @@ script=diffa_flipped_steering.py
 suffix=emotion-x1
 case "$task" in
   ifeval|pbif) ;;
-  mathif|ifbench|mathif-ifbench) script=diffa_task_steering.py; suffix=angry-x1 ;;
-  *) echo "Usage: bash flipped_steering.sh {ifeval|pbif|mathif|ifbench|mathif-ifbench} {start|run|summary|log|prepare}"; exit 2 ;;
+  mathif|ifbench|pbif-mathif|mathif-ifbench) script=diffa_task_steering.py; suffix=angry-x1 ;;
+  *) echo "Usage: bash flipped_steering.sh {ifeval|pbif|mathif|ifbench|pbif-mathif|mathif-ifbench} {start|run|summary|log|prepare}"; exit 2 ;;
 esac
 mkdir -p outputs
 log="outputs/diffa-${task}-flipped-${suffix}.log"
