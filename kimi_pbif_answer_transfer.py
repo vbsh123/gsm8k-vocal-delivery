@@ -14,11 +14,11 @@ LAYERS = (15, 27)
 OUT = Path("outputs/kimi-pbif-spoken-ifeval-answer-x1")
 
 
-def run_layer(base, layer, direction, vector_hash, folder):
+def run_layer(base, layer, direction, vector_hash, folder, *, protocol="kimi-ifeval-to-spoken-pbif-answer-x1-v1"):
     label = f"neutral-L{layer}-answer-x1"
     records = [dict(r, condition=f"{r['order']}/{label}", steering=label)
                for r in base["records"] if r["style"] == "neutral"]
-    plan = dict(base, protocol="kimi-ifeval-to-spoken-pbif-answer-x1-v1", records=records,
+    plan = dict(base, protocol=protocol, records=records,
                 baseline_sha256=digest(spoken.OUTPUT/"run_config.json"), vector_sha256=vector_hash,
                 layer=layer, strength=1.0)
     freeze(folder/"run_config.json", plan)
