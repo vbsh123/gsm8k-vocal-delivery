@@ -64,9 +64,11 @@ case "${1:-}" in
   transfer) script=kimi_pbif_answer_transfer.py; log=outputs/kimi-pbif-spoken-ifeval-answer-x1.log ;;
   answer-regressions) script=kimi_ifeval_answer_regressions.py; log=outputs/kimi-spoken-ifeval-answer-regressions.log ;;
   regressions) script=kimi_ifeval_audio_regressions.py; log=outputs/kimi-spoken-ifeval-audio-regressions.log ;;
+  audio-variants) script=kimi_ifeval_audio_variants.py; log=outputs/kimi-spoken-ifeval-audio-variants.log
+    if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|answer|answer-strengths|answer-timing|audio|audio-heldout|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)
@@ -77,6 +79,7 @@ case "${2:-start}" in
     [[ "$1" == regressions || "$1" == answer-regressions ]] || exit 2
     exec "$scorer" -u "$script" prepare ;;
   run)
+    if [[ "$1" == audio-variants ]]; then "$scorer" -u "$script" overlap; fi
     if [[ "$1" == regressions || "$1" == answer-regressions ]]; then "$scorer" -u "$script" prepare; fi
     "$native" -u "$script" run
     exec "$scorer" -u "$script" summary ;;

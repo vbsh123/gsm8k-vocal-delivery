@@ -212,6 +212,36 @@ class KimiLayerTests(unittest.TestCase):
         torch.testing.assert_close(run.finish_audio(values, 1), torch.tensor([[4., 6.]]))
         self.assertEqual(len(layer._forward_hooks), 0)
 
+    def test_audio_strength_pair_uses_distinct_vectors_at_prefill_only(self):
+        import kimi_ifeval_audio_variants as variants
+
+        blocks = [Block(0) for _ in range(28)]
+        vector = torch.eye(28)
+        model = SimpleNamespace(alm=SimpleNamespace())
+        def forward(is_continuous_mask):
+            width = 1 if is_continuous_mask is None else is_continuous_mask.shape[1]
+            hidden = torch.zeros(1, width, 28)
+            for block in blocks:
+                hidden, _ = block(hidden)
+            return hidden
+        model.alm.forward = forward
+        ref = dict(layer=6, strength=1., records=[dict(question_id="q", condition="neutral")])
+        plan = variants.make_plan(ref)
+        guard = variants.audio_guard(vector, plan["interventions"])
+        mask = torch.tensor([[False, True, True, False]])
+        with patch.object(variants.held.audio.kimi, "decoder_layers", return_value=blocks):
+            for row in plan["records"]:
+                with guard(model, row):
+                    prefill = model.alm.forward(is_continuous_mask=mask)
+                    expected = torch.zeros_like(prefill)
+                    if row["condition"] == "L6-x1.5":
+                        expected[0, 1:3, 6] = 1.5
+                    else:
+                        expected[0, 1:3, 6] = expected[0, 1:3, 12] = .5
+                    self.assertTrue(torch.equal(prefill, expected))
+                    self.assertFalse(model.alm.forward(is_continuous_mask=None).any())
+                self.assertFalse(model.alm.forward(is_continuous_mask=mask).any())
+
     def test_audio_steering_preserves_instructions_answer_slot_and_cached_steps(self):
         layer = Block(1)
         state = {'mask': torch.tensor([[False, True, True, False]])}
