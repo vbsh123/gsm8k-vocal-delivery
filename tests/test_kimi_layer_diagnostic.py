@@ -48,6 +48,19 @@ def inputs(length=4):
 
 
 class KimiLayerTests(unittest.TestCase):
+    def test_answer_timing_includes_prefill_and_restarts_each_response(self):
+        layer = Block(0)
+        for schedule, edits in (("first", {1}), ("every-third", {1, 4, 7})):
+            for length in (2, 7):
+                with run.steer_layer(layer, torch.ones(3), schedule=schedule):
+                    for step in range(1, length + 1):
+                        hidden = torch.zeros(1, 4 if step == 1 else 1, 3)
+                        values, cache = layer(hidden)
+                        self.assertEqual(cache, "cache-kept")
+                        self.assertTrue((values[:, :-1] == 0).all())
+                        self.assertTrue((values[:, -1] == int(step in edits)).all())
+                self.assertTrue((layer(torch.zeros(1, 1, 3))[0] == 0).all())
+
     def test_selects_all_recoveries_not_six_net_wins_or_strict_only(self):
         rows = []
         # 30 recoveries and 24 losses => six net wins, 30 selected pairs.

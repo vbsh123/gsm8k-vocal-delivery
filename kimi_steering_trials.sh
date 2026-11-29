@@ -30,6 +30,21 @@ case "${1:-}" in
     bash "$0" answer "${2:-start}"
     bash "$0" audio "${2:-start}"
     exit ;;
+  answer-timing)
+    script=kimi_ifeval_answer_heldout.py
+    log=outputs/kimi-spoken-ifeval-answer-L27-timing.log
+    case "${2:-start}" in
+      run)
+        for schedule in first every-third; do
+          "$native" -u "$script" run --layer 27 --schedule "$schedule"
+        done
+        exec bash "$0" answer-timing summary ;;
+      summary)
+        for schedule in all first every-third; do
+          "$scorer" -u "$script" summary --layer 27 --schedule "$schedule" --brief
+        done
+        exit ;;
+    esac ;;
   answer-strengths)
     script=kimi_ifeval_answer_heldout.py
     log=outputs/kimi-spoken-ifeval-answer-L27-strengths.log
@@ -51,7 +66,7 @@ case "${1:-}" in
   regressions) script=kimi_ifeval_audio_regressions.py; log=outputs/kimi-spoken-ifeval-audio-regressions.log ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|answer|answer-strengths|audio|audio-heldout|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|answer|answer-strengths|answer-timing|audio|audio-heldout|regressions|answer-regressions|transfer} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)

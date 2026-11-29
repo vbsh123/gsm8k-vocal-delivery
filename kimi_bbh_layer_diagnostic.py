@@ -274,8 +274,18 @@ def replay_means(model, inputs, calls, include_audio=False):
 
 
 @contextmanager
-def steer_layer(layer, direction, strength=1., group='answer', audio_state=None):
+def steer_layer(layer, direction, strength=1., group='answer', audio_state=None, *, schedule="all"):
+    if schedule not in ("all", "first", "every-third") or (group != "answer" and schedule != "all"):
+        raise ValueError(f"Unsupported steering schedule {schedule} for {group}")
+    prediction = 0
+
     def hook(module, inputs, outputs):
+        nonlocal prediction
+        prediction += 1
+        if schedule == "first" and prediction != 1:
+            return outputs
+        if schedule == "every-third" and (prediction - 1) % 3 != 0:
+            return outputs
         mask = None
         if group == 'audio':
             mask = audio_state.get('mask') if audio_state is not None else None
