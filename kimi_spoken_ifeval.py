@@ -193,7 +193,7 @@ def generate(plan, folder=OUTPUT, *, input_guard=None, response_guard=None):
                     raise ValueError(f"Recording changed: {r['audio_file']}")
                 kimi.seed()
                 prompt = r['prompt'] if 'prompt' in r else plan['prompt']
-                with response_guard(model, plan) if response_guard else nullcontext():
+                with response_guard(model, r) if response_guard else nullcontext():
                     _, response = model.generate(messages(r['audio_file'], prompt), **plan['params'])
                 tokens = text_tokens(model, response)
                 stream.write(json.dumps(dict(r, response=response, response_tokens=tokens, run_config_sha256=checksum))+'\n')

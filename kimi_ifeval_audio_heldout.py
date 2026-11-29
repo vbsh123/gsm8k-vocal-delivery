@@ -42,7 +42,7 @@ def prepare_plan():
     return base, plan
 
 
-def run(plan):
+def audio_vectors(plan):
     import torch
     artifact = torch.load(audio.OUT / "style-vectors.pt", map_location="cpu", weights_only=True)
     vector = artifact["mean_differences"]["angry"]
@@ -52,15 +52,25 @@ def run(plan):
             or vector.shape != (28, 3584) or not vector.isfinite().all()):
         raise ValueError("Incompatible prefill audio vector.")
 
+    return vector
+
+
+def audio_guard(vector, default_layer):
     @contextmanager
-    def guard(model, settings):
+    def guard(model, record):
+        layer = record.get("audio_steering_layer", default_layer)
         with audio.audio_mask(model) as state, audio.kimi.steer_layer(
-            audio.kimi.decoder_layers(model)[LAYER], vector[LAYER], group="audio", audio_state=state
+            audio.kimi.decoder_layers(model)[layer], vector[layer], group="audio", audio_state=state
         ):
             yield
+    return guard
+
+
+def run(plan):
+    vector = audio_vectors(plan)
 
     freeze(OUT / "run_config.json", plan)
-    spoken.generate(plan, OUT, response_guard=guard)
+    spoken.generate(plan, OUT, response_guard=audio_guard(vector, LAYER))
 
 
 def summary(base, plan, *, brief=False):
