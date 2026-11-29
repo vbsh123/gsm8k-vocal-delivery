@@ -102,6 +102,8 @@ def report(task, folder, plan, ref, export):
         raise ValueError("Reference changed since preparation")
     rows = list(carrier.pilot.saved(folder, plan).values())
     print(f"{task} flipped natural: {len(rows)}/{len(plan['records'])} answers.", flush=True)
+    if export and len(rows) != len(plan["records"]):
+        raise ValueError("Generation ended before all planned answers were saved")
     if not rows:
         return
     scores = score(task, plan["bank"], rows)
@@ -147,6 +149,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", choices=SIZES)
     parser.add_argument("action", choices=("run","summary"))
+    parser.add_argument("--wait", action="store_true", help="Wait for any active evaluation of this task before resuming.")
     args = parser.parse_args()
     task = args.task
     folder = Path("outputs")/("diffa-ifeval-flipped-long-six-rate0" if task=="ifeval" else f"diffa-{task}-flipped-heldout-natural-emotions")
@@ -158,7 +161,7 @@ def main():
         else:
             print(f"{task}: awaiting preparation.")
         return
-    with carrier.pilot.job_lock(folder):
+    with carrier.pilot.job_lock(folder, wait=args.wait):
         bank = inputs(task)
         clips = ifeval_audio(folder) if task == "ifeval" else {(0,s):v for s,v in tasks.added_carriers(folder).items()}
         plan = make_plan(task, folder, ref, bank, clips)

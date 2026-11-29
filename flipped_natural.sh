@@ -10,16 +10,28 @@ if [[ -n "${HF_HOME:-}" ]]; then export HF_HUB_CACHE="$HF_HOME/hub" HUGGINGFACE_
 export AZURE_SPEECH_KEY="${AZURE_SPEECH_KEY:-${SPEECH_KEY:-}}"
 export AZURE_SPEECH_REGION="${AZURE_SPEECH_REGION:-${SPEECH_REGION:-}}"
 export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4
+queue=all
+if [[ ${1:-} == ifeval-steer ]]; then
+  shift
+  queue=ifeval-steer
+  log=outputs/diffa-ifeval-default-eval-then-steer.log
+fi
 case "${1:-start}" in
   start)
-    nohup bash flipped_natural.sh run >> "$log" 2>&1 </dev/null &
+    args=(run)
+    if [[ "$queue" == ifeval-steer ]]; then args=(ifeval-steer run); fi
+    nohup bash flipped_natural.sh "${args[@]}" >> "$log" 2>&1 </dev/null &
     echo "Queue PID $! · $log" ;;
   log) exec tail -n 25 -F "$log" ;;
   summary)
+    if [[ "$queue" == ifeval-steer ]]; then
+      "$py" -u diffa_flipped_natural.py ifeval summary
+      exec bash ifeval_default.sh steering summary
+    fi
     if [[ -n "${2:-}" ]]; then exec "$py" -u diffa_flipped_natural.py "$2" summary; fi
     for task in ifeval mathif ifbench; do "$py" -u diffa_flipped_natural.py "$task" summary; done ;;
   run)
-    exec 9>outputs/diffa-flipped-natural-queue.lock
+    exec 9>"${log%.log}.lock"
     flock -n 9 || { echo "Queue already running."; exit 0; }
     run_task() {
       case "$1" in
@@ -36,13 +48,19 @@ case "${1:-start}" in
             "$py" -m pip install absl-py emoji immutabledict langdetect nltk syllapy || return 1
           fi ;;
       esac
-      "$py" -u diffa_flipped_natural.py "$1" run
+      "$py" -u diffa_flipped_natural.py "$1" run "${@:2}"
     }
+    if [[ "$queue" == ifeval-steer ]]; then
+      echo "Starting or joining default-rate DIFFA flipped IFEval."
+      run_task ifeval --wait
+      echo "Natural IFEval complete. Starting four-direction DIFFA steering."
+      exec bash ifeval_default.sh steering run
+    fi
     status=0
     for task in ifeval mathif ifbench; do
       echo "Starting flipped natural $task"
       run_task "$task" || { echo "Failed $task; continuing with the other tasks. See traceback above."; status=1; }
     done
     exit "$status" ;;
-  *) echo "Usage: bash flipped_natural.sh {start|log|summary [ifeval|mathif|ifbench]}" >&2; exit 2 ;;
+  *) echo "Usage: bash flipped_natural.sh [ifeval-steer] {start|log|summary [ifeval|mathif|ifbench]}" >&2; exit 2 ;;
 esac

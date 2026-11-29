@@ -44,9 +44,13 @@ def filenames():
     return ["plan.jsonl", *(f"q00000-azure-{s}.wav" for s in SIX), "carrier-e2v.json"]
 
 
-def pack():
+def natural_files():
     directory = NATURAL/"carriers"/"rate+0"
-    files = {n: ((NATURAL if n == "carrier-e2v.json" else directory)/n).read_bytes() for n in filenames()}
+    return {n: ((NATURAL if n == "carrier-e2v.json" else directory)/n).read_bytes() for n in filenames()}
+
+
+def pack():
+    files = natural_files()
     verified(files)
     dest = Path("outputs")/BUNDLE
     tmp = dest.with_suffix(f".{os.getpid()}.tmp")
@@ -61,15 +65,21 @@ def source(folder, bank, styles):
     from diffa_flipped_natural import REFERENCE, make_plan
     directory = folder/"default-carriers"
     names = filenames()
-    if (directory/"carrier-e2v.json").is_file():
+    cached = (directory/"carrier-e2v.json").is_file()
+    if cached:
         files = {n:(directory/n).read_bytes() for n in names}
         clips = verified(files)
+        if (NATURAL/"carrier-e2v.json").is_file() and clips != verified(natural_files()):
+            raise ValueError("Cached carrier hashes differ from the local natural evaluation")
     else:
-        bundle = next((p/BUNDLE for p in (Path("/workspace"), Path("outputs"), Path(".")) if (p/BUNDLE).is_file()), None)
-        if bundle is None:
-            raise FileNotFoundError(f"Place {BUNDLE} in /workspace or outputs.")
-        with ZipFile(bundle) as archive:
-            files = {n:archive.read(n) for n in names}
+        if (NATURAL/"carrier-e2v.json").is_file():
+            files = natural_files()
+        else:
+            bundle = next((p/BUNDLE for p in (Path("/workspace"), Path("outputs"), Path(".")) if (p/BUNDLE).is_file()), None)
+            if bundle is None:
+                raise FileNotFoundError(f"Place {BUNDLE} in /workspace or outputs.")
+            with ZipFile(bundle) as archive:
+                files = {n:archive.read(n) for n in names}
         clips = verified(files)
         directory.mkdir(parents=True, exist_ok=True)
         for name in names:

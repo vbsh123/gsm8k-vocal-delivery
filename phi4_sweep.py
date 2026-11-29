@@ -47,11 +47,11 @@ def reuse_baselines(plan,output,root):
 
 
 @contextmanager
-def job_lock(output):
+def job_lock(output, *, wait=False):
     """Different settings may run concurrently; duplicate writers cannot."""
     output.mkdir(parents=True,exist_ok=True)
     with (output/'run.lock').open('a') as lock:
-        try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        try:fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:raise SystemExit(f'Already running: {output}') from None
         yield
 
