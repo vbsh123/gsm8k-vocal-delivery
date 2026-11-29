@@ -35,7 +35,14 @@ def run_layer(base, layer, direction, vector_hash, folder):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run","summary"))
-    action = parser.parse_args().action
+    parser.add_argument("--layer", type=int, choices=LAYERS, help="Run a single layer in this worker.")
+    args = parser.parse_args()
+    if args.action == "run" and args.layer is None:
+        fit.run_layer_workers(__file__, LAYERS)
+        return
+    if args.action == "summary" and args.layer is not None:
+        parser.error("--layer applies only to run")
+    action = args.action
     base = json.loads((spoken.OUTPUT/"run_config.json").read_text())
     controls = saved(spoken.OUTPUT, base)
     expected = {(q, f"{o}/{s}") for q in base["bank"] for o in spoken.pbif.ORDERS for s in fit.STYLES}
@@ -43,10 +50,9 @@ def main():
         raise ValueError("Expected complete spoken PBIF neutral/angry controls for 198 requests.")
     if action == "run":
         vector, checksum = fit.source_vector(base)
-        for layer in LAYERS:
-            folder = OUT/f"L{layer}"
-            with job_lock(folder):
-                run_layer(base, layer, vector[layer], checksum, folder)
+        folder = OUT/f"L{args.layer}"
+        with job_lock(folder):
+            run_layer(base, args.layer, vector[args.layer], checksum, folder)
         return
     verifier = spoken.pbif.registry(spoken.source_cache())
     for layer in LAYERS:

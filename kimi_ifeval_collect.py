@@ -1,6 +1,8 @@
 """Collect paired whole-response activations on the fitting half of spoken IFEval."""
 import argparse
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import kimi_bbh_layer_diagnostic as kimi
@@ -11,6 +13,12 @@ from winning_diffa_sweeps import digest, freeze
 
 OUTPUT = Path("outputs/kimi-spoken-ifeval-answer-vectors")
 STYLES = ("neutral", "angry")
+
+
+def run_layer_workers(script, layers):
+    # CUDA contexts live until process exit, even after a model is released.
+    for layer in layers:
+        subprocess.run([sys.executable, "-u", script, "run", "--layer", str(layer)], check=True)
 
 
 def prepare():

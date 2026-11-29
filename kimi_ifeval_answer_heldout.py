@@ -27,7 +27,14 @@ def layer_plan(base, ids, layer, source_hash, vector_hash):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("run","summary"))
-    run = parser.parse_args().action == "run"
+    parser.add_argument("--layer", type=int, choices=LAYERS, help="Run a single layer in this worker.")
+    args = parser.parse_args()
+    if args.action == "run" and args.layer is None:
+        fit.run_layer_workers(__file__, LAYERS)
+        return
+    if args.action == "summary" and args.layer is not None:
+        parser.error("--layer applies only to run")
+    run = args.action == "run"
     if not run and not any((OUT/f"L{l}"/"run_config.json").is_file() for l in LAYERS):
         print("Awaiting preparation. L15 and L27 each have 254 held-out spoken IFEval prompts.")
         return
@@ -54,7 +61,7 @@ def main():
             spoken.official.setup_official()
             scorer = spoken.official.official_scorer()
             vector_hash = digest(fit.OUTPUT/"style-vectors.pt")
-        for layer in LAYERS:
+        for layer in ((args.layer,) if run else LAYERS):
             folder = OUT/f"L{layer}"
             config = folder/"run_config.json"
             plan = layer_plan(base, ids, layer, source_hash, vector_hash)
