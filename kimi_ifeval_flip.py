@@ -104,9 +104,9 @@ def prepare():
     print(f"Prepared 541 written IFEval requests, five styles, {len(records)} answers.")
 
 
-def report(plan):
+def report(plan, output=OUTPUT, styles=STYLES):
     evaluator = spoken.official.official_scorer()
-    scores = spoken.report(plan, evaluator, OUTPUT, styles=STYLES, label="Kimi written IFEval")
+    scores = spoken.report(plan, evaluator, output, styles=styles, label="Kimi written IFEval")
     if not scores:
         return
     metrics = ("strict_prompt","loose_prompt")
@@ -116,8 +116,8 @@ def report(plan):
     ids = [q for q in plan["bank"] if (q,"neutral") in written]
     omnibus = {}
     for metric in metrics:
-        omnibus[metric] = v = carrier.emotion_test(written, ids, STYLES[1:], metric)
-        print(f"{metric} across angry/happy/sad/terrified: Q={v['q']:.2f}, asymptotic p={v['p_asymptotic']:.4g}")
+        omnibus[metric] = v = carrier.emotion_test(written, ids, styles[1:], metric)
+        print(f"{metric} across {'/'.join(styles[1:])}: Q={v['q']:.2f}, asymptotic p={v['p_asymptotic']:.4g}")
     # Score both placements on the same prompts, using the same checkers.
     from run_diffa_spoken_prompt import saved
     heard = {}
@@ -147,7 +147,7 @@ def report(plan):
                 changes[s][metric] = v
                 print(f"Written minus spoken change in {s}-neutral gap / {metric}, N={len(common)}: "
                       f"{v['interaction_pp']:+.2f} pp, CI={v['ci95_pp']}, p={v['p']}")
-    atomic_text(OUTPUT/"placement-summary.json",json.dumps(dict(written_ids=ids,omnibus=omnibus,
+    atomic_text(output/"placement-summary.json",json.dumps(dict(written_ids=ids,omnibus=omnibus,
                 matched_spoken_ids=common,placement_changes=changes),indent=2)+"\n")
 
 

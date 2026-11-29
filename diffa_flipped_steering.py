@@ -79,8 +79,9 @@ def condition(order, style):
     return f"{order}/{style}" if order else style
 
 
-def prepare(task, folder):
-    clips = unpack(task, folder)
+def prepare(task, folder, *, default_rate=False):
+    if not default_rate:
+        clips = unpack(task, folder)
     if task == "pbif":
         bank = pbif.question_bank(folder/"upstream")
         styles = pbif.ADDED_STYLES
@@ -91,7 +92,11 @@ def prepare(task, folder):
     else:
         bank = written.bank()
         styles = written.STYLES[1:]
-        source = carrier.build_plan(bank, clips, written.STYLES)
+        if default_rate:
+            from ifeval_default_carriers import source as default_source
+            source = default_source(folder, bank, written.STYLES)
+        else:
+            source = carrier.build_plan(bank, clips, written.STYLES)
         fit, test = ifeval_split(bank)
         orders = ("",)
     src = folder/"source.json"
@@ -268,10 +273,13 @@ def overlap(folder, plan):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("task", choices=tuple(MANIFESTS))
+    parser.add_argument("task", choices=(*MANIFESTS, "ifeval-default"))
     parser.add_argument("action", choices=("prepare","run","summary","overlap"))
     args = parser.parse_args()
     folder = Path("outputs")/f"diffa-{args.task}-flipped-emotion-x1"
+    default_rate = args.task == "ifeval-default"
+    if default_rate:
+        args.task = "ifeval"
     config = folder/"run_config.json"
     if args.action == "overlap":
         if args.task != "ifeval":
@@ -285,7 +293,7 @@ def main():
             print("Awaiting preparation.")
         return
     with job_lock(folder):
-        plan, source = prepare(args.task, folder)
+        plan, source = prepare(args.task, folder, default_rate=default_rate)
         if args.action == "prepare":
             return
         rows = saved(folder, plan, repair=True)
