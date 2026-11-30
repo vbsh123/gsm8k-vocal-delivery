@@ -1,0 +1,48 @@
+import unittest
+from unittest.mock import patch
+
+import torch
+
+import kimi_pbif_heads as heads
+
+
+class HeadSteeringTest(unittest.TestCase):
+    def test_out_of_fold_projection_ranks_outcome_head(self):
+        rng = torch.Generator().manual_seed(13)
+        x = torch.randn(80,2,24,4,generator=rng)
+        y = torch.randn(80,2,generator=rng)
+        x[:,:,3,0] = 5 + y
+        scores = heads.rank_heads(x,y)
+        self.assertEqual(scores.argmax().item(), 3)
+        self.assertGreater(scores[3].item(), .98)
+        groups = heads.head_groups(scores, x.mean((0,1)), count=3, heads=8)
+        selected, control = groups["selected"], groups["random"]
+        for a,b in zip(selected,control):
+            self.assertEqual(a["layer"],b["layer"])
+            torch.testing.assert_close(a["delta"].norm(), b["delta"].norm())
+        self.assertFalse({(e["layer"],e["head"]) for e in selected} &
+                         {(e["layer"],e["head"]) for e in control})
+
+    def test_only_target_head_at_last_position_changes(self):
+        projection = torch.nn.Linear(8,8,bias=False)
+        projection.weight.data.copy_(torch.eye(8))
+        x = torch.zeros(1,5,8)
+        edits = [dict(layer=0,head=1,delta=torch.tensor([1.,-1.]))]
+        with patch.object(heads,"WIDTH",2), heads.edit_heads([projection],edits,2.):
+            for length in (5,1):
+                output = projection(x[:,:length])
+                expected = torch.zeros_like(output)
+                expected[:,-1,2:4] = torch.tensor([2.,-2.])
+                torch.testing.assert_close(output, expected)
+        torch.testing.assert_close(projection(x), torch.zeros_like(x))
+
+    def test_paired_primary_uses_whole_requests(self):
+        scores = {}
+        for i,order in enumerate(heads.ORDERS):
+            scores["complete",order,"neutral"] = [False]*7
+            scores["complete",order,"selected"] = [True]*(1+i)+[False]*(6-i)
+        scores["partial",heads.ORDERS[0],"neutral"] = [True]*7
+        scores["partial",heads.ORDERS[0],"selected"] = [False]*7
+        result = heads.compare(["complete","partial"], scores, "selected","neutral")
+        self.assertEqual((result["n"], result["rescued"], result["broken"]), (1,3,0))
+        self.assertAlmostEqual(result["gain_pp"], 300/14)

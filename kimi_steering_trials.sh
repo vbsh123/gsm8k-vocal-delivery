@@ -63,6 +63,26 @@ case "${1:-}" in
         exit ;;
     esac ;;
   answer) script=kimi_ifeval_answer_heldout.py; log=outputs/kimi-spoken-ifeval-answer-heldout-x1.log ;;
+  pbif-heads)
+    script=kimi_pbif_heads.py
+    log=outputs/kimi-pbif-spoken-angry-heads.log
+    case "${2:-start}" in
+      run|screen)
+        mkdir -p outputs
+        exec 9>outputs/kimi-pbif-spoken-angry-heads-queue.lock
+        flock -n 9 || { echo 'PBIF head experiment already running.'; exit 0; }
+        "$native" -u "$script" capture
+        "$scorer" -u "$script" select
+        if [[ "$2" == screen ]]; then exit; fi
+        "$native" -u "$script" validation
+        "$scorer" -u "$script" choose
+        "$native" -u "$script" heldout
+        exec "$scorer" -u "$script" summary ;;
+      screen-start)
+        mkdir -p outputs
+        nohup bash "$0" "$1" screen >> "$log" 2>&1 </dev/null &
+        echo "$1 screen PID $! · $log"; exit ;;
+    esac ;;
   pbif-fit) script=kimi_pbif_spoken_steering.py; log=outputs/kimi-pbif-spoken-angry-answer-x1.log ;;
   transfer) script=kimi_pbif_answer_transfer.py; log=outputs/kimi-pbif-spoken-ifeval-answer-x1.log ;;
   answer-regressions) script=kimi_ifeval_answer_regressions.py; log=outputs/kimi-spoken-ifeval-answer-regressions.log ;;
@@ -71,7 +91,7 @@ case "${1:-}" in
     if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)
@@ -79,7 +99,7 @@ case "${2:-start}" in
     nohup bash "$0" "$1" run >> "$log" 2>&1 < /dev/null &
     echo "$1 PID $! · $log" ;;
   prepare)
-    [[ "$1" == regressions || "$1" == answer-regressions || "$1" == pbif-fit ]] || exit 2
+    [[ "$1" == regressions || "$1" == answer-regressions || "$1" == pbif-fit || "$1" == pbif-heads ]] || exit 2
     exec "$scorer" -u "$script" prepare ;;
   run)
     if [[ "$1" == audio-variants ]]; then "$scorer" -u "$script" overlap; fi
