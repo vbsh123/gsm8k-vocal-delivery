@@ -223,7 +223,8 @@ def select(plan, base, controls):
 
 
 @contextmanager
-def edit_heads(modules, edits, strength):
+def edit_heads(modules, edits, strength, *, first_only=False):
+    edited_modules = set()
     by_layer = {}
     for e in edits:
         by_layer.setdefault(e["layer"], []).append(e)
@@ -233,6 +234,10 @@ def edit_heads(modules, edits, strength):
             # Transfer the small vectors once per response, outside the generation loop.
             shifts = [(e["head"]*WIDTH,e["delta"].to(module.weight)*strength) for e in group]
             def add(module, args, shifts=shifts):
+                if first_only:
+                    if module in edited_modules:
+                        return None
+                    edited_modules.add(module)
                 hidden, = args
                 updated = hidden.clone()
                 for start,delta in shifts:
@@ -248,7 +253,7 @@ def trials(stage, plan, base):
     if artifact["selection_sha256"] != digest(OUT/"head-selection.json"):
         raise ValueError("Head selection and vectors differ")
     strength = None
-    if stage == "heldout":
+    if stage != "validation":
         choice = json_file("strength.json")
         if choice["validation_config_sha256"] != digest(OUT/"validation/run_config.json") or choice["vectors_sha256"] != digest(path):
             raise ValueError("Validation strength and selected vectors differ")
@@ -262,10 +267,13 @@ def trials(stage, plan, base):
     recipe = dict(base, protocol=plan["protocol"], bank={q:base["bank"][q] for q in ids}, records=records,
                   fit_config_sha256=digest(OUT/"run_config.json"), vectors_sha256=digest(path),
                   arms={a:list(v) for a,v in arms.items()})
+    first_only = stage == "heldout-first"
+    if first_only:
+        recipe["edit_schedule"] = "first prediction only"
     freeze(folder/"run_config.json", recipe)
     def guard(model,r):
         group,alpha = arms[r["arm"]]
-        return edit_heads(projections(model), artifact["groups"][group], alpha)
+        return edit_heads(projections(model), artifact["groups"][group], alpha, first_only=first_only)
     fit.spoken.generate(recipe, folder, input_guard=spoken.long_audio_guard, response_guard=guard)
 
 
@@ -312,7 +320,7 @@ def score_stage(stage, base, controls):
     # Compare the natural reference on exactly the same completed requests as both interventions.
     matched = [q for q in ids if all((q,o,a) in scores for o in ORDERS for a in recipe["arms"])]
     pairs = [(a,"neutral") for a in recipe["arms"]] + [("angry","neutral")]
-    if stage=="heldout":
+    if stage!="validation":
         pairs.append(("selected","random"))
     results = {}
     for arm,ref in pairs:
@@ -321,13 +329,28 @@ def score_stage(stage, base, controls):
         if v["n"]:
             print(f"  {arm} vs {ref}, {v['n']} requests: {v['gain_pp']:+.2f} pp, 95% CI {v['ci95_pp']}, "
                   f"p={v['p']}, {v['rescued']} rescued / {v['broken']} broken constraints")
-    if stage == "heldout" and matched:
+    if stage != "validation" and matched:
         for order in ORDERS:
             v = compare(matched, scores, "selected", "neutral", (order,))
             results[f"selected/neutral/{order}"] = v
             print(f"  {order} selected vs neutral: {v['gain_pp']:+.2f} pp, 95% CI {v['ci95_pp']}, p={v['p']}")
     if len(matched)==len(ids):
         freeze(folder/"paired-results.json", results)
+    if stage == "heldout-first" and (OUT/"heldout/run_config.json").exists():
+        every_recipe = json_file("heldout/run_config.json")
+        if dict(every_recipe, edit_schedule="first prediction only") != recipe:
+            raise ValueError("The timing arms must share the same inputs, vectors, strength and records")
+        for (q,_), r in prior.saved(OUT/"heldout", every_recipe).items():
+            scores[q,r["order"],r["arm"]+"-every"] = bits(base,q,r,verifier)
+        timing = {}
+        for arm in recipe["arms"]:
+            v = compare(matched, scores, arm, arm+"-every")
+            timing[arm] = v
+            if v["n"]:
+                print(f"  {arm} first vs every, {v['n']} requests: {v['gain_pp']:+.2f} pp, "
+                      f"95% CI {v['ci95_pp']}, p={v['p']}")
+        if all(v["n"] == len(ids) for v in timing.values()):
+            freeze(folder/"paired-timing.json", timing)
     return results
 
 
@@ -343,7 +366,7 @@ def summary(plan, base, controls):
         print(f"Selected [layer, head]: {s['heads']['selected']}; validation correlation {s['validation_correlation']:+.3f}")
     if (OUT/"strength.json").exists():
         print(f"Frozen strength: {json_file('strength.json')['strength']}×")
-    for stage in ("validation","heldout"):
+    for stage in ("validation","heldout","heldout-first"):
         if (OUT/stage/"run_config.json").exists():
             score_stage(stage, base, controls)
 
@@ -351,7 +374,7 @@ def summary(plan, base, controls):
 def main():
     global OUT
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("prepare","capture","select","validation","choose","heldout","summary"))
+    p.add_argument("action", choices=("prepare","capture","select","validation","choose","heldout","heldout-first","summary"))
     p.add_argument("--whole-answer", action="store_true", help="Average pre-o_proj heads over all natural predictions")
     args = p.parse_args()
     if args.whole_answer:

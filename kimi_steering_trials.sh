@@ -64,6 +64,27 @@ case "${1:-}" in
         exit ;;
     esac ;;
   answer) script=kimi_ifeval_answer_heldout.py; log=outputs/kimi-spoken-ifeval-answer-heldout-x1.log ;;
+  pbif-heads-compare)
+    log=outputs/kimi-pbif-spoken-head-timing-comparison.log
+    case "${2:-start}" in
+      run)
+        mkdir -p outputs
+        exec 8>outputs/kimi-pbif-spoken-head-timing-comparison.lock
+        flock -n 8 || { echo 'Head timing comparison already queued.'; exit 0; }
+        for mode in pbif-heads pbif-heads-whole; do
+          echo "$mode"
+          bash "$0" "$mode" resume
+        done
+        exit ;;
+      summary)
+        for mode in pbif-heads pbif-heads-whole; do
+          echo "$mode"
+          bash "$0" "$mode" summary
+        done
+        exit ;;
+      start|log) ;;
+      *) exit 2 ;;
+    esac ;;
   pbif-heads|pbif-heads-whole)
     script=kimi_pbif_heads.py
     stem=outputs/kimi-pbif-spoken-angry-heads
@@ -73,16 +94,23 @@ case "${1:-}" in
     fi
     log="$stem.log"
     case "${2:-start}" in
-      run|screen)
+      run|screen|resume)
         mkdir -p outputs
         exec 9>"$stem-queue.lock"
-        flock -n 9 || { echo 'PBIF head experiment already running.'; exit 0; }
+        if [[ "$2" == resume ]]; then
+          flock 9
+        else
+          flock -n 9 || { echo 'PBIF head experiment already running.'; exit 0; }
+        fi
         "$native" -u "$script" capture "${script_args[@]}"
         "$scorer" -u "$script" select "${script_args[@]}"
         if [[ "$2" == screen ]]; then exit; fi
         "$native" -u "$script" validation "${script_args[@]}"
         "$scorer" -u "$script" choose "${script_args[@]}"
         "$native" -u "$script" heldout "${script_args[@]}"
+        if [[ "$1" == pbif-heads-whole ]]; then
+          "$native" -u "$script" heldout-first "${script_args[@]}"
+        fi
         exec "$scorer" -u "$script" summary "${script_args[@]}" ;;
       screen-start)
         mkdir -p outputs
@@ -97,7 +125,7 @@ case "${1:-}" in
     if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)

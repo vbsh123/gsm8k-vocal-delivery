@@ -36,6 +36,23 @@ class HeadSteeringTest(unittest.TestCase):
                 torch.testing.assert_close(output, expected)
         torch.testing.assert_close(projection(x), torch.zeros_like(x))
 
+    def test_first_only_edits_prefill_once_per_layer_and_resets_per_response(self):
+        modules = [torch.nn.Linear(4, 4, bias=False) for _ in range(2)]
+        with torch.no_grad():
+            for module in modules:
+                module.weight.copy_(torch.eye(4))
+        edits = [dict(layer=i, head=1, delta=torch.ones(2)) for i in range(2)]
+        for _ in range(2):
+            with patch.object(heads, "WIDTH", 2), heads.edit_heads(modules, edits, 2., first_only=True):
+                for length, first in ((4, True), (1, False), (1, False)):
+                    hidden = torch.zeros(1, length, 4)
+                    expected = hidden.clone()
+                    if first:
+                        expected[0,-1,2:] = 2.
+                    for module in modules:
+                        torch.testing.assert_close(module(hidden), expected)
+            self.assertTrue(all(not m._forward_pre_hooks for m in modules))
+
     def test_whole_answer_capture_weights_predictions_and_separates_layers(self):
         modules = [torch.nn.Identity(), torch.nn.Identity()]
         class NativeReplay:
