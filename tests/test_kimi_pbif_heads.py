@@ -36,6 +36,38 @@ class HeadSteeringTest(unittest.TestCase):
                 torch.testing.assert_close(output, expected)
         torch.testing.assert_close(projection(x), torch.zeros_like(x))
 
+    def test_whole_answer_capture_weights_predictions_and_separates_layers(self):
+        modules = [torch.nn.Identity(), torch.nn.Identity()]
+        class NativeReplay:
+            def generate(self, messages, max_new_tokens):
+                for step in range(max_new_tokens):
+                    for layer, module in enumerate(modules):
+                        # Prefill includes older prompt positions that should never be pooled.
+                        hidden = torch.full((1, 3 if step == 0 else 1, 4), 1000.)
+                        hidden[0,-1] = torch.arange(4.) + 2*step + 10*layer
+                        module(hidden)
+                return None, "natural replay"
+
+        with patch.object(heads, "HEADS", 2), patch.object(heads, "WIDTH", 2), patch.object(heads.fit.kimi, "seed"):
+            base = {"params": {"max_new_tokens": 3}, "prompt": "Listen"}
+            for whole, expected_count in ((False, 1), (True, 3)):
+                result, count, text = heads.head_capture(NativeReplay(), modules, {"audio_file": "input.wav"},
+                                                         base, whole_answer=whole)
+                self.assertEqual((count, text), (expected_count, "natural replay"))
+                first = torch.arange(4.).reshape(2, 2) + expected_count - 1
+                torch.testing.assert_close(result, torch.stack([first, first + 10]))
+                self.assertTrue(all(not m._forward_pre_hooks for m in modules))
+
+    def test_whole_answer_preserves_split_and_has_own_protocol(self):
+        split = dict(collection_ids=list(range(99)), test_ids=list(range(99, 198)), source_sha256="test")
+        first = heads.config({"prompt": "Listen"}, split)
+        whole = heads.config({"prompt": "Listen"}, split, whole_answer=True)
+        self.assertNotEqual(first["protocol"], whole["protocol"])
+        for key, size in (("rank_ids", 80), ("validation_ids", 19), ("test_ids", 99)):
+            self.assertEqual(first[key], whole[key])
+            self.assertEqual(len(whole[key]), size)
+        self.assertEqual(len(set(whole["rank_ids"] + whole["validation_ids"] + whole["test_ids"])), 198)
+
     def test_paired_primary_uses_whole_requests(self):
         scores = {}
         for i,order in enumerate(heads.ORDERS):

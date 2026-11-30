@@ -20,9 +20,9 @@ TOP, FOLDS = 8, 5
 STRENGTHS = (1., 2.)
 
 
-def config(base, split):
+def config(base, split, *, whole_answer=False):
     # split_requests already shuffled deterministically, by request.
-    return dict(protocol="kimi-spoken-pbif-attention-heads-v1", source_sha256=split["source_sha256"],
+    plan = dict(protocol="kimi-spoken-pbif-attention-heads-v1", source_sha256=split["source_sha256"],
                 rank_ids=split["collection_ids"][:-19], validation_ids=split["collection_ids"][-19:],
                 test_ids=split["test_ids"], folds=FOLDS, top=TOP, random_seed=42, strengths=list(STRENGTHS),
                 layers=LAYERS, heads=HEADS, head_width=WIDTH, prompt=base["prompt"],
@@ -31,6 +31,12 @@ def config(base, split):
                           "request-grouped folds, both orders centered within training fold",
                 edit="Last prediction position on every native forward; random heads matched by layer and vector norm",
                 primary="Mean paired constraint-fraction change across both orders, equal weight per request")
+    if whole_answer:
+        plan.update(protocol="kimi-spoken-pbif-attention-heads-whole-answer-v1", pooling="whole-answer",
+                    fit="Mean last position before self_attn.o_proj over all native prediction forwards "
+                        "per natural response, then angry minus neutral, equal weight per order and request",
+                    outcome_source="Official constraint checks on the same replay texts used for capture")
+    return plan
 
 
 def json_file(name):
@@ -48,26 +54,36 @@ def projections(model):
     return result
 
 
-def head_capture(model, modules, record, base):
-    values = []
+def head_capture(model, modules, record, base, *, whole_answer=False):
+    totals = [None] * len(modules)
+    counts = [0] * len(modules)
 
-    def capture(module, args):
-        hidden, = args
-        if hidden.ndim != 3 or hidden.shape[0] != 1:
-            raise ValueError("Expected a single native prefill sequence")
-        values.append(hidden[0,-1].detach().float().reshape(HEADS, WIDTH))
+    def capture_at(index):
+        def capture(module, args):
+            hidden, = args
+            if hidden.ndim != 3 or hidden.shape[0] != 1 or hidden.shape[-1] != HEADS*WIDTH:
+                raise ValueError("Expected one native Kimi sequence at the head output projection")
+            last = hidden[0, -1].detach().reshape(HEADS, WIDTH)
+            if totals[index] is None:
+                totals[index] = last.to(dtype=torch.float32, copy=True)
+            else:
+                totals[index].add_(last)
+            counts[index] += 1
+        return capture
 
+    params = base["params"] if whole_answer else dict(base["params"], max_new_tokens=1)
     fit.kimi.seed()
     with ExitStack() as stack:
-        for module in modules:
-            stack.callback(module.register_forward_pre_hook(capture).remove)
-        model.generate(messages(record["audio_file"], base["prompt"]), **dict(base["params"], max_new_tokens=1))
-    if len(values) != len(modules):
-        raise ValueError("Expected exactly one prefill call to each attention output projection")
-    return torch.stack(values).cpu()
+        for index, module in enumerate(modules):
+            stack.callback(module.register_forward_pre_hook(capture_at(index)).remove)
+        _, response = model.generate(messages(record["audio_file"], record.get("prompt", base["prompt"])), **params)
+    if not counts or min(counts) < 1 or len(set(counts)) != 1 or (not whole_answer and counts[0] != 1):
+        raise ValueError(f"Inconsistent head capture counts per layer: {counts}")
+    return torch.stack([total.div_(counts[0]).cpu() for total in totals]), counts[0], response
 
 
 def capture_pairs(plan, base):
+    whole_answer = plan.get("pooling") == "whole-answer"
     receipt = digest(OUT/"run_config.json")
     directory = OUT/"captures"
     directory.mkdir(exist_ok=True)
@@ -82,16 +98,23 @@ def capture_pairs(plan, base):
         with spoken.long_audio_guard(model, dict(base, records=list(records.values()))):
             for i,q in enumerate(pending, len(ids)-len(pending)+1):
                 deltas = []
+                replays = {}
                 for order in ORDERS:
                     pair = []
                     for style in fit.STYLES:
                         record = records[q,order,style]
                         if digest(record["audio_file"]) != record["audio_sha256"]:
                             raise ValueError(f"Changed audio for {q}/{order}/{style}")
-                        pair.append(head_capture(model, modules, record, base))
+                        means, count, response = head_capture(model, modules, record, base, whole_answer=whole_answer)
+                        pair.append(means)
+                        if whole_answer:
+                            replays[record["condition"]] = dict(response=response, prediction_forwards=count)
                     deltas.append(pair[1]-pair[0])
-                fit.kimi.atomic_save(directory/f"{q}.pt", dict(q=q, config_sha256=receipt, deltas=torch.stack(deltas)))
-                print(f"First prediction captured {i}/{len(ids)} requests", flush=True)
+                item = dict(q=q, config_sha256=receipt, deltas=torch.stack(deltas))
+                if whole_answer:
+                    item["replays"] = replays
+                fit.kimi.atomic_save(directory/f"{q}.pt", item)
+                print(f"Head activations captured {i}/{len(ids)} requests", flush=True)
 
 
 def correlation(x, y):
@@ -149,6 +172,7 @@ def select(plan, base, controls):
     receipt = digest(OUT/"run_config.json")
     verifier = spoken.pbif.registry(spoken.source_cache())
     x, y = [], []
+    replay_differences = []
     for q in ids:
         item = prior.read_tensor(OUT/"captures"/f"{q}.pt")
         delta = item["deltas"]
@@ -158,9 +182,21 @@ def select(plan, base, controls):
         x.append(delta.flatten(1,2))
         changes = []
         for order in ORDERS:
-            neutral, angry = [sum(bits(base,q,controls[q,f"{order}/{s}"],verifier)) for s in fit.STYLES]
-            changes.append(angry-neutral)
+            counts = []
+            for style in fit.STYLES:
+                condition = f"{order}/{style}"
+                natural = controls[q,condition]
+                row = natural
+                if plan.get("pooling") == "whole-answer":
+                    row = item["replays"][condition]
+                    if row["response"] != natural["response"]:
+                        replay_differences.append([q, condition])
+                counts.append(sum(bits(base, q, row, verifier)))
+            changes.append(counts[1] - counts[0])
         y.append(changes)
+    if plan.get("pooling") == "whole-answer":
+        freeze(OUT/"replay-agreement.json", dict(total=len(ids)*len(ORDERS)*len(fit.STYLES),
+                                                changed=replay_differences))
     freeze(OUT/"fit-outcomes.json", dict(orders=list(ORDERS), angry_minus_neutral=dict(zip(ids,y,strict=True))))
     x, y = torch.stack(x), torch.tensor(y,dtype=torch.float32)
     n = len(plan["rank_ids"])
@@ -297,7 +333,11 @@ def score_stage(stage, base, controls):
 
 def summary(plan, base, controls):
     captures = sum((OUT/"captures"/f"{q}.pt").exists() for q in plan["rank_ids"]+plan["validation_ids"])
-    print(f"First-prediction captures: {captures}/99 requests (two orders, both deliveries).")
+    label = "Whole-answer" if plan.get("pooling") == "whole-answer" else "First-prediction"
+    print(f"{label} captures: {captures}/99 requests (two orders, both deliveries).")
+    if (OUT/"replay-agreement.json").exists():
+        agreement = json_file("replay-agreement.json")
+        print(f"Capture texts differing from archived natural controls: {len(agreement['changed'])}/{agreement['total']}")
     if (OUT/"head-selection.json").exists():
         s = json_file("head-selection.json")
         print(f"Selected [layer, head]: {s['heads']['selected']}; validation correlation {s['validation_correlation']:+.3f}")
@@ -309,11 +349,15 @@ def summary(plan, base, controls):
 
 
 def main():
+    global OUT
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("action", choices=("prepare","capture","select","validation","choose","heldout","summary"))
+    p.add_argument("--whole-answer", action="store_true", help="Average pre-o_proj heads over all natural predictions")
     args = p.parse_args()
+    if args.whole_answer:
+        OUT = Path("outputs/kimi-pbif-spoken-angry-heads-whole-answer")
     base, controls, split = prior.inputs()
-    plan = config(base, split)
+    plan = config(base, split, whole_answer=args.whole_answer)
     if args.action=="summary":
         summary(plan, base, controls)
         return

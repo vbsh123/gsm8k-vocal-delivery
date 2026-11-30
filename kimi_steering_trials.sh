@@ -10,6 +10,7 @@ if [[ ! -x "$native" ]] && command -v conda >/dev/null; then
 fi
 scorer="${DIFFA_PYTHON:-.venv-diffa/bin/python}"
 if [[ ! -x "$scorer" ]]; then scorer="$native"; fi
+script_args=()
 case "${1:-}" in
   both)
     if [[ "${2:-start}" == summary ]]; then
@@ -63,21 +64,26 @@ case "${1:-}" in
         exit ;;
     esac ;;
   answer) script=kimi_ifeval_answer_heldout.py; log=outputs/kimi-spoken-ifeval-answer-heldout-x1.log ;;
-  pbif-heads)
+  pbif-heads|pbif-heads-whole)
     script=kimi_pbif_heads.py
-    log=outputs/kimi-pbif-spoken-angry-heads.log
+    stem=outputs/kimi-pbif-spoken-angry-heads
+    if [[ "$1" == pbif-heads-whole ]]; then
+      stem+=-whole-answer
+      script_args=(--whole-answer)
+    fi
+    log="$stem.log"
     case "${2:-start}" in
       run|screen)
         mkdir -p outputs
-        exec 9>outputs/kimi-pbif-spoken-angry-heads-queue.lock
+        exec 9>"$stem-queue.lock"
         flock -n 9 || { echo 'PBIF head experiment already running.'; exit 0; }
-        "$native" -u "$script" capture
-        "$scorer" -u "$script" select
+        "$native" -u "$script" capture "${script_args[@]}"
+        "$scorer" -u "$script" select "${script_args[@]}"
         if [[ "$2" == screen ]]; then exit; fi
-        "$native" -u "$script" validation
-        "$scorer" -u "$script" choose
-        "$native" -u "$script" heldout
-        exec "$scorer" -u "$script" summary ;;
+        "$native" -u "$script" validation "${script_args[@]}"
+        "$scorer" -u "$script" choose "${script_args[@]}"
+        "$native" -u "$script" heldout "${script_args[@]}"
+        exec "$scorer" -u "$script" summary "${script_args[@]}" ;;
       screen-start)
         mkdir -p outputs
         nohup bash "$0" "$1" screen >> "$log" 2>&1 </dev/null &
@@ -91,7 +97,7 @@ case "${1:-}" in
     if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)
@@ -99,14 +105,14 @@ case "${2:-start}" in
     nohup bash "$0" "$1" run >> "$log" 2>&1 < /dev/null &
     echo "$1 PID $! · $log" ;;
   prepare)
-    [[ "$1" == regressions || "$1" == answer-regressions || "$1" == pbif-fit || "$1" == pbif-heads ]] || exit 2
-    exec "$scorer" -u "$script" prepare ;;
+    [[ "$1" == regressions || "$1" == answer-regressions || "$1" == pbif-fit || "$1" == pbif-heads || "$1" == pbif-heads-whole ]] || exit 2
+    exec "$scorer" -u "$script" prepare "${script_args[@]}" ;;
   run)
     if [[ "$1" == audio-variants ]]; then "$scorer" -u "$script" overlap; fi
     if [[ "$1" == regressions || "$1" == answer-regressions ]]; then "$scorer" -u "$script" prepare; fi
     "$native" -u "$script" run
     exec "$scorer" -u "$script" summary ;;
-  summary) exec "$scorer" -u "$script" summary ;;
+  summary) exec "$scorer" -u "$script" summary "${script_args[@]}" ;;
   log) exec tail -n 20 -F "$log" ;;
   *) exit 2 ;;
 esac
