@@ -29,7 +29,8 @@ def geometry(shifts, original):
 def inputs():
     base, controls, split = prior.inputs()
     original = prior.read_tensor(prior.vector_file())
-    if (original["config_sha256"] != digest(prior.OUT/"run_config.json") or original["plan"] != split
+    if (original["config_sha256"] != digest(prior.OUT/"run_config.json")
+            or any(original.get(key) != value for key, value in split.items())
             or original["vector"].shape != (28, 3584) or not original["vector"].isfinite().all()):
         raise ValueError("Original spoken PBIF whole-answer vector does not match the frozen fit")
     reference = original["vector"][list(READOUTS)]

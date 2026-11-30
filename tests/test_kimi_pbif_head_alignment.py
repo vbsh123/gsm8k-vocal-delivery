@@ -11,6 +11,32 @@ import kimi_pbif_head_alignment as align
 
 
 class AlignmentTest(unittest.TestCase):
+    def test_inputs_load_original_collector_output(self):
+        prior = align.prior
+        with tempfile.TemporaryDirectory() as tmp, patch.object(prior, "OUT", Path(tmp)):
+            plan = dict(collection_ids=["fit"], test_ids=["held"], source_sha256="source", layers=list(range(28)))
+            base = dict(records=[])
+            align.freeze(prior.OUT/"run_config.json", plan)
+            receipt = align.digest(prior.OUT/"run_config.json")
+            (prior.OUT/"captures").mkdir()
+            levels = torch.arange(28.).unsqueeze(1).expand(28, 3584)
+            for style in prior.fit.STYLES:
+                row = dict(question_id="fit", order="tau+1", style=style, condition=f"tau+1/{style}")
+                base["records"].append(row)
+                torch.save(dict(config_sha256=receipt, question_id="fit", condition=row["condition"],
+                                answer_means=levels if style == "angry" else torch.zeros_like(levels)),
+                           prior.capture_path(row))
+            prior.collect(base, plan)
+            with patch.object(prior, "inputs", return_value=(base, {}, plan)):
+                _, _, _, receipt_plan, reference = align.inputs()
+                torch.testing.assert_close(reference, levels[[15, 27]])
+                self.assertEqual(receipt_plan["reference_sha256"], align.digest(prior.vector_file()))
+                altered = prior.read_tensor(prior.vector_file())
+                altered["test_ids"] = ["wrong"]
+                torch.save(altered, prior.vector_file())
+                with self.assertRaisesRegex(ValueError, "does not match"):
+                    align.inputs()
+
     def test_cosine_of_the_mean_and_zero_shift(self):
         shifts = torch.tensor([[[1., 1.], [1., 0.]], [[3., -1.], [-1., 0.]]])
         metrics = align.geometry(shifts, torch.tensor([[1., 0.], [0., 1.]]))
