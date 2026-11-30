@@ -65,6 +65,28 @@ case "${1:-}" in
     esac ;;
   answer) script=kimi_ifeval_answer_heldout.py; log=outputs/kimi-spoken-ifeval-answer-heldout-x1.log ;;
   pbif-heads-alignment) script=kimi_pbif_head_alignment.py; log=outputs/kimi-pbif-head-alignment.log ;;
+  pbif-heads-checks)
+    script=kimi_pbif_heads.py
+    log=outputs/kimi-pbif-spoken-head-checks.log
+    case "${2:-start}" in
+      run)
+        mkdir -p outputs
+        exec 7>outputs/kimi-pbif-spoken-head-checks.lock
+        flock -n 7 || { echo 'Head checks already queued.'; exit 0; }
+        echo 'Waiting for earlier PBIF head runs.'
+        exec 8>outputs/kimi-pbif-spoken-head-timing-comparison.lock
+        flock 8
+        for stem in kimi-pbif-spoken-angry-heads-whole-answer kimi-pbif-spoken-angry-heads; do
+          exec 9>"outputs/$stem-queue.lock"
+          flock 9
+        done
+        "$native" -u "$script" individual
+        "$native" -u "$script" heldout-first
+        exec "$scorer" -u "$script" checks-summary ;;
+      summary) exec "$scorer" -u "$script" checks-summary ;;
+      start|log) ;;
+      *) exit 2 ;;
+    esac ;;
   pbif-heads-compare)
     log=outputs/kimi-pbif-spoken-head-timing-comparison.log
     case "${2:-start}" in
@@ -126,7 +148,7 @@ case "${1:-}" in
     if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare|pbif-heads-alignment} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare|pbif-heads-alignment|pbif-heads-checks} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)

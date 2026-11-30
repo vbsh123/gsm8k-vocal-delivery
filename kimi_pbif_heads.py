@@ -260,20 +260,35 @@ def trials(stage, plan, base):
         strength = choice["strength"]
     arms = ({f"selected-x{a:g}":("selected",a) for a in STRENGTHS} if stage=="validation"
             else {g:(g,strength) for g in ("selected","random")})
-    ids = plan["validation_ids"] if stage=="validation" else plan["test_ids"]
+    groups = artifact["groups"]
+    matched_heads = []
+    if stage == "individual":
+        arms, singletons = {}, {}
+        for selected, control in zip(groups["selected"], groups["random"], strict=True):
+            labels = []
+            for group, head in (("selected", selected), ("random", control)):
+                label = f"{group}-L{head['layer']:02d}-H{head['head']:02d}"
+                singletons[label] = [head]
+                arms[label] = (label, strength)
+                labels.append(label)
+            matched_heads.append(labels)
+        groups = singletons
+    ids = plan["validation_ids"] if stage in ("validation", "individual") else plan["test_ids"]
     records = [dict(r, condition=f"{r['order']}/{label}", arm=label) for r in base["records"]
                if r["style"]=="neutral" and r["question_id"] in ids for label in arms]
     folder = OUT/stage
     recipe = dict(base, protocol=plan["protocol"], bank={q:base["bank"][q] for q in ids}, records=records,
                   fit_config_sha256=digest(OUT/"run_config.json"), vectors_sha256=digest(path),
                   arms={a:list(v) for a,v in arms.items()})
+    if matched_heads:
+        recipe["matched_heads"] = matched_heads
     first_only = stage == "heldout-first"
     if first_only:
         recipe["edit_schedule"] = "first prediction only"
     freeze(folder/"run_config.json", recipe)
     def guard(model,r):
         group,alpha = arms[r["arm"]]
-        return edit_heads(projections(model), artifact["groups"][group], alpha, first_only=first_only)
+        return edit_heads(projections(model), groups[group], alpha, first_only=first_only)
     fit.spoken.generate(recipe, folder, input_guard=spoken.long_audio_guard, response_guard=guard)
 
 
@@ -320,7 +335,9 @@ def score_stage(stage, base, controls):
     # Compare the natural reference on exactly the same completed requests as both interventions.
     matched = [q for q in ids if all((q,o,a) in scores for o in ORDERS for a in recipe["arms"])]
     pairs = [(a,"neutral") for a in recipe["arms"]] + [("angry","neutral")]
-    if stage!="validation":
+    if stage == "individual":
+        pairs.extend(recipe["matched_heads"])
+    elif stage != "validation":
         pairs.append(("selected","random"))
     results = {}
     for arm,ref in pairs:
@@ -329,7 +346,7 @@ def score_stage(stage, base, controls):
         if v["n"]:
             print(f"  {arm} vs {ref}, {v['n']} requests: {v['gain_pp']:+.2f} pp, 95% CI {v['ci95_pp']}, "
                   f"p={v['p']}, {v['rescued']} rescued / {v['broken']} broken constraints")
-    if stage != "validation" and matched:
+    if stage in ("heldout", "heldout-first") and matched:
         for order in ORDERS:
             v = compare(matched, scores, "selected", "neutral", (order,))
             results[f"selected/neutral/{order}"] = v
@@ -374,13 +391,24 @@ def summary(plan, base, controls):
 def main():
     global OUT
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("prepare","capture","select","validation","choose","heldout","heldout-first","summary"))
+    p.add_argument("action", choices=("prepare","capture","select","validation","choose","heldout","heldout-first","individual","checks-summary","summary"))
     p.add_argument("--whole-answer", action="store_true", help="Average pre-o_proj heads over all natural predictions")
     args = p.parse_args()
+    if args.whole_answer and args.action in ("individual", "checks-summary"):
+        p.error("These checks use the original first-prediction ranking")
     if args.whole_answer:
         OUT = Path("outputs/kimi-pbif-spoken-angry-heads-whole-answer")
     base, controls, split = prior.inputs()
     plan = config(base, split, whole_answer=args.whole_answer)
+    if args.action == "checks-summary":
+        for stage, label in (("individual", "Individual heads, every prediction (19 validation requests)"),
+                             ("heldout-first", "All eight heads, first prediction (99 held-out requests)")):
+            print(label)
+            if (OUT/stage/"run_config.json").is_file():
+                score_stage(stage, base, controls)
+            else:
+                print("Awaiting generation.")
+        return
     if args.action=="summary":
         summary(plan, base, controls)
         return

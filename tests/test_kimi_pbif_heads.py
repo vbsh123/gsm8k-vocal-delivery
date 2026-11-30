@@ -1,3 +1,5 @@
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -84,6 +86,49 @@ class HeadSteeringTest(unittest.TestCase):
             self.assertEqual(first[key], whole[key])
             self.assertEqual(len(whole[key]), size)
         self.assertEqual(len(set(whole["rank_ids"] + whole["validation_ids"] + whole["test_ids"])), 198)
+
+    def test_original_heads_checks_reuse_saved_edits_and_split(self):
+        groups = {g: [dict(layer=i, head=h, delta=torch.tensor([float(i+1)])) for i in range(8)]
+                  for g, h in (("selected", 3), ("random", 5))}
+        plan = dict(validation_ids=["val"], test_ids=["test"], protocol="original")
+        base = dict(bank={"val": {}, "test": {}},
+                    records=[dict(question_id=q, order=o, style=s) for q in ("val", "test")
+                             for o in heads.ORDERS for s in ("neutral", "angry")])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(heads, "OUT", Path(tmp)):
+            root = Path(tmp)
+            heads.freeze(root/"run_config.json", plan)
+            heads.freeze(root/"validation/run_config.json", {})
+            heads.freeze(root/"head-selection.json", {})
+            torch.save(dict(groups=groups, selection_sha256=heads.digest(root/"head-selection.json")),
+                       root/"head-vectors.pt")
+            heads.freeze(root/"strength.json", dict(strength=2, vectors_sha256=heads.digest(root/"head-vectors.pt"),
+                         validation_config_sha256=heads.digest(root/"validation/run_config.json")))
+            for stage, q, count in (("individual", "val", 32), ("heldout-first", "test", 4)):
+                with patch.object(heads.fit.spoken, "generate") as generate, patch.object(heads, "projections"), \
+                        patch.object(heads, "edit_heads") as edit:
+                    heads.trials(stage, plan, base)
+                    recipe = generate.call_args.args[0]
+                    guard = generate.call_args.kwargs["response_guard"]
+                    self.assertEqual(len(recipe["records"]), count)
+                    self.assertEqual(set(recipe["bank"]), {q})
+                    for record in recipe["records"]:
+                        self.assertEqual((record["question_id"], record["style"]), (q, "neutral"))
+                        guard(None, record)
+                        _, edits, strength = edit.call_args.args
+                        self.assertEqual(strength, 2)
+                        self.assertEqual(edit.call_args.kwargs["first_only"], stage == "heldout-first")
+                        arm = record["arm"]
+                        if stage == "individual":
+                            self.assertEqual(len(edits), 1)
+                            group, layer, head = arm.split("-")
+                            expected = groups[group][int(layer[1:])]
+                            self.assertEqual(edits[0]["head"], int(head[1:]))
+                            torch.testing.assert_close(edits[0]["delta"], expected["delta"])
+                        else:
+                            self.assertEqual(len(edits), 8)
+                    if stage == "individual":
+                        self.assertEqual(recipe["matched_heads"], [
+                            [f"selected-L{i:02d}-H03", f"random-L{i:02d}-H05"] for i in range(8)])
 
     def test_paired_primary_uses_whole_requests(self):
         scores = {}
