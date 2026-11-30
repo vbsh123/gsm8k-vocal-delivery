@@ -8,7 +8,7 @@ case "$task" in
   ifeval|pbif) ;;
   mathif-emotions|ifbench-emotions|mathif-ifbench-emotions) script=diffa_task_steering.py; suffix=added-emotions-x1 ;;
   mathif|ifbench|pbif-mathif|mathif-ifbench) script=diffa_task_steering.py; suffix=angry-x1 ;;
-  *) echo "Usage: bash flipped_steering.sh {ifeval|pbif|mathif|ifbench|pbif-mathif|mathif-ifbench|mathif-emotions|ifbench-emotions|mathif-ifbench-emotions} {start|run|summary|log|prepare|overlap}"; exit 2 ;;
+  *) echo "Usage: bash flipped_steering.sh {ifeval|pbif|mathif|ifbench|pbif-mathif|mathif-ifbench|mathif-emotions|ifbench-emotions|mathif-ifbench-emotions} {start|run|summary|log|prepare|overlap|fit-summary}"; exit 2 ;;
 esac
 mkdir -p outputs
 log="outputs/diffa-${task%-emotions}-flipped-${suffix}.log"
@@ -16,6 +16,7 @@ case "${2:-start}" in
   start) nohup bash "$0" "$task" run >> "$log" 2>&1 </dev/null & echo "$task PID $! · $log"; exit ;;
   log) exec tail -n 25 -F "$log" ;;
   overlap) [[ "$task" == ifeval ]] || { echo "Use ifeval overlap"; exit 2; } ;;
+  fit-summary) [[ "$task" == *-emotions ]] || exit 2 ;;
   run|prepare|summary) ;;
   *) exit 2 ;;
 esac

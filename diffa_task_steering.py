@@ -237,10 +237,87 @@ def summary(task, folder, plan):
     steer.atomic_text(folder/"summary.json", json.dumps(dict(ids=ids, scores=scored, comparisons=comparisons),indent=2)+"\n")
 
 
+def fit_natural_plan(folder, plan, source):
+    ids = plan["collection_ids"]
+    records = [r for r in source["records"] if r["style"] in plan["styles"]]
+    expected = {(q,s) for q in ids for s in plan["styles"]}
+    if ({(r["question_id"],r["condition"]) for r in records} != expected or len(records) != len(expected)
+            or set(ids) & set(plan["test_ids"])):
+        raise ValueError("Natural fitting inputs differ from the steering split")
+    natural = dict(source, protocol="diffa-flipped-natural-fitting-half-v1", records=records,
+                   bank={q:source["bank"][q] for q in ids},
+                   steering_plan_sha256=steer.digest(folder/"run_config.json"))
+    steer.freeze(folder/"fit-natural/run_config.json", natural)
+    return natural
+
+
+def save_fit_answer(record, result, folder, saved, receipt, recipe, origin):
+    key = record["question_id"], record["condition"]
+    if key in saved:
+        if result["response"] != saved[key]["response"]:
+            raise ValueError(f"Repeated fitting response differs for {key}")
+        return
+    row = dict(record, **result, model="diffa", run_config_sha256=receipt,
+               generation_source=origin, **recipe)
+    with (folder/"deliveries.jsonl").open("a") as stream:
+        stream.write(json.dumps(row)+"\n")
+    saved[key] = row
+
+
+def fit_natural_summary(task, folder, plan):
+    from scipy.stats import friedmanchisquare
+    from diffa_flipped_natural import score as official_score
+    output = folder/"fit-natural"
+    config = output/"run_config.json"
+    if not config.exists():
+        print(f"{task} natural fitting half: no saved responses yet.")
+        return
+    natural = json.loads(config.read_text())
+    if natural["steering_plan_sha256"] != steer.digest(folder/"run_config.json"):
+        raise ValueError("Natural responses belong to another fit")
+    added_rows = steer.saved(output, natural)
+    print(f"{task} natural fitting half: {len(added_rows)}/{len(natural['records'])} added responses.")
+    styles = ["angry", *plan["styles"]]
+    ids = [q for q in plan["collection_ids"] if all((q,s) in added_rows for s in plan["styles"])]
+    if not ids:
+        return
+    base = BASE[task]
+    if (steer.digest(base/"run_config.json") != plan["source_sha256"]
+            or steer.digest(base/"deliveries.jsonl") != plan["controls_sha256"]):
+        raise ValueError("Original neutral/angry controls changed")
+    controls = steer.saved(base, json.loads((base/"run_config.json").read_text()))
+    records = [((added_rows if s in plan["styles"] else controls)[q,s])
+               for q in ids for s in ["neutral", *styles]]
+    scores = official_score(task, natural["bank"], records)
+    scored = {(r["question_id"], r["style"]):v for r,v in zip(records, scores, strict=True)}
+    print(f"{len(ids)} fitting prompts matched across all five natural deliveries.")
+    for metric in (("correct", "hard", "soft") if task == "mathif" else ("strict", "loose")):
+        values = {s:[scored[q,s][metric] if task == "mathif" else scored[q,s][metric]["prompt"]
+                     for q in ids] for s in ["neutral", *styles]}
+        baseline = mean(values["neutral"])
+        for s in styles:
+            print(f"  {metric} · {s} vs neutral: {100*mean(values[s]):.1f}% "
+                  f"({100*(mean(values[s])-baseline):+.2f} pp)")
+        if metric == "soft":
+            if all(len(set(row)) == 1 for row in zip(*(values[s] for s in styles))):
+                print("  Across four natural emotions: all soft scores tied on every prompt.")
+                continue
+            statistic, p = friedmanchisquare(*(values[s] for s in styles))
+            test = "Friedman"
+        else:
+            bits = {(q,s):{"metrics":{metric:v}} for s in styles for q,v in zip(ids,values[s])}
+            result = steer.carrier.emotion_test(bits, ids, styles, metric)
+            statistic, p, test = result["q"], result["p_asymptotic"], "Cochran Q"
+        print(f"  Across four natural emotions: {test}={statistic:.3f}, df=3, asymptotic p={p:.5g}")
+    if len(ids) == len(plan["collection_ids"]):
+        steer.atomic_text(output/"official-scored.jsonl", "".join(
+            json.dumps(dict(r, official_scores=v))+"\n" for r,v in zip(records,scores,strict=True)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", choices=(*BASE, "pbif-mathif", "mathif-emotions", "ifbench-emotions"))
-    parser.add_argument("action",choices=("run","prepare","summary"))
+    parser.add_argument("action",choices=("run","prepare","summary","fit-summary"))
     args = parser.parse_args()
     added = args.task.endswith("-emotions")
     name = args.task.removesuffix("-emotions")
@@ -249,9 +326,13 @@ def main():
     transfer = args.task == "pbif-mathif"
     task = "mathif" if transfer else name
     config = folder/"run_config.json"
-    if args.action == "summary":
+    if args.action in ("summary", "fit-summary"):
         if config.exists():
-            summary(task, folder, json.loads(config.read_text()))
+            plan = json.loads(config.read_text())
+            if args.action == "summary":
+                summary(task, folder, plan)
+            if added:
+                fit_natural_summary(task, folder, plan)
         else:
             print(f"{args.task}: awaiting preparation.")
         return
@@ -260,7 +341,13 @@ def main():
         if args.action == "prepare":
             return
         rows = steer.saved(folder, plan, repair=True)
-        if len(rows) < len(plan["records"]):
+        natural_folder = folder/"fit-natural"
+        if added:
+            natural = fit_natural_plan(folder, plan, source)
+            natural_rows = steer.saved(natural_folder, natural, repair=True)
+            natural_receipt = steer.digest(natural_folder/"run_config.json")
+        steering_pending = len(rows) < len(plan["records"])
+        if steering_pending or (added and len(natural_rows) < len(natural["records"])):
             import torch
             from src.dataloader import build_chat_prompt
             with steer.gpu_queue(), torch.inference_mode():
@@ -271,17 +358,33 @@ def main():
                     return backend.generate(record, dict(source, prompt=record["prompt"]), capture=False)
                 layers = backend.model.llm_model.model.transformer.blocks
                 receipt = steer.digest(config)
+                def generate_fit(record):
+                    result = generate(record)
+                    if added and record["style"] in plan["styles"]:
+                        save_fit_answer(record, result, natural_folder, natural_rows, natural_receipt,
+                                        plan["recipe"], "fitting-forward")
+                    return result
                 if transfer:
                     import diffa_ifbench_transfer as pbif
                     vector, source_receipt, _ = pbif.pbif_vector(plan["recipe"], plan["max_new_tokens"], source["bank"])
                     if source_receipt != plan["vector_source_sha256"] or steer.digest(pbif.VECTOR) != plan["vector_sha256"]:
                         raise ValueError("PBIF source changed while queued")
                     vectors = {"angry":vector}
-                else:
-                    vectors = steer.fit_vectors(folder, plan, source, layers[steer.LAYER], generate, receipt)
-                steer.evaluate(folder, plan, rows, layers, generate, vectors, receipt,
-                               vector_file=plan.get("vector_file"))
+                elif steering_pending:
+                    vectors = steer.fit_vectors(folder, plan, source, layers[steer.LAYER], generate_fit, receipt)
+                if added:
+                    for r in natural["records"]:
+                        if (r["question_id"], r["condition"]) in natural_rows:
+                            continue
+                        save_fit_answer(r, generate(r), natural_folder, natural_rows, natural_receipt,
+                                        plan["recipe"], "natural-replay")
+                        print(f"{task} natural fitting half {len(natural_rows)}/{len(natural['records'])}", flush=True)
+                if steering_pending:
+                    steer.evaluate(folder, plan, rows, layers, generate, vectors, receipt,
+                                   vector_file=plan.get("vector_file"))
         summary(task, folder, plan)
+        if added:
+            fit_natural_summary(task, folder, plan)
 
 
 if __name__ == "__main__":
