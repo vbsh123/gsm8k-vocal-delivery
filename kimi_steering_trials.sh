@@ -65,6 +65,23 @@ case "${1:-}" in
     esac ;;
   answer) script=kimi_ifeval_answer_heldout.py; log=outputs/kimi-spoken-ifeval-answer-heldout-x1.log ;;
   pbif-heads-alignment) script=kimi_pbif_head_alignment.py; log=outputs/kimi-pbif-head-alignment.log ;;
+  pbif-heads-tied)
+    script=kimi_pbif_heads.py
+    log=outputs/kimi-pbif-spoken-tied-heads.log
+    case "${2:-start}" in
+      run)
+        mkdir -p outputs
+        exec 7>outputs/kimi-pbif-spoken-tied-heads.lock
+        flock -n 7 || { echo 'Tied-head run already queued.'; exit 0; }
+        echo 'Waiting for the individual and eight-head checks to finish.'
+        exec 8>outputs/kimi-pbif-spoken-head-checks.lock
+        flock 8
+        "$native" -u "$script" heldout-tied
+        exec "$scorer" -u "$script" tied-summary ;;
+      summary) exec "$scorer" -u "$script" tied-summary ;;
+      start|log) ;;
+      *) exit 2 ;;
+    esac ;;
   pbif-heads-checks)
     script=kimi_pbif_heads.py
     log=outputs/kimi-pbif-spoken-head-checks.log
@@ -148,7 +165,7 @@ case "${1:-}" in
     if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare|pbif-heads-alignment|pbif-heads-checks} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare|pbif-heads-alignment|pbif-heads-checks|pbif-heads-tied} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)

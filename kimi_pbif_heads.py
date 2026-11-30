@@ -247,6 +247,11 @@ def edit_heads(modules, edits, strength, *, first_only=False):
         yield
 
 
+TIED_HEADS = ((2, 22), (14, 0))
+TIED_LABELS = tuple(f"L{layer:02d}-H{head:02d}" for layer, head in TIED_HEADS)
+TIED_PAIR = "+".join(TIED_LABELS)
+
+
 def trials(stage, plan, base):
     path = OUT/"head-vectors.pt"
     artifact = prior.read_tensor(path)
@@ -273,6 +278,13 @@ def trials(stage, plan, base):
                 labels.append(label)
             matched_heads.append(labels)
         groups = singletons
+    elif stage == "heldout-tied":
+        selected = {(e["layer"], e["head"]): e for e in groups["selected"]}
+        if not all(key in selected for key in TIED_HEADS):
+            raise ValueError("Expected L02-H22 and L14-H00 in the original fitted selection")
+        groups = {label: [selected[key]] for label, key in zip(TIED_LABELS, TIED_HEADS, strict=True)}
+        groups[TIED_PAIR] = [selected[key] for key in TIED_HEADS]
+        arms = {label: (label, strength) for label in groups}
     ids = plan["validation_ids"] if stage in ("validation", "individual") else plan["test_ids"]
     records = [dict(r, condition=f"{r['order']}/{label}", arm=label) for r in base["records"]
                if r["style"]=="neutral" and r["question_id"] in ids for label in arms]
@@ -280,6 +292,10 @@ def trials(stage, plan, base):
     recipe = dict(base, protocol=plan["protocol"], bank={q:base["bank"][q] for q in ids}, records=records,
                   fit_config_sha256=digest(OUT/"run_config.json"), vectors_sha256=digest(path),
                   arms={a:list(v) for a,v in arms.items()})
+    if stage == "heldout-tied":
+        recipe["head_locations"] = {arm: [[e["layer"], e["head"]] for e in edits]
+                                    for arm, edits in groups.items()}
+        recipe["edit_schedule"] = "every prediction"
     if matched_heads:
         recipe["matched_heads"] = matched_heads
     first_only = stage == "heldout-first"
@@ -337,6 +353,8 @@ def score_stage(stage, base, controls):
     pairs = [(a,"neutral") for a in recipe["arms"]] + [("angry","neutral")]
     if stage == "individual":
         pairs.extend(recipe["matched_heads"])
+    elif stage == "heldout-tied":
+        pairs.extend((TIED_PAIR, single) for single in TIED_LABELS)
     elif stage != "validation":
         pairs.append(("selected","random"))
     results = {}
@@ -391,15 +409,21 @@ def summary(plan, base, controls):
 def main():
     global OUT
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("prepare","capture","select","validation","choose","heldout","heldout-first","individual","checks-summary","summary"))
+    p.add_argument("action", choices=("prepare","capture","select","validation","choose","heldout","heldout-first","individual","heldout-tied","tied-summary","checks-summary","summary"))
     p.add_argument("--whole-answer", action="store_true", help="Average pre-o_proj heads over all natural predictions")
     args = p.parse_args()
-    if args.whole_answer and args.action in ("individual", "checks-summary"):
+    if args.whole_answer and args.action in ("individual", "checks-summary", "heldout-tied", "tied-summary"):
         p.error("These checks use the original first-prediction ranking")
     if args.whole_answer:
         OUT = Path("outputs/kimi-pbif-spoken-angry-heads-whole-answer")
     base, controls, split = prior.inputs()
     plan = config(base, split, whole_answer=args.whole_answer)
+    if args.action == "tied-summary":
+        if (OUT/"heldout-tied/run_config.json").is_file():
+            score_stage("heldout-tied", base, controls)
+        else:
+            print(f"Awaiting generation: {len(plan['test_ids'])} held-out requests, both orders, three arms.")
+        return
     if args.action == "checks-summary":
         for stage, label in (("individual", "Individual heads, every prediction (19 validation requests)"),
                              ("heldout-first", "All eight heads, first prediction (99 held-out requests)")):
@@ -412,7 +436,7 @@ def main():
     if args.action=="summary":
         summary(plan, base, controls)
         return
-    with prior.job_lock(OUT):
+    with prior.job_lock(OUT, wait=args.action == "heldout-tied"):
         freeze(OUT/"run_config.json", plan)
         if args.action=="prepare":
             print("Ready: 80 head-ranking, 19 validation, 99 held-out requests; both orders stay paired.")

@@ -90,6 +90,10 @@ class HeadSteeringTest(unittest.TestCase):
     def test_original_heads_checks_reuse_saved_edits_and_split(self):
         groups = {g: [dict(layer=i, head=h, delta=torch.tensor([float(i+1)])) for i in range(8)]
                   for g, h in (("selected", 3), ("random", 5))}
+        for group in groups.values():
+            group[1]["layer"] = 14
+        groups["selected"][2]["head"] = 22
+        groups["selected"][1]["head"] = 0
         plan = dict(validation_ids=["val"], test_ids=["test"], protocol="original")
         base = dict(bank={"val": {}, "test": {}},
                     records=[dict(question_id=q, order=o, style=s) for q in ("val", "test")
@@ -103,7 +107,7 @@ class HeadSteeringTest(unittest.TestCase):
                        root/"head-vectors.pt")
             heads.freeze(root/"strength.json", dict(strength=2, vectors_sha256=heads.digest(root/"head-vectors.pt"),
                          validation_config_sha256=heads.digest(root/"validation/run_config.json")))
-            for stage, q, count in (("individual", "val", 32), ("heldout-first", "test", 4)):
+            for stage, q, count in (("individual", "val", 32), ("heldout-first", "test", 4), ("heldout-tied", "test", 6)):
                 with patch.object(heads.fit.spoken, "generate") as generate, patch.object(heads, "projections"), \
                         patch.object(heads, "edit_heads") as edit:
                     heads.trials(stage, plan, base)
@@ -121,14 +125,20 @@ class HeadSteeringTest(unittest.TestCase):
                         if stage == "individual":
                             self.assertEqual(len(edits), 1)
                             group, layer, head = arm.split("-")
-                            expected = groups[group][int(layer[1:])]
+                            expected = next(e for e in groups[group] if e["layer"] == int(layer[1:]))
                             self.assertEqual(edits[0]["head"], int(head[1:]))
                             torch.testing.assert_close(edits[0]["delta"], expected["delta"])
+                        elif stage == "heldout-tied":
+                            expected = {"L02-H22": [[2,22]], "L14-H00": [[14,0]],
+                                        "L02-H22+L14-H00": [[2,22],[14,0]]}
+                            self.assertEqual(recipe["head_locations"], expected)
+                            self.assertEqual([[e["layer"],e["head"]] for e in edits], expected[arm])
                         else:
                             self.assertEqual(len(edits), 8)
                     if stage == "individual":
                         self.assertEqual(recipe["matched_heads"], [
-                            [f"selected-L{i:02d}-H03", f"random-L{i:02d}-H05"] for i in range(8)])
+                            [f"selected-L{a['layer']:02d}-H{a['head']:02d}", f"random-L{b['layer']:02d}-H{b['head']:02d}"]
+                            for a,b in zip(groups["selected"],groups["random"])])
 
     def test_paired_primary_uses_whole_requests(self):
         scores = {}
