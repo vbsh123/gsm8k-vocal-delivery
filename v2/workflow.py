@@ -39,6 +39,8 @@ def main(name, argv=None):
             stage.add_argument(
                 "--styles", nargs="+", choices=STYLES + AZURE_EXTRA_STYLES, default=["neutral", "angry"]
             )
+            stage.add_argument("--unpaired", action="store_true",
+                               help="Prepare deliveries without generating a neutral baseline.")
             stage.add_argument("--instruction", help="Written instruction for spoken placement.")
             stage.add_argument(
                 "--carrier", default=CARRIER, help="Spoken instruction for flipped placement."

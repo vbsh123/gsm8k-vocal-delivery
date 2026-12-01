@@ -51,7 +51,9 @@ def prepare(benchmark, name, args):
     )
     if args.placement == "spoken" and not instruction:
         raise ValueError("Supply the written --instruction used for this benchmark.")
-    if len(set(args.styles)) != len(args.styles) or "neutral" not in args.styles:
+    if len(set(args.styles)) != len(args.styles):
+        raise ValueError("Use distinct delivery styles.")
+    if "neutral" not in args.styles and not getattr(args, "unpaired", False):
         raise ValueError("Use distinct styles including neutral for paired comparisons.")
     if not 0.01 <= args.intensity <= 2:
         raise ValueError("Azure intensity must be between 0.01 and 2.")
