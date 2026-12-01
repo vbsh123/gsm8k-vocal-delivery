@@ -182,6 +182,9 @@ def summary(task, folder, plan):
     if added:
         print(f"{task}: fit {n}/{len(plan['collection_ids'])}; {len(steered)}/{len(plan['records'])} steered "
               f"neutral responses, {len(ids)}/{len(plan['test_ids'])} held-out prompts matched across directions.")
+    elif "mathif_strengths" in plan:
+        print(f"MathIF vector → {task}: {len(steered)}/{len(plan['records'])} new responses, "
+              f"{len(ids)}/{len(plan['test_ids'])} prompts matched across strengths.")
     elif "vector_file" in plan:
         print(f"PBIF → MathIF: {len(ids)}/{len(plan['test_ids'])} steered responses.", flush=True)
     else:
@@ -212,9 +215,16 @@ def summary(task, folder, plan):
             raise ValueError("Within-MathIF reference changed")
         rows = steer.saved(within, json.loads((within/"run_config.json").read_text()))
         scored["within"] = score(task, items, [rows[q,LABEL]["response"] for q in ids])
-        names.update(within="MathIF-steered neutral")
-        names[LABEL] = "PBIF-steered neutral"
-        pairs.append(("within", LABEL))
+        if "mathif_strengths" in plan:
+            names["within"] = f"{task} ×1 within-task neutral"
+            names.update({label: f"MathIF angry ×{plan['mathif_strengths'][arm]:g} on neutral"
+                          for label, arm in labels.items()})
+            pairs.append(("neutral", "within"))
+            pairs.extend(("within", label) for label in labels)
+        else:
+            names.update(within="MathIF-steered neutral")
+            names[LABEL] = "PBIF-steered neutral"
+            pairs.append(("within", LABEL))
     comparisons = {}
     for metric in sorted(scored["neutral"], key=lambda k:k != plan["primary_metric"]):
         for ref, label in pairs:

@@ -2,6 +2,32 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 task="${1:-}"
+if [[ "$task" == strength-transfer ]]; then
+  log=outputs/diffa-mathif-strength-transfer.log
+  action="${2:-start}"
+  case "$action" in
+    start) nohup bash "$0" "$task" run >> "$log" 2>&1 </dev/null & echo "Phi sweep PID $! · $log"; exit ;;
+    log) exec tail -n 25 -F "$log" ;;
+    run)
+      exec 8>outputs/diffa-mathif-strength-transfer.lock
+      flock -n 8 || { echo 'Sweep already queued.'; exit 0; }
+      echo 'Waiting for the current added-emotion queue.'
+      exec 9>outputs/diffa-mathif-ifbench-emotions-queue.lock
+      flock 9
+      # The fitting-half replay can also be launched directly.
+      if [[ -d outputs/diffa-ifbench-flipped-added-emotions-x1 ]]; then
+        flock outputs/diffa-ifbench-flipped-added-emotions-x1/run.lock true
+      fi
+      bash "$0" ifbench-emotions run
+      flock -u 9 ;;
+    prepare|summary) ;;
+    *) exit 2 ;;
+  esac
+  unset PYTHONHOME PYTHONPATH TRANSFORMERS_CACHE
+  export HF_HOME="${HF_HOME:-/workspace/.hf_home}"
+  export HF_HUB_CACHE="$HF_HOME/hub" HUGGINGFACE_HUB_CACHE="$HF_HOME/hub"
+  exec "${DIFFA_PYTHON:-.venv-diffa/bin/python}" -u diffa_mathif_strength_transfer.py "$action"
+fi
 script=diffa_flipped_steering.py
 suffix=emotion-x1
 case "$task" in
