@@ -16,7 +16,8 @@ import torch
 import kimi_pbif_heads as heads
 from winning_diffa_sweeps import atomic_text, digest, freeze
 
-OUT = Path("outputs/kimi-pbif-all-heads-recovery")
+OUT = Path("outputs/kimi-pbif-all-heads-recovery-x1")
+STRENGTH = 1.0
 CONFIG = "run_config.json"
 VECTORS = "all-head-vectors.pt"
 
@@ -59,11 +60,7 @@ def prepare():
     plan = heads.config(base, split)
     if heads.json_file(CONFIG) != plan:
         raise ValueError("Expected the original first-prediction head fit.")
-    choice = heads.json_file("strength.json")
     original = heads.OUT / "head-vectors.pt"
-    if (choice["validation_config_sha256"] != digest(heads.OUT / "validation" / CONFIG)
-            or choice["vectors_sha256"] != digest(original)):
-        raise ValueError("Frozen validation strength does not match original head run")
     delta = load_vectors(plan)
     for edit in heads.prior.read_tensor(original)["groups"]["selected"]:
         torch.testing.assert_close(delta[edit["layer"], edit["head"]], edit["delta"])
@@ -85,9 +82,9 @@ def prepare():
     locations += [(l, h) for l in range(heads.LAYERS) for h in range(heads.HEADS) if (l, h) not in heads.TIED_HEADS]
     records = [dict(neutral[q, o], layer=l, head=h, condition=f"{o}/L{l:02d}-H{h:02d}")
                for l, h in locations for q, o in cases]
-    recipe = dict(base, protocol="kimi-pbif-heldout-angry-win-single-head-v1",
-                  fit_config_sha256=digest(heads.OUT / CONFIG), strength=choice["strength"],
-                  strength_sha256=digest(heads.OUT / "strength.json"), vector_sha256=digest(vector_path),
+    recipe = dict(base, protocol="kimi-pbif-heldout-angry-win-single-head-x1-v1",
+                  fit_config_sha256=digest(heads.OUT / CONFIG), strength=STRENGTH,
+                  vector_sha256=digest(vector_path),
                   selection="seed 42, shuffled distinct held-out requests, angry count > neutral count; "
                             "one winning order per request, prefer less represented order when both win",
                   fit="original first-prediction capture, 80 ranking requests, both orders",
@@ -95,7 +92,7 @@ def prepare():
                   controls={q: dict(order=o, neutral=scores[q, o, "neutral"], angry=scores[q, o, "angry"])
                             for q, o in cases}, bank={q: base["bank"][q] for q, o in cases}, records=records)
     freeze(OUT / CONFIG, recipe)
-    print(f"{len(cases)} angry wins. {len(records)} single-head generations at {choice['strength']}×.", flush=True)
+    print(f"{len(cases)} angry wins. {len(records)} single-head generations at {STRENGTH:g}×.", flush=True)
 
 
 def run():
@@ -108,6 +105,8 @@ def run():
                 fcntl.flock(lock, fcntl.LOCK_EX)
         subprocess.run([os.environ.get("KIMI_HEAD_SCORER", sys.executable), "-u", __file__, "prepare"], check=True)
         plan = json.loads((OUT / CONFIG).read_text())
+        if plan["strength"] != STRENGTH:
+            raise ValueError("The all-head sweep requires unit strength (×1)")
         if digest(OUT / VECTORS) != plan["vector_sha256"]:
             raise ValueError("Sweep vectors changed")
         vectors = heads.prior.read_tensor(OUT / VECTORS)

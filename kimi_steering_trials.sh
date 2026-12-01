@@ -31,9 +31,9 @@ case "${1:-}" in
     bash "$0" answer "${2:-start}"
     bash "$0" audio "${2:-start}"
     exit ;;
-  pbif-all-heads)
+  pbif-all-heads|pbif-all-heads-x1)
     script=kimi_pbif_all_heads.py
-    log=outputs/kimi-pbif-all-heads-recovery.log
+    log=outputs/kimi-pbif-all-heads-recovery-x1.log
     case "${2:-start}" in
       run) export KIMI_HEAD_SCORER="$scorer"; exec "$native" -u "$script" run ;;
       stop) pkill -TERM -f '[k]imi_pbif_all_heads\.py run$' || echo 'No PBIF sweep worker found.'; exit ;;
@@ -172,7 +172,7 @@ case "${1:-}" in
     if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|pbif-all-heads|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare|pbif-heads-alignment|pbif-heads-checks|pbif-heads-tied} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|pbif-all-heads-x1|pbif-all-heads|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare|pbif-heads-alignment|pbif-heads-checks|pbif-heads-tied} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)
