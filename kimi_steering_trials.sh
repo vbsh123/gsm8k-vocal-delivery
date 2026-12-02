@@ -35,6 +35,7 @@ case "${1:-}" in
     script=kimi_pbif_all_heads.py
     log=outputs/kimi-pbif-all-heads-recovery-x1.log
     case "${2:-start}" in
+      overlap) shift 2; exec "$scorer" -u -m v2.kimi_head_overlap "$@" ;;
       run) export KIMI_HEAD_SCORER="$scorer"; exec "$native" -u "$script" run ;;
       stop) pkill -TERM -f '[k]imi_pbif_all_heads\.py run$' || echo 'No PBIF sweep worker found.'; exit ;;
     esac ;;
