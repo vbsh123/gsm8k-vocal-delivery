@@ -1,6 +1,8 @@
 """Use the frozen MathIF angry direction on neutral flipped MathIF and IFBench prompts."""
 import argparse
 import json
+import os
+import sys
 from pathlib import Path
 
 import diffa_task_steering as tasks
@@ -91,8 +93,14 @@ def run(task, folder, plan, source, vector):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "run", "summary"))
-    action = parser.parse_args().action
-    for task in TARGETS:
+    parser.add_argument("--targets", nargs="+", choices=TARGETS, default=TARGETS)
+    args = parser.parse_args()
+    action = args.action
+    for index, task in enumerate(args.targets):
+        if action == "run" and index:
+            # The previous target can retain a CUDA context after releasing the GPU lock.
+            # Start fresh before polling nvidia-smi again. Keep the queue PID and shell locks.
+            os.execv(sys.executable, [sys.executable, "-u", __file__, "run", "--targets", *args.targets[index:]])
         folder = output(task)
         if action == "summary":
             path = folder / "run_config.json"

@@ -5,6 +5,31 @@ import diffa_mathif_strength_transfer as sweep
 
 
 class MathIFStrengthTest(unittest.TestCase):
+    def test_second_target_starts_after_releasing_first_job_lock(self):
+        from contextlib import contextmanager
+        import sys
+
+        held = []
+        @contextmanager
+        def job_lock(folder):
+            held.append(folder)
+            try:
+                yield
+            finally:
+                held.pop()
+
+        def restart(executable, argv):
+            self.assertFalse(held)
+            self.assertEqual(argv[-3:], ["run", "--targets", "mathif"])
+            raise SystemExit(0)
+
+        with patch.object(sys, "argv", ["sweep", "run"]), patch.object(sweep.steer, "job_lock", job_lock), \
+                patch.object(sweep, "prepare", return_value=({"records": []}, {}, None)), \
+                patch.object(sweep, "run") as run, patch.object(sweep.os, "execv", restart):
+            with self.assertRaises(SystemExit):
+                sweep.main()
+            self.assertEqual([c.args[0] for c in run.call_args_list], ["ifbench"])
+
     def test_grid_keeps_target_audio_and_prompt_and_reuses_mathif_x1(self):
         for task, count, scales in (("ifbench", 150, {0.5, 1., 1.5}), ("mathif", 210, {0.5, 1.5})):
             records = [dict(question_id=str(i), condition="angry-x1", prompt=f"task {i}",
