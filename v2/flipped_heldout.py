@@ -59,9 +59,8 @@ def main():
     log = RUNS / "queue.log"
     if action == "summary":
         for task, size in SIZES.items():
-            natural = RUNS / task / "natural"
-            count = sum(1 for _ in (natural / "answers").glob("*.json"))
-            print(f"{task}: {count}/{size * len(STYLES)} added answers, scores saved: {(natural / 'scores.jsonl').is_file()}")
+            subprocess.run([sys.executable, "-m", "v2.natural_summary", str(RUNS / task),
+                            str(size * len(STYLES)), "--reference", str(REFERENCE)], check=True)
         return
     if action == "start":
         import fcntl

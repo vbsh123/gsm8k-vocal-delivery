@@ -144,13 +144,8 @@ def main():
         return
     if args.action == "summary":
         for task in QUEUES[args.queue]:
-            run = RUNS / task / "natural"
             total = BANKS[task][1] * len(WAV_HASHES) * (2 if task == "pbif" else 1)
-            print(f"{task}: {sum(1 for _ in (run/'answers').glob('*.json'))}/{total} responses")
-            if (run / "summary.json").exists():
-                for row in json.loads((run / "summary.json").read_text()):
-                    if delta := row.get("vs_neutral"):
-                        print(f"  {row['order']} {row['style']} {row['metric']}: {delta['gain_pp']:+.2f} pp")
+            subprocess.run([sys.executable, "-m", "v2.natural_summary", str(RUNS / task), str(total)], check=True)
         return
     if "HF_HOME" not in os.environ and Path("/workspace/.hf_home/hub").is_dir():
         os.environ["HF_HOME"] = "/workspace/.hf_home"

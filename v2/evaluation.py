@@ -9,21 +9,28 @@ from .scoring import paired, paired_mean
 from .utils import atomic_bytes, digest, write_json
 
 
+def load_answers(files, records, checksum):
+    expected = {row_id(r): r for r in records}
+    answers = []
+    for file in files:
+        answer = json.loads(file.read_text())
+        if answer["plan_sha256"] != checksum or expected.get(file.stem) != answer["record"]:
+            raise ValueError(f"Saved answer and run plan differ: {file}")
+        answers.append(answer)
+    return answers
+
+
 def evaluate(run, plan, benchmark, *, scorer=None):
     if scorer is None:
         scorer = benchmark.score
     folders = [run / "natural", *sorted((run / "steered").glob("*"))]
     reference = {}
-    expected = {row_id(r): r for r in plan["records"]}
     checksum = digest(run / "plan.json")
     for folder in folders:
         files = sorted((folder / "answers").glob("*.json"))
         if not files:
             continue
-        answers = [json.loads(f.read_text()) for f in files]
-        for file, answer in zip(files, answers, strict=True):
-            if answer["plan_sha256"] != checksum or expected.get(file.stem) != answer["record"]:
-                raise ValueError(f"Saved answer and run plan differ: {file}")
+        answers = load_answers(files, plan["records"], checksum)
         rows = [dict(a["record"], response=a["response"]) for a in answers]
         values = scorer(run / "release", plan["bank"], rows)
         by_order = defaultdict(lambda: defaultdict(dict))
