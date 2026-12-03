@@ -89,6 +89,36 @@ def prepare():
     return plan, fit
 
 
+def calibrate(model, plan, unit, out):
+    projections = []
+    for row in plan["calibration"]:
+        path = out / "calibration" / (row["id"] + ".json")
+        if not path.exists():
+            with model.capture(0) as trace:
+                model.generate(out / "audio" / row["file"], plan["prompt"])
+            projection = float(torch.stack(trace).mean(dim=0).dot(unit))
+            if not math.isfinite(projection):
+                raise ValueError("Invalid angry projection.")
+            write_json(path, dict(id=row["id"], forwards=len(trace), projection=projection))
+        projections.append(json.loads(path.read_text())["projection"])
+        print(f"Angry target: {len(projections)}/32 recordings", flush=True)
+    target = mean(projections)
+    freeze(out / "target.json", dict(projection=target, recordings=len(projections)))
+    return target
+
+
+def generate_arms(model, audio, prompt, vec, unit, target):
+    def generate():
+        return model.generate(audio, prompt)["response"]
+
+    responses = {"unsteered": generate()}
+    with model.steer(0, vec, 1.0):
+        responses["fixed"] = generate()
+    with adaptive(model, unit, target):
+        responses["adaptive"] = generate()
+    return responses
+
+
 def run():
     plan, fit = prepare()
     cache = ROOT / "outputs/v2/ifeval-spoken-acoustic-pilot/release"
@@ -105,29 +135,9 @@ def run():
         model = Diffa(plan["budget"], group="semantic")
         if model.checkpoint != fit["checkpoint"]:
             raise ValueError("DIFFA checkpoint differs from the frozen direction.")
-        projections = []
-        for row in plan["calibration"]:
-            path = OUT / "calibration" / (row["id"] + ".json")
-            if not path.exists():
-                with model.capture(0) as trace:
-                    model.generate(OUT / "audio" / row["file"], plan["prompt"])
-                projection = float(torch.stack(trace).mean(dim=0).dot(unit))
-                if not math.isfinite(projection):
-                    raise ValueError("Invalid angry projection.")
-                write_json(path, dict(id=row["id"], forwards=len(trace), projection=projection))
-            projections.append(json.loads(path.read_text())["projection"])
-            print(f"Angry target: {len(projections)}/32 recordings", flush=True)
-        target = mean(projections)
-        freeze(OUT / "target.json", dict(projection=target, recordings=len(projections)))
+        target = calibrate(model, plan, unit, OUT)
         for row in cases:
-            def generate():
-                return model.generate(OUT / "audio" / row["file"], plan["prompt"])["response"]
-
-            responses = {"unsteered": generate()}
-            with model.steer(0, vec, 1.0):
-                responses["fixed"] = generate()
-            with adaptive(model, unit, target):
-                responses["adaptive"] = generate()
+            responses = generate_arms(model, OUT / "audio" / row["file"], plan["prompt"], vec, unit, target)
             scores = {k: instruction_score(row["example"], v, scorer) for k,v in responses.items()}
             exact = sha256(responses["unsteered"].encode()).hexdigest() == row["natural_answer_sha256"]
             write_json(result_path(row), dict(id=row["id"], style=row["style"], responses=responses,
