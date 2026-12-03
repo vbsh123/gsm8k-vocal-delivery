@@ -18,7 +18,6 @@ from v2.utils import ROOT, atomic_bytes, digest, freeze, gpu, lock, write_json
 DATA = ROOT / "data/multiarith_spoken_steering"
 OUT = ROOT / "outputs/diffa-multiarith-angry-gap"
 PRIMARY = "flexible-numeric"
-LOG = OUT / "run.log"
 
 
 def prepare():
@@ -118,19 +117,20 @@ def summary(plan):
         print(f"  Strict-match passes (unsteered / fixed / adaptive): {strict[0]} / {strict[1]} / {strict[2]}")
 
 
-def start():
-    OUT.mkdir(parents=True, exist_ok=True)
-    with (OUT / "start.lock").open("a") as owner:
+def start(folder=OUT, script=__file__, label="MultiArith pilot"):
+    folder.mkdir(parents=True, exist_ok=True)
+    log_path = folder / "run.log"
+    with (folder / "start.lock").open("a") as owner:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print(f"MultiArith pilot already queued. Log: {LOG}")
+            print(f"{label} already queued. Log: {log_path}")
             return
-        with LOG.open("a") as log:
-            child = subprocess.Popen([sys.executable, "-u", __file__, "run"], cwd=ROOT,
+        with log_path.open("a") as log:
+            child = subprocess.Popen([sys.executable, "-u", script, "run"], cwd=ROOT,
                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
                 start_new_session=True, pass_fds=(owner.fileno(),))
-    print(f"MultiArith pilot queued, PID {child.pid}. Log: {LOG}")
+    print(f"{label} queued, PID {child.pid}. Log: {log_path}")
 
 
 if __name__ == "__main__":
