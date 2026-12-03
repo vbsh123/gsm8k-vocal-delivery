@@ -3,7 +3,12 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 py=.venv-diffa/bin/python
-out=outputs/diffa-ifeval-angry-gap
+mode=${1:-angry-gap}
+case "$mode" in
+  angry-gap) script=diffa_ifeval_angry_gap.py; out=outputs/diffa-ifeval-angry-gap ;;
+  style-probe) script=diffa_angry_style_probe.py; out=outputs/diffa-angry-style-probe ;;
+  *) echo "Expected angry-gap or style-probe."; exit 2 ;;
+esac
 budget=outputs/v2/diffa-flipped-2048
 semantic=outputs/diffa-ifeval-semantic-first-decision
 mkdir -p "$out"
@@ -19,7 +24,7 @@ worker() {
     fi
   done < <(pgrep -f "^([^ ]*/)?python(3([.][0-9]+)?)? (-u )?$pattern$" || true)
 }
-pilot='([^ ]*/)?diffa_ifeval_angry_gap[.]py run'
+pilot="([^ ]*/)?${script%.py}[.]py run"
 queue='-m v2[.]flipped_budget phi run'
 replay='([^ ]*/)?diffa_ifeval_semantic_replay[.]py run'
 
@@ -35,10 +40,11 @@ if [[ -n "$queue_pid" ]]; then
   [[ "$pgid" == "$queue_pid" ]] || { echo "Phi queue lacks its own process group; inspect PID $queue_pid."; exit 1; }
 fi
 if [[ -z "$pilot_pid" ]]; then
-  "$py" diffa_ifeval_angry_gap.py prepare
+  "$py" "$script" prepare
   shopt -s nullglob
   saved=("$out"/answers/*.json)
-  if (( ${#saved[@]} == 30 )); then exit 0; fi
+  if [[ "$mode" == angry-gap && ${#saved[@]} == 30 ]]; then exit 0; fi
+  if [[ "$mode" == style-probe && -s "$out/summary.json" ]]; then "$py" "$script" summary; exit 0; fi
 fi
 
 paused_queue=0
@@ -54,6 +60,8 @@ resume() {
   fi
 }
 trap resume EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
 # Pausing via SIGSTOP would retain GPU memory and the shared lock.
 if [[ -n "$semantic_pid" ]] && kill -TERM "$semantic_pid"; then
   paused_semantic=1
@@ -73,5 +81,5 @@ if [[ -n "$pilot_pid" ]]; then
   done
 fi
 # Resumable and a no-op when all 30 cases already exist.
-"$py" -u diffa_ifeval_angry_gap.py run >> outputs/diffa-ifeval-angry-gap.log 2>&1
-"$py" diffa_ifeval_angry_gap.py summary
+"$py" -u "$script" run >> "$out.log" 2>&1
+"$py" "$script" summary
