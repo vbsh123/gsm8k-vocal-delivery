@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Run the 30-case pilot ahead of active Phi jobs, then resume only what was paused.
+set -euo pipefail
+cd "$(dirname "$0")"
+py=.venv-diffa/bin/python
+out=outputs/diffa-ifeval-angry-gap
+budget=outputs/v2/diffa-flipped-2048
+semantic=outputs/diffa-ifeval-semantic-first-decision
+mkdir -p "$out"
+exec 9>"$out/priority.lock"
+flock -n 9 || { echo "Pilot priority launcher already active."; exit 0; }
+
+# Match a Python entry point from this checkout, including absolute interpreter paths.
+worker() {
+  local pattern=$1 pid
+  while read -r pid; do
+    if [[ "$(readlink "/proc/$pid/cwd" || true)" == "$PWD" ]]; then
+      echo "$pid"
+    fi
+  done < <(pgrep -f "^([^ ]*/)?python(3([.][0-9]+)?)? (-u )?$pattern$" || true)
+}
+pilot='([^ ]*/)?diffa_ifeval_angry_gap[.]py run'
+queue='-m v2[.]flipped_budget phi run'
+replay='([^ ]*/)?diffa_ifeval_semantic_replay[.]py run'
+
+queue_pid=$(worker "$queue")
+semantic_pid=$(worker "$replay")
+pilot_pid=$(worker "$pilot")
+for pid in "$queue_pid" "$semantic_pid" "$pilot_pid"; do
+  [[ -z "$pid" || "$pid" =~ ^[0-9]+$ ]] || { echo "Multiple matching workers; inspect processes."; exit 1; }
+done
+if [[ -n "$queue_pid" ]]; then
+  # The normal 'phi start' launcher owns a separate session and process group.
+  pgid=$(ps -o pgid= -p "$queue_pid" | tr -d ' ')
+  [[ "$pgid" == "$queue_pid" ]] || { echo "Phi queue lacks its own process group; inspect PID $queue_pid."; exit 1; }
+fi
+if [[ -z "$pilot_pid" ]]; then
+  "$py" diffa_ifeval_angry_gap.py prepare
+  shopt -s nullglob
+  saved=("$out"/answers/*.json)
+  if (( ${#saved[@]} == 30 )); then exit 0; fi
+fi
+
+paused_queue=0
+paused_semantic=0
+resume() {
+  if ((paused_queue)); then
+    echo "Resuming the 2048-token MathIF/IFBench queue."
+    "$py" -u -m v2.flipped_budget phi start 9>&-
+  fi
+  if ((paused_semantic)); then
+    echo "Resuming the semantic replay."
+    nohup "$py" -u diffa_ifeval_semantic_replay.py run 9>&- >> outputs/diffa-ifeval-semantic-replay.log 2>&1 < /dev/null &
+  fi
+}
+trap resume EXIT
+# Pausing via SIGSTOP would retain GPU memory and the shared lock.
+if [[ -n "$semantic_pid" ]] && kill -TERM "$semantic_pid"; then
+  paused_semantic=1
+  echo "Paused semantic replay PID $semantic_pid."
+  flock "$semantic/.lock" true
+fi
+if [[ -n "$queue_pid" ]] && kill -TERM -- "-$queue_pid"; then
+  paused_queue=1
+  echo "Paused Phi queue process group $queue_pid."
+  flock "$budget/phi.start.lock" true
+fi
+if [[ -n "$pilot_pid" ]]; then
+  echo "Waiting for the already-started pilot PID $pilot_pid."
+  while kill -0 "$pilot_pid" 2>/dev/null; do
+    [[ "$(ps -o stat= -p "$pilot_pid" || true)" != Z* ]] || break
+    sleep 2
+  done
+fi
+# Resumable and a no-op when all 30 cases already exist.
+"$py" -u diffa_ifeval_angry_gap.py run >> outputs/diffa-ifeval-angry-gap.log 2>&1
+"$py" diffa_ifeval_angry_gap.py summary
