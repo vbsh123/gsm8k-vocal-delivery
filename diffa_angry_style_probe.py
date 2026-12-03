@@ -1,5 +1,6 @@
 """Identify angry delivery across tasks using the first native DIFFA forward."""
 import argparse
+from collections import defaultdict
 from contextlib import ExitStack
 from hashlib import sha256
 import io
@@ -38,28 +39,59 @@ def prepare(plan):
     freeze(OUT / "config.json", dict(protocol="spoken-angry-probe-v1", manifest=digest(PLAN),
            layers=list(LAYERS), ridge=RIDGE, train="ifeval", test="multiarith",
            budgets={t: b.BUDGET for t,b in TASKS.items()}, prompts={t: b.INSTRUCTION for t,b in TASKS.items()}))
+    # Older Phi migrations used nested extraction directories and renamed archives.
+    # Index once on a miss; WAV names recur across datasets, so always verify bytes.
+    index = None
+    opened = {}
     with ExitStack() as stack:
-        archives = {}
         for task, q, style, member, checksum in files(plan):
             path = OUT / "audio" / task / f"{q}-{style}.wav"
-            if not path.exists():
-                local = next((p/member for p in roots if (p/member).is_file()), None)
-                if local:
-                    raw = local.read_bytes()
-                else:
-                    pattern = "jenny-terrified-math-ifeval.zip" if style == "terrified" else "jenny-six-datasets-audio-*.zip"
-                    if pattern not in archives:
-                        archives[pattern] = [stack.enter_context(ZipFile(z)) for z in
-                            sorted({z for base in roots for z in base.glob(pattern)})]
-                    source = next((z for z in archives[pattern] if member in z.NameToInfo), None)
-                    if source is None:
-                        raise FileNotFoundError(f"Missing {member}. Expected {pattern} in /workspace or DIFFA_STYLE_AUDIO_DIR.")
-                    raw = source.read(member)
-                if sha256(raw).hexdigest() != checksum:
-                    raise ValueError(f"Unexpected source audio for {q} {style}.")
-                atomic_bytes(path, raw)
-            if digest(path) != checksum:
-                raise ValueError(f"Unexpected staged audio: {path}.")
+            if path.exists() and digest(path) == checksum:
+                continue
+            rel = Path(member)
+            def read_sources(paths):
+                for source in paths:
+                    if not source.is_file():
+                        continue
+                    if source.suffix == ".zip":
+                        if source not in opened:
+                            opened[source] = stack.enter_context(ZipFile(source))
+                        archive = opened[source]
+                        if member not in archive.NameToInfo:
+                            continue
+                        raw = archive.read(member)
+                    else:
+                        raw = source.read_bytes()
+                    if sha256(raw).hexdigest() == checksum:
+                        return raw
+                return None
+            pattern = "jenny-terrified-math-ifeval.zip" if style == "terrified" else "jenny-six-datasets-audio-*.zip"
+            direct = [base / item for base in roots for item in
+                      (rel, rel.relative_to("outputs"), Path(task)/path.name, "diffa-style-probe-inputs.zip")]
+            if extra and Path(extra).is_file():
+                direct.insert(0, Path(extra))
+            direct += [z for base in roots for z in sorted(base.glob(pattern))]
+            raw = read_sources(direct)
+            if raw is None:
+                if index is None:
+                    index = defaultdict(list)
+                    names = {Path(m).name for _,_,_,m,_ in files(plan)}
+                    names.update(f"{q1}-{s1}.wav" for _,q1,s1,_,_ in files(plan))
+                    scan = [Path(extra)] if extra and Path(extra).is_dir() else []
+                    if Path("/workspace").is_dir():
+                        scan.append(Path("/workspace"))
+                    for base in scan:
+                        for directory, dirs, filenames in os.walk(base):
+                            dirs[:] = [d for d in dirs if not d.startswith((".", "__pycache__"))]
+                            for filename in filenames:
+                                if filename in names:
+                                    index[filename].append(Path(directory)/filename)
+                                elif filename.endswith(".zip") and ("jenny" in filename.lower() or filename == "diffa-style-probe-inputs.zip"):
+                                    index["archives"].append(Path(directory)/filename)
+                raw = read_sources(index[rel.name] + index[path.name] + index["archives"])
+            if raw is None:
+                raise FileNotFoundError(f"Missing verified {member}. Put diffa-style-probe-inputs.zip in /workspace and rerun.")
+            atomic_bytes(path, raw)
     print("Verified 2,720 WAVs: 254 IFEval and 290 MultiArith questions, five styles each.", flush=True)
 
 
@@ -170,14 +202,17 @@ def contrast_alignment(states):
                 cosines=cos.tolist())
 
 
-def analyze(plan):
+def fit_source(plan):
     # Fit is frozen to disk before reading target activations.
     train_ids, train = load_states(plan, "ifeval")
     write_json(OUT / "ifeval-contrast-alignment.json", contrast_alignment(train))
     axes = fit_axes(train)
     save_tensor(OUT / "axes.pt", dict(axes=axes, layers=LAYERS, ids=train_ids, plan=digest(PLAN),
                 methods=["angry-neutral", "angry-rest", "paired-ridge"]))
-    del train
+    return train_ids, train, axes
+
+
+def evaluate_target(plan, axes):
     test_ids, test = load_states(plan, "multiarith")
     result, per_question = [], {}
     for j, layer in enumerate(LAYERS):
@@ -188,6 +223,12 @@ def analyze(plan):
             per_question[f"L{layer}-{name}"] = dict(zip(test_ids, scores.tolist(), strict=True))
     write_json(OUT / "question-scores.json", dict(styles=["angry", *CONTROLS], scores=per_question))
     write_json(OUT / "summary.json", result)
+
+
+def analyze(plan):
+    _, train, axes = fit_source(plan)
+    del train
+    evaluate_target(plan, axes)
 
 
 def summary(plan):

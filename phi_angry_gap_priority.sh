@@ -7,7 +7,8 @@ mode=${1:-angry-gap}
 case "$mode" in
   angry-gap) script=diffa_ifeval_angry_gap.py; out=outputs/diffa-ifeval-angry-gap ;;
   style-probe) script=diffa_angry_style_probe.py; out=outputs/diffa-angry-style-probe ;;
-  *) echo "Expected angry-gap or style-probe."; exit 2 ;;
+  overnight) script=diffa_style_probe_overnight.py; out=outputs/diffa-angry-style-probe-overnight ;;
+  *) echo "Expected angry-gap, style-probe or overnight."; exit 2 ;;
 esac
 budget=outputs/v2/diffa-flipped-2048
 semantic=outputs/diffa-ifeval-semantic-first-decision
@@ -44,6 +45,7 @@ if [[ -z "$pilot_pid" ]]; then
   shopt -s nullglob
   saved=("$out"/answers/*.json)
   if [[ "$mode" == angry-gap && ${#saved[@]} == 30 ]]; then exit 0; fi
+  if [[ "$mode" == overnight && -s outputs/diffa-angry-style-probe/steering/complete.json ]]; then "$py" "$script" summary; exit 0; fi
   if [[ "$mode" == style-probe && -s "$out/summary.json" ]]; then "$py" "$script" summary; exit 0; fi
 fi
 
