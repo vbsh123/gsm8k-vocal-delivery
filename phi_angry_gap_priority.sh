@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Give the chosen experiment priority, then resume the Phi jobs it displaced.
 set -euo pipefail
+# Noninteractive workers need a valid stdin even when started with a directory on fd 0.
+exec 0< <(:)
 cd "$(dirname "$0")"
 py=.venv-diffa/bin/python
 mode=${1:-angry-gap}
