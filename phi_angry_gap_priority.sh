@@ -5,6 +5,11 @@ cd "$(dirname "$0")"
 py=.venv-diffa/bin/python
 mode=${1:-angry-gap}
 follow_subspace=0
+paired_svd=0
+if [[ "$mode" == paired-svd ]]; then
+  paired_svd=1
+  mode=semantic-subspace
+fi
 if [[ "$mode" == semantic-subspace ]]; then
   follow_subspace=1
   mode=semantic-replay
@@ -16,16 +21,24 @@ case "$mode" in
   overnight) script=diffa_style_probe_overnight.py; out=outputs/diffa-angry-style-probe-overnight ;;
   recovery) script=diffa_style_probe_recovery.py; out=outputs/diffa-angry-style-probe/angry-wins ;;
   matched-gap) script=diffa_style_probe_matched_gap.py; out=outputs/diffa-angry-style-probe/angry-wins/matched-gap ;;
-  *) echo "Expected semantic-replay, angry-gap, style-probe, overnight, recovery or matched-gap."; exit 2 ;;
+  *) echo "Expected paired-svd, semantic-subspace, semantic-replay, angry-gap, style-probe, overnight, recovery or matched-gap."; exit 2 ;;
 esac
 budget=outputs/v2/diffa-flipped-2048
 semantic=outputs/diffa-ifeval-semantic-first-decision
 mkdir -p "$out"
 exec 9>"$out/priority.lock"
 if ((follow_subspace)); then
-  "$py" diffa_angry_subspace.py prepare
+  if ((paired_svd)); then
+    "$py" diffa_angry_paired_svd.py prepare
+    echo "Paired SVD prepared. Waiting for any existing Phi priority run."
+  else
+    "$py" diffa_angry_subspace.py prepare
+  fi
   flock 9
-  if [[ -s outputs/diffa-ifeval-angry-subspace/complete.json ]]; then
+  if ((paired_svd)) && [[ -s outputs/diffa-ifeval-angry-paired-svd/complete.json ]]; then
+    "$py" diffa_angry_paired_svd.py summary; exit 0
+  fi
+  if ((!paired_svd)) && [[ -s outputs/diffa-ifeval-angry-subspace/complete.json ]]; then
     "$py" diffa_angry_subspace.py summary; exit 0
   fi
 else
@@ -114,5 +127,9 @@ fi
 "$py" "$script" summary
 if ((follow_subspace)); then
   echo "Starting DIFFA angry subspace fit and adaptive neutral/sad steering."
-  "$py" -u diffa_angry_subspace.py run
+  if [[ ! -s outputs/diffa-ifeval-angry-subspace/complete.json ]]; then "$py" -u diffa_angry_subspace.py run; fi
+fi
+if ((paired_svd)); then
+  echo "Starting paired angry-neutral SVD, centroid checks and adaptive steering."
+  "$py" -u diffa_angry_paired_svd.py run
 fi

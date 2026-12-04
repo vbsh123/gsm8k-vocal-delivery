@@ -72,7 +72,7 @@ def collect(model, bank, ids):
     return torch.stack(rows)
 
 
-def select_rank(model, records, tests, basis, center):
+def select_rank(model, records, tests, basis, center, *, folder=OUT):
     """Select dimension using actual neutral-to-angry commitment changes on separate requests."""
     from src.fast_dllm import diffa_generate as decoder
 
@@ -84,7 +84,7 @@ def select_rank(model, records, tests, basis, center):
         measured = json.loads((replay.OUT / "answers" / f"{q}.json").read_text())
         if measured["status"] != "measured":
             continue
-        out = OUT / "selection" / f"{q}.json"
+        out = folder / "selection" / f"{q}.json"
         if not out.exists():
             neutral = replay.clip_path(replay.swap.PILOT, record["clip"])
             identity = json.loads((replay.swap.OUT / "answers" / f"{q}.json").read_text())["identity"]
@@ -117,7 +117,7 @@ def select_rank(model, records, tests, basis, center):
     rates = {r: mean(values) for r, values in by_rank.items()}
     rank = max(rates, key=rates.get)
     freeze(
-        OUT / "selection.json",
+        folder / "selection.json",
         dict(requests=len(by_rank[rank]), agreement={str(k): v for k, v in rates.items()}, rank=rank),
     )
     return rank
@@ -174,12 +174,12 @@ def setup():
     return manifest, pilot, controls, selection, ids
 
 
-def transfer(model, fit, manifest):
+def transfer(model, fit, manifest, *, folder=OUT):
     bank = json.loads(pilot_math.BANK.read_text())
     model.budget = multiarith.BUDGET
     for q in bank:
         for style in TEST:
-            result = OUT / "transfer" / f"{q}-{style}.json"
+            result = folder / "transfer" / f"{q}-{style}.json"
             if result.exists():
                 continue
             audio = source.OUT / "audio" / "multiarith" / f"{q}-{style}.wav"
@@ -199,6 +199,31 @@ def transfer(model, fit, manifest):
                 result, dict(id=q, style=style, response=answer, baseline=scores[0], score=scores[1])
             )
             print(f"Transfer {q} {style} scored", flush=True)
+
+
+def evaluate_ifeval(model, fit, pending, pilot, evaluator, folder):
+    for r in pending:
+        baseline = json.loads(gap.result_path(r).read_text())
+        if (
+            not baseline["baseline_text_reproduced"]
+            or digest(gap.OUT / "audio" / r["file"]) != r["sha256"]
+        ):
+            raise ValueError("Baseline or audio differs from the original held-out failure")
+        with intervene(model, fit["basis"], fit["center"]):
+            answer = model.generate(gap.OUT / "audio" / r["file"], pilot["prompt"])["response"]
+        score = instruction_score(r["example"], answer, evaluator)
+        write_json(
+            folder / "answers" / f"{r['id']}-{r['style']}.json",
+            dict(
+                id=r["id"],
+                style=r["style"],
+                response=answer,
+                score=score,
+                baseline=baseline["scores"]["unsteered"],
+                prior_adaptive=baseline["scores"]["adaptive"],
+            ),
+        )
+        print(f"{r['id']} {r['style']} strict pass {score['strict']['prompt']}", flush=True)
 
 
 def run():
@@ -225,28 +250,7 @@ def run():
         fit = torch.load(artifact, map_location="cpu", weights_only=True)
         if fit["plan"] != digest(OUT / "plan.json"):
             raise ValueError("Subspace does not match run plan")
-        for r in pending:
-            baseline = json.loads(gap.result_path(r).read_text())
-            if (
-                not baseline["baseline_text_reproduced"]
-                or digest(gap.OUT / "audio" / r["file"]) != r["sha256"]
-            ):
-                raise ValueError("Baseline or audio differs from the original held-out failure")
-            with intervene(model, fit["basis"], fit["center"]):
-                answer = model.generate(gap.OUT / "audio" / r["file"], pilot["prompt"])["response"]
-            score = instruction_score(r["example"], answer, evaluator)
-            write_json(
-                OUT / "answers" / f"{r['id']}-{r['style']}.json",
-                dict(
-                    id=r["id"],
-                    style=r["style"],
-                    response=answer,
-                    score=score,
-                    baseline=baseline["scores"]["unsteered"],
-                    prior_adaptive=baseline["scores"]["adaptive"],
-                ),
-            )
-            print(f"{r['id']} {r['style']} strict pass {score['strict']['prompt']}", flush=True)
+        evaluate_ifeval(model, fit, pending, pilot, evaluator, OUT)
         transfer(model, fit, manifest)
     freeze(OUT / "complete.json", dict(ifeval=len(controls), multiarith=60))
 

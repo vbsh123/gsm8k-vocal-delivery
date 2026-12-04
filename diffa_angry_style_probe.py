@@ -32,20 +32,25 @@ def files(plan):
 
 def prepare(plan):
     # Phi can have extracted WAVs, the original Jenny archives, or both.
+    freeze(OUT / "config.json", dict(protocol="spoken-angry-probe-v1", manifest=digest(PLAN),
+           layers=list(LAYERS), ridge=RIDGE, train="ifeval", test="multiarith",
+           budgets={t: b.BUDGET for t,b in TASKS.items()}, prompts={t: b.INSTRUCTION for t,b in TASKS.items()}))
+    stage_recordings(plan, OUT / "audio")
+    print("Verified 2,720 WAVs: 254 IFEval and 290 MultiArith questions, five styles each.", flush=True)
+
+
+def stage_recordings(plan, destination):
     roots = [ROOT, ROOT.parent, ROOT / "outputs", Path.home()]
     extra = os.environ.get("DIFFA_STYLE_AUDIO_DIR")
     if extra:
         roots.insert(0, Path(extra))
-    freeze(OUT / "config.json", dict(protocol="spoken-angry-probe-v1", manifest=digest(PLAN),
-           layers=list(LAYERS), ridge=RIDGE, train="ifeval", test="multiarith",
-           budgets={t: b.BUDGET for t,b in TASKS.items()}, prompts={t: b.INSTRUCTION for t,b in TASKS.items()}))
     # Older Phi migrations used nested extraction directories and renamed archives.
     # Index once on a miss; WAV names recur across datasets, so always verify bytes.
     index = None
     opened = {}
     with ExitStack() as stack:
         for task, q, style, member, checksum in files(plan):
-            path = OUT / "audio" / task / f"{q}-{style}.wav"
+            path = destination / task / f"{q}-{style}.wav"
             if path.exists() and digest(path) == checksum:
                 continue
             rel = Path(member)
@@ -92,7 +97,7 @@ def prepare(plan):
             if raw is None:
                 raise FileNotFoundError(f"Missing verified {member}. Put diffa-style-probe-inputs.zip in /workspace and rerun.")
             atomic_bytes(path, raw)
-    print("Verified 2,720 WAVs: 254 IFEval and 290 MultiArith questions, five styles each.", flush=True)
+
 
 
 class FirstForwardComplete(Exception):

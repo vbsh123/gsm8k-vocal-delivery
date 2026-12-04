@@ -1,0 +1,85 @@
+{
+  "source_config_sha256": "b2c617d0eddd8e67c5111df62b2e373d4ef9f06dabb8556bf4e7523eb9d65460",
+  "angry": {
+    "ifeval_2010": [
+      "q00186-azure-angry.wav",
+      "f880abb0b403d29441f0c9d53068324818740345f9b09a6413f8fcffeeb384b1"
+    ],
+    "ifeval_2674": [
+      "q00319-azure-angry.wav",
+      "5db5aae4f766e8014abd9a3927a584bf92a59a7f254530782ad212a8937dd322"
+    ],
+    "ifeval_2404": [
+      "q00269-azure-angry.wav",
+      "47623581d1e49f6164c51223472f2666887a3d4375c29a0109886114d0b90252"
+    ],
+    "ifeval_1646": [
+      "q00123-azure-angry.wav",
+      "5227c8bb861c54d7b0526a1596855a02c33504eb1586acd36b3f07e967c1a8bc"
+    ],
+    "ifeval_3414": [
+      "q00463-azure-angry.wav",
+      "86fbfa9fb5e33c23a1478c4b7a74a416af16ad1a77c7d2f9a683eefb566e8d76"
+    ],
+    "ifeval_1776": [
+      "q00144-azure-angry.wav",
+      "e7faa98bd752eff9f425605915f70ed45a6644f848095ebf8e5a2141091bf955"
+    ],
+    "ifeval_209": [
+      "q00200-azure-angry.wav",
+      "1e8465abcb5bc4dce686ecb534931260c2e338a910a995553120375ec7cc3cca"
+    ],
+    "ifeval_3572": [
+      "q00498-azure-angry.wav",
+      "97e66d4e42ca0be2aa297cdd6fef1e6f511038941c9558f4848b750208f230b6"
+    ],
+    "ifeval_3380": [
+      "q00457-azure-angry.wav",
+      "e9362ac6e9bbfa425e5bc1dea1350f405fdbc0a7f1f10a2f99bc0a058f5e0b60"
+    ],
+    "ifeval_2239": [
+      "q00224-azure-angry.wav",
+      "01f1d11dbbe15380908e801333f082e68dcce9f294e2de32852b5a6cf7c16f79"
+    ],
+    "ifeval_2517": [
+      "q00292-azure-angry.wav",
+      "83356cdbcb4f15531811419e507d679e74634da8dbc06a6652b7d5339755c326"
+    ],
+    "ifeval_321": [
+      "q00420-azure-angry.wav",
+      "91199a23d8a48d88643dbcabc72dd4e3b0647f2b7701c6e41d564d769d2ed98a"
+    ],
+    "ifeval_2905": [
+      "q00367-azure-angry.wav",
+      "94d0e658c318f270833fc8efd60f72974ab69ddffa90206ae62b32379e2f3ac6"
+    ],
+    "ifeval_3756": [
+      "q00539-azure-angry.wav",
+      "c07ac3b189c52b79b77c898b6544d67ed728da591b9ace4c56d185371bc1e8ec"
+    ],
+    "ifeval_3156": [
+      "q00410-azure-angry.wav",
+      "f23ebc240fa3f5d7302dc7aa8f5273bfcdc74c4af619b1893403e076806945bc"
+    ],
+    "ifeval_2817": [
+      "q00348-azure-angry.wav",
+      "d2fec886097378b1a332d97a1afff64a6b33a1d1643ea7b051d52ed95fe174ff"
+    ],
+    "ifeval_2441": [
+      "q00276-azure-angry.wav",
+      "b180935aafe02b710a4566d4c8267377c60e9ab5213984962892518d3c2a089d"
+    ],
+    "ifeval_1516": [
+      "q00093-azure-angry.wav",
+      "5269c74748aa2ce27c0496c939ea6f2cb13204e233d7a93d8e19e33e0296f28a"
+    ],
+    "ifeval_3367": [
+      "q00452-azure-angry.wav",
+      "40fe4a17d79c8538d7731e44d620054c8b148510f9fb68b8df504e3aa17250b2"
+    ],
+    "ifeval_1773": [
+      "q00143-azure-angry.wav",
+      "2e3a8f960931d85cf672f6a94bee951806433819e696d676a645394f89e83092"
+    ]
+  }
+}
