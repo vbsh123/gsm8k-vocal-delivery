@@ -132,8 +132,9 @@ def summary():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "summary"))
-    if parser.parse_args().action == "run":
+    parser.add_argument("action", choices=("prepare", "run", "summary"))
+    action = parser.parse_args().action
+    if action != "summary":
         if (ROOT.parent / ".hf_home/hub").is_dir():
             os.environ.setdefault("HF_HOME", str(ROOT.parent / ".hf_home"))
         with lock(OUT / ".lock"):
@@ -144,5 +145,9 @@ if __name__ == "__main__":
                 release.symlink_to(
                     (SOURCE / "release").resolve(strict=True), target_is_directory=True
                 )
-            generate(OUT, plan)
-    summary()
+            if action == "prepare":
+                print("Verified the original baseline and the two level-swapped WAVs.")
+            else:
+                generate(OUT, plan)
+    if action != "prepare":
+        summary()
