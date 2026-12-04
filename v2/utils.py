@@ -3,6 +3,7 @@
 import fcntl
 import hashlib
 import json
+import os
 import random
 import subprocess
 import time
@@ -76,9 +77,14 @@ def lock(path, wait=False):
 @contextmanager
 def gpu():
     with lock(ROOT / "outputs/jenny-task-vectors.lock", wait=True):
-        while subprocess.check_output(
-            ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], text=True
-        ).strip():
+        # A previous capture in this process can leave its CUDA context active.
+        own_pid = str(os.getpid())
+        while True:
+            output = subprocess.check_output(
+                ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"], text=True
+            )
+            if all(pid == own_pid for pid in output.split()):
+                break
             time.sleep(30)
         yield
 
