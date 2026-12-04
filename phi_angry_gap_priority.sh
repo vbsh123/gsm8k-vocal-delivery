@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the 30-case pilot ahead of active Phi jobs, then resume only what was paused.
+# Give the chosen experiment priority, then resume the Phi jobs it displaced.
 set -euo pipefail
 cd "$(dirname "$0")"
 py=.venv-diffa/bin/python
@@ -8,7 +8,8 @@ case "$mode" in
   angry-gap) script=diffa_ifeval_angry_gap.py; out=outputs/diffa-ifeval-angry-gap ;;
   style-probe) script=diffa_angry_style_probe.py; out=outputs/diffa-angry-style-probe ;;
   overnight) script=diffa_style_probe_overnight.py; out=outputs/diffa-angry-style-probe-overnight ;;
-  *) echo "Expected angry-gap, style-probe or overnight."; exit 2 ;;
+  recovery) script=diffa_style_probe_recovery.py; out=outputs/diffa-angry-style-probe/angry-wins ;;
+  *) echo "Expected angry-gap, style-probe, overnight or recovery."; exit 2 ;;
 esac
 budget=outputs/v2/diffa-flipped-2048
 semantic=outputs/diffa-ifeval-semantic-first-decision
@@ -41,6 +42,7 @@ if [[ -n "$queue_pid" ]]; then
   [[ "$pgid" == "$queue_pid" ]] || { echo "Phi queue lacks its own process group; inspect PID $queue_pid."; exit 1; }
 fi
 if [[ -z "$pilot_pid" ]]; then
+  if [[ "$mode" == recovery && -s "$out/complete.json" ]]; then "$py" "$script" summary; exit 0; fi
   "$py" "$script" prepare
   shopt -s nullglob
   saved=("$out"/answers/*.json)
@@ -82,6 +84,7 @@ if [[ -n "$pilot_pid" ]]; then
     sleep 2
   done
 fi
-# Resumable and a no-op when all 30 cases already exist.
-"$py" -u "$script" run >> "$out.log" 2>&1
+run_log="$out.log"
+if [[ "$mode" == recovery ]]; then run_log="$out/run.log"; fi
+"$py" -u "$script" run >> "$run_log" 2>&1
 "$py" "$script" summary

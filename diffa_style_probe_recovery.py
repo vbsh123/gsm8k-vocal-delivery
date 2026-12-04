@@ -4,11 +4,11 @@ from contextlib import ExitStack
 import json
 import os
 import random
+import subprocess
 
 import torch
 
 import diffa_style_probe_overnight as pilot
-from diffa_multiarith_angry_gap import start
 from v2.benchmarks import multiarith
 from v2.diffa import Diffa
 from v2.utils import ROOT, digest, freeze, gpu, lock, write_json
@@ -66,7 +66,7 @@ def summary():
         print("  Rescued: " + (", ".join(wins) or "—"))
 
 
-def run():
+def prepare():
     if not (pilot.OUT / "complete.json").is_file():
         raise ValueError("Run on the Phi checkout with the completed 150-recording probe pilot.")
     source = json.loads(DATA.read_text())
@@ -90,6 +90,11 @@ def run():
            direction=digest(direction_path), scores={p.name:digest(p) for p in score_paths}, seed=42, limit=LIMIT))
     direction = torch.load(direction_path, weights_only=True, map_location="cpu")
     audio_plan = json.loads(pilot.probe.PLAN.read_text())["tasks"]["multiarith"]
+    return bank, settings, previous, direction, audio_plan
+
+
+def run():
+    bank, settings, previous, direction, audio_plan = prepare()
     with ExitStack() as stack:
         model = None
 
@@ -129,19 +134,28 @@ def run():
                            source="completed pilot", metrics=previous[q,style]["intervention"]))
                 else:
                     scored(q, style, True)
+    write_json(OUT / "complete.json", {style:len(ids) for style, ids in cohort.items()})
     summary()
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("summary", "start", "run"))
+    parser.add_argument("action", choices=("summary", "start", "run", "prepare"))
     action = parser.parse_args().action
     if (ROOT.parent / ".hf_home/hub").is_dir():
         os.environ.setdefault("HF_HOME", str(ROOT.parent / ".hf_home"))
     if action == "summary":
         summary()
     elif action == "start":
-        start(OUT, __file__, "MultiArith angry-win probe")
+        OUT.mkdir(parents=True, exist_ok=True)
+        log = OUT / "priority.log"
+        with log.open("a") as stream:
+            launcher = subprocess.Popen(["bash", "phi_angry_gap_priority.sh", "recovery"],
+                                        cwd=ROOT, stdout=stream, stderr=subprocess.STDOUT,
+                                        stdin=subprocess.DEVNULL, start_new_session=True)
+        print(f"Recovery priority launcher PID {launcher.pid}. Log: {log}")
+    elif action == "prepare":
+        prepare()
     else:
         with lock(OUT / ".lock"):
             run()
