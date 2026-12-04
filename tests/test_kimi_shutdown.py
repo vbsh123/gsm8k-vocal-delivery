@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from v2 import kimi_shutdown as backup
+from archive.packaging import kimi_shutdown as backup
 
 
 class ShutdownTest(unittest.TestCase):

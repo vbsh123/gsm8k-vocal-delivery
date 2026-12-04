@@ -2,7 +2,7 @@ from itertools import combinations
 import random
 import unittest
 
-from v2.kimi_head_overlap import best_partnerships, best_triple, completed_sets
+from archive.experiments.kimi_head_overlap import best_partnerships, best_triple, completed_sets
 
 
 class PartnershipTest(unittest.TestCase):

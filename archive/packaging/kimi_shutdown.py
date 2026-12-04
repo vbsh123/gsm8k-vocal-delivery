@@ -13,7 +13,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .utils import ROOT
+from v2.utils import ROOT
 
 CATALOG = ROOT / "data/kimi-shutdown-local.sha256.gz"
 SWEEP = Path("outputs/kimi-pbif-all-heads-recovery-x1")

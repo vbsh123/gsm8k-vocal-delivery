@@ -91,8 +91,4 @@ Run the CPU regression checks in an environment with PyTorch, the experiment's l
 python -m unittest discover -s v2/tests
 ```
 
-## DIFFA flipped answer-budget rerun
-
-Run `.venv-diffa/bin/python -m v2.flipped_budget original start` on original DIFFA for IFEval and PBIF. Run `.venv-diffa/bin/python -m v2.flipped_budget phi start` on Phi for MathIF and IFBench. Replace `start` with `summary` to check progress. Each worker waits for the shared GPU lock, resumes saved answers, and runs the benchmark scorer after generation. Logs and results are under `outputs/v2/diffa-flipped-2048/`. If one benchmark fails, the queue attempts the other and records the error in the log.
-
-The run uses all original question IDs, both PBIF orders, and a 2,048-token answer budget. It imports the five original default-rate WAVs for neutral, angry, sad, happy, and terrified, verifies their SHA-256 hashes, and checks the written prompts against the 1,024-token run plans. Each machine reads the corresponding historical run configs from its own `outputs/`. The original `kimi-pbif-inputs.zip` can supply the same five WAVs if needed.
+Machine-specific evaluation launchers are documented in [run_queues](../run_queues/README.md).

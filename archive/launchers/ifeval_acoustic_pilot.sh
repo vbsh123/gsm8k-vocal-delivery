@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run the frozen spoken IFEval validation pilot using the bundled WAVs and fits.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 run=outputs/v2/ifeval-spoken-acoustic-pilot
 py=${DIFFA_PYTHON:-.venv-diffa/bin/python}
 mkdir -p outputs/v2
