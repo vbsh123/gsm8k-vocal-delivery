@@ -1,5 +1,6 @@
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager, nullcontext, redirect_stdout
 from hashlib import sha256
+from io import StringIO
 import json
 import tempfile
 import unittest
@@ -12,6 +13,24 @@ import diffa_style_probe_overnight as run
 
 
 class OvernightTests(unittest.TestCase):
+    def test_angry_comparison_matches_questions_and_uses_natural_arm(self):
+        def row(q, style, base, edited):
+            def scores(value):
+                return {"flexible-numeric": value, "strict-match": False}
+            return dict(question_id=q, style=style, unsteered=scores(base), intervention=scores(edited))
+        rows = [row("q1", "angry", True, False), row("q2", "angry", False, True),
+                row("q2", "neutral", True, True), row("q1", "neutral", False, True),
+                row("q3", "neutral", True, True), row("q1", "happy", True, True)]
+        out = StringIO()
+        with redirect_stdout(out):
+            run.report_natural_angry(rows)
+        self.assertIn("neutral flexible-numeric (N=2): baseline 1, steered 2, natural angry 1; "
+                      "angry wins/losses vs baseline 1/1; angry wins recovered 1/1; "
+                      "steered only 1, angry only 0", out.getvalue())
+        self.assertIn("neutral strict-match (N=2): baseline 0, steered 0, natural angry 0", out.getvalue())
+        self.assertIn("sad: awaiting matched angry scores", out.getvalue())
+        self.assertNotIn("happy", out.getvalue())
+
     def test_portable_zip_and_source_hash(self):
         p = run.probe
         data = b"fixture"

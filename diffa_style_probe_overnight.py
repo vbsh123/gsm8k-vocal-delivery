@@ -65,6 +65,27 @@ def report():
             print(f"{style} {metric} (N={len(group)}): {sum(a)} -> {sum(b)}; "
                   f"{sum(not x and y for x,y in zip(a,b))} rescued, "
                   f"{sum(x and not y for x,y in zip(a,b))} broken.", flush=True)
+    report_natural_angry(rows)
+
+
+def report_natural_angry(rows):
+    angry = {r["question_id"]: r["unsteered"] for r in rows if r["style"] == "angry"}
+    print("Natural angry comparison on matched questions (counts of passes)")
+    for style in ("neutral", "sad"):
+        matched = [r for r in rows if r["style"] == style and r["question_id"] in angry]
+        if not matched:
+            print(f"{style}: awaiting matched angry scores.")
+            continue
+        for metric in ("flexible-numeric", "strict-match"):
+            baseline = {r["question_id"] for r in matched if r["unsteered"][metric]}
+            steered = {r["question_id"] for r in matched if r["intervention"][metric]}
+            natural = {r["question_id"] for r in matched if angry[r["question_id"]][metric]}
+            wins = natural - baseline
+            print(f"{style} {metric} (N={len(matched)}): baseline {len(baseline)}, "
+                  f"steered {len(steered)}, natural angry {len(natural)}; "
+                  f"angry wins/losses vs baseline {len(wins)}/{len(baseline - natural)}; "
+                  f"angry wins recovered {len(wins & steered)}/{len(wins)}; "
+                  f"steered only {len(steered - natural)}, angry only {len(natural - steered)}.")
 
 
 def score_case(q, style, bank, texts):
