@@ -65,10 +65,67 @@ def print_partnerships(eligible, results, limit):
               f"{len(x & y):6} {covered-max(len(x), len(y)):7} {len(xb | yb):17}")
 
 
+def best_triple(results):
+    """Exact maximum union. Break coverage ties by fewer distinct breaks, then head IDs."""
+    if len(results) < 3:
+        raise ValueError("Need at least three completed heads")
+    targets = sorted(set().union(*(r | b for r, b in results.values())))
+    bits = {key: 1 << i for i, key in enumerate(targets)}
+    heads = sorted(results, key=lambda h: (-len(results[h][0]), h))
+    hits = [sum(bits[k] for k in results[h][0]) for h in heads]
+    breaks = [sum(bits[k] for k in results[h][1]) for h in heads]
+    sizes = [len(results[h][0]) for h in heads]
+    n = len(heads)
+    best_count = -1
+    best_key = None
+    for i in range(n - 2):
+        if sum(sizes[i:i+3]) < best_count:
+            break
+        for j in range(i + 1, n - 1):
+            if sizes[i] + sizes[j] + sizes[j+1] < best_count:
+                break
+            two = hits[i] | hits[j]
+            possible = two.bit_count()
+            lost = breaks[i] | breaks[j]
+            for k in range(j + 1, n):
+                if possible + sizes[k] < best_count:
+                    break
+                count = (two | hits[k]).bit_count()
+                if count < best_count:
+                    continue
+                key = (-count, (lost | breaks[k]).bit_count(),
+                       tuple(sorted((heads[i], heads[j], heads[k]))))
+                if best_key is None or key < best_key:
+                    best_count, best_key = count, key
+    return best_key[2]
+
+
+def report_triple(eligible, results, out):
+    from v2.utils import write_json
+    triple = best_triple(results)
+    covered = set().union(*(results[h][0] for h in triple))
+    broken = set().union(*(results[h][1] for h in triple))
+    details = {}
+    for head in triple:
+        other = set().union(*(results[h][0] for h in triple if h != head))
+        details[head] = dict(single=len(results[head][0]), unique=len(covered - other))
+    path = out / "best-three.json"
+    write_json(path, dict(basis="union of separate single-head generations",
+               ranked_triples=comb(len(results), 3), heads=list(triple), details=details,
+               covered=sorted(covered), broken=sorted(broken), eligible=sorted(eligible),
+               per_head={h: dict(recovered=sorted(r), broken=sorted(b)) for h,(r,b) in results.items()}))
+    print(f"Best three: {' + '.join(triple)}; single-head union {len(covered)}/{len(eligible)}, "
+          f"distinct neutral passes broken by any: {len(broken)}.")
+    for h in triple:
+        print(f"  {h}: {details[h]['single']} individually, {details[h]['unique']} unique in this trio.")
+    print(path)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--anchor", default="L07-H19")
     parser.add_argument("--compare", nargs="*", default=["L04-H07", "L02-H20"])
+    parser.add_argument("--triples", action="store_true", help="Find the best trio from the finished ×1 sweep")
     parser.add_argument("--partnerships", action="store_true", help="Rank pairs across all completed heads")
     parser.add_argument("--top", type=int, default=10, help="Number of partnerships to print (default 10)")
     args = parser.parse_args()
@@ -89,6 +146,12 @@ def main():
 
     eligible, results = completed_sets(plan, rows, bits)
     print(f"{len(results)} completed heads · {len(plan['controls'])} requests · {len(eligible)} angry-only constraints")
+    if args.triples:
+        if (plan["strength"] != 1 or len(results) != heads.LAYERS * heads.HEADS
+                or len(rows) != len(plan["records"])):
+            raise ValueError("The full ×1 sweep is required for the shutdown ranking.")
+        report_triple(eligible, results, OUT)
+        return
     if args.partnerships:
         print_partnerships(eligible, results, args.top)
         return

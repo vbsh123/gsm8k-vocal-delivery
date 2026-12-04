@@ -1,6 +1,8 @@
+from itertools import combinations
+import random
 import unittest
 
-from v2.kimi_head_overlap import best_partnerships, completed_sets
+from v2.kimi_head_overlap import best_partnerships, best_triple, completed_sets
 
 
 class PartnershipTest(unittest.TestCase):
@@ -22,3 +24,16 @@ class PartnershipTest(unittest.TestCase):
         results = {"A": ({1, 2, 3}, set()), "B": ({1, 2}, set()), "C": ({3}, set())}
         self.assertEqual(best_partnerships(results, 1), [("B", "C")])
         self.assertEqual(best_partnerships({}, 10), [])
+
+
+class TripleTest(unittest.TestCase):
+    def test_pruned_search_agrees_with_exhaustive_reference(self):
+        rng = random.Random(42)
+        for _ in range(25):
+            heads = {f"H{i}": (set(rng.sample(range(12), rng.randrange(6))),
+                               set(rng.sample(range(15, 20), rng.randrange(4)))) for i in range(18)}
+            expected = min(combinations(sorted(heads), 3), key=lambda names: (
+                -len(set.union(*(heads[h][0] for h in names))),
+                len(set.union(*(heads[h][1] for h in names))), names))
+            self.assertEqual(best_triple(heads), expected)
+        self.assertEqual(best_triple({h:(set(),set()) for h in "DCBA"}), ("A","B","C"))
