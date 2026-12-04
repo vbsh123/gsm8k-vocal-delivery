@@ -20,6 +20,14 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def load_fit():
+    artifact = svd.OUT / "subspace.pt"
+    fit = torch.load(artifact, map_location="cpu", weights_only=True)
+    if fit["plan"] != digest(svd.OUT / "plan.json"):
+        raise ValueError("Paired SVD fit and source plan differ")
+    return artifact, fit
+
+
 def prepare():
     ids = read(recovery.OUT / "cohort.json")["sad"]
     source = read(recovery.DATA)
@@ -39,10 +47,7 @@ def prepare():
             raise ValueError(f"Expected a natural angry pass and sad failure for {q}")
         if digest(audio_path(q)) != manifest["tasks"]["multiarith"][q]["sad"][1]:
             raise ValueError(f"Unexpected sad recording for {q}")
-    artifact = svd.OUT / "subspace.pt"
-    fit = torch.load(artifact, map_location="cpu", weights_only=True)
-    if fit["plan"] != digest(svd.OUT / "plan.json"):
-        raise ValueError("Paired SVD fit and source plan differ")
+    artifact, fit = load_fit()
     freeze(
         OUT / "plan.json",
         dict(
@@ -63,19 +68,23 @@ def audio_path(q):
 
 def run():
     bank, fit, checkpoint = prepare()
+    run_cases(bank, fit, checkpoint, "sad", {q: audio_path(q) for q in bank}, OUT)
+
+
+def run_cases(bank, fit, checkpoint, style, audio, out):
     pending = []
     for q in bank:
-        target = OUT / "answers" / f"{q}.json"
+        target = out / "answers" / f"{q}.json"
         if target.exists():
             continue
-        previous = svd.OUT / "transfer" / f"{q}-sad.json"
+        previous = svd.OUT / "transfer" / f"{q}-{style}.json"
         if not previous.exists():
             pending.append(q)
             continue
         row = read(previous)
         if (
             row["id"] != q
-            or row["style"] != "sad"
+            or row["style"] != style
             or row["baseline"][METRIC] is not False
         ):
             raise ValueError(f"Earlier paired-SVD result differs from cohort for {q}")
@@ -84,7 +93,7 @@ def run():
             dict(id=q, response=row["response"], score=row["score"], reused=True),
         )
     if pending:
-        print(f"{len(pending)} new sad generations pending.", flush=True)
+        print(f"{len(pending)} new {style} generations pending.", flush=True)
         with gpu(), torch.inference_mode():
             model = Diffa(multiarith.BUDGET)
             expected = dict(
@@ -95,7 +104,7 @@ def run():
                 raise ValueError("Changed DIFFA checkpoint or generation settings")
             for q in pending:
                 with svd.prior.intervene(model, fit["basis"], fit["center"]):
-                    text = model.generate(audio_path(q), multiarith.INSTRUCTION)[
+                    text = model.generate(audio[q], multiarith.INSTRUCTION)[
                         "response"
                     ]
                 (score,) = multiarith.score(
@@ -104,13 +113,13 @@ def run():
                     [dict(question_id=q, response=text)],
                 )
                 write_json(
-                    OUT / "answers" / f"{q}.json",
+                    out / "answers" / f"{q}.json",
                     dict(id=q, response=text, score=score, reused=False),
                 )
                 print(
                     f"{q}: {'rescued' if score[METRIC] else 'still failed'}", flush=True
                 )
-    freeze(OUT / "complete.json", dict(total=len(bank)))
+    freeze(out / "complete.json", dict(total=len(bank)))
 
 
 def summary():

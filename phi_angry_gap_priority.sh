@@ -21,9 +21,10 @@ case "$mode" in
   overnight) script=diffa_style_probe_overnight.py; out=outputs/diffa-angry-style-probe-overnight ;;
   recovery) script=diffa_style_probe_recovery.py; out=outputs/diffa-angry-style-probe/angry-wins ;;
   neutral-semantic-swap) script=diffa_multiarith_neutral_semantic_swap.py; out=outputs/diffa-multiarith-angry-gap/neutral-angry-semantic-swap ;;
+  neutral-svd) script=diffa_neutral_svd_recovery.py; out=outputs/diffa-ifeval-angry-paired-svd/neutral-semantic-swap-cohort ;;
   sad-svd) script=diffa_sad_svd_recovery.py; out=outputs/diffa-ifeval-angry-paired-svd/sad-angry-wins ;;
   matched-gap) script=diffa_style_probe_matched_gap.py; out=outputs/diffa-angry-style-probe/angry-wins/matched-gap ;;
-  *) echo "Expected paired-svd, semantic-subspace, semantic-replay, angry-gap, style-probe, overnight, recovery, matched-gap or neutral-semantic-swap or sad-svd."; exit 2 ;;
+  *) echo "Expected paired-svd, semantic-subspace, semantic-replay, angry-gap, style-probe, overnight, recovery, matched-gap neutral-semantic-swap, neutral-svd or sad-svd."; exit 2 ;;
 esac
 budget=outputs/v2/diffa-flipped-2048
 semantic=outputs/diffa-ifeval-semantic-first-decision
@@ -72,7 +73,7 @@ if [[ -n "$queue_pid" ]]; then
   [[ "$pgid" == "$queue_pid" ]] || { echo "Phi queue lacks its own process group; inspect PID $queue_pid."; exit 1; }
 fi
 if [[ -z "$pilot_pid" ]]; then
-  if [[ ( "$mode" == recovery || "$mode" == matched-gap || "$mode" == sad-svd || "$mode" == neutral-semantic-swap ) && -s "$out/complete.json" ]]; then "$py" "$script" summary; exit 0; fi
+  if [[ ( "$mode" == recovery || "$mode" == matched-gap || "$mode" == sad-svd || "$mode" == neutral-svd || "$mode" == neutral-semantic-swap ) && -s "$out/complete.json" ]]; then "$py" "$script" summary; exit 0; fi
   if [[ "$mode" != semantic-replay ]]; then "$py" "$script" prepare; fi
   shopt -s nullglob
   saved=("$out"/answers/*.json)
@@ -116,7 +117,7 @@ if [[ -n "$pilot_pid" ]]; then
   done
 fi
 run_log="$out.log"
-if [[ "$mode" == recovery || "$mode" == matched-gap || "$mode" == sad-svd || "$mode" == neutral-semantic-swap ]]; then run_log="$out/run.log"; fi
+if [[ "$mode" == recovery || "$mode" == matched-gap || "$mode" == sad-svd || "$mode" == neutral-svd || "$mode" == neutral-semantic-swap ]]; then run_log="$out/run.log"; fi
 if [[ "$mode" == semantic-replay ]]; then
   shopt -s nullglob
   saved=("$out"/answers/*.json)
