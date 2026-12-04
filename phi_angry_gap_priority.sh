@@ -9,7 +9,8 @@ case "$mode" in
   style-probe) script=diffa_angry_style_probe.py; out=outputs/diffa-angry-style-probe ;;
   overnight) script=diffa_style_probe_overnight.py; out=outputs/diffa-angry-style-probe-overnight ;;
   recovery) script=diffa_style_probe_recovery.py; out=outputs/diffa-angry-style-probe/angry-wins ;;
-  *) echo "Expected angry-gap, style-probe, overnight or recovery."; exit 2 ;;
+  matched-gap) script=diffa_style_probe_matched_gap.py; out=outputs/diffa-angry-style-probe/angry-wins/matched-gap ;;
+  *) echo "Expected angry-gap, style-probe, overnight, recovery or matched-gap."; exit 2 ;;
 esac
 budget=outputs/v2/diffa-flipped-2048
 semantic=outputs/diffa-ifeval-semantic-first-decision
@@ -42,7 +43,7 @@ if [[ -n "$queue_pid" ]]; then
   [[ "$pgid" == "$queue_pid" ]] || { echo "Phi queue lacks its own process group; inspect PID $queue_pid."; exit 1; }
 fi
 if [[ -z "$pilot_pid" ]]; then
-  if [[ "$mode" == recovery && -s "$out/complete.json" ]]; then "$py" "$script" summary; exit 0; fi
+  if [[ ( "$mode" == recovery || "$mode" == matched-gap ) && -s "$out/complete.json" ]]; then "$py" "$script" summary; exit 0; fi
   "$py" "$script" prepare
   shopt -s nullglob
   saved=("$out"/answers/*.json)
@@ -85,6 +86,6 @@ if [[ -n "$pilot_pid" ]]; then
   done
 fi
 run_log="$out.log"
-if [[ "$mode" == recovery ]]; then run_log="$out/run.log"; fi
+if [[ "$mode" == recovery || "$mode" == matched-gap ]]; then run_log="$out/run.log"; fi
 "$py" -u "$script" run >> "$run_log" 2>&1
 "$py" "$script" summary
