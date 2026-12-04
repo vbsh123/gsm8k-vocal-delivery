@@ -31,6 +31,7 @@ case "${1:-}" in
     bash "$0" answer "${2:-start}"
     bash "$0" audio "${2:-start}"
     exit ;;
+  pbif-adaptive) script=kimi_pbif_adaptive.py; log=outputs/kimi-pbif-adaptive-audio.log ;;
   pbif-heads-trio)
     script=kimi_pbif_joint_heads.py
     log=outputs/kimi-pbif-joint-three-x1.log ;;
@@ -178,7 +179,7 @@ case "${1:-}" in
     if [[ "${2:-start}" == overlap ]]; then exec "$scorer" -u "$script" overlap; fi ;;
   audio-heldout) script=kimi_ifeval_audio_heldout.py; log=outputs/kimi-spoken-ifeval-audio-heldout-L6-x1.log ;;
   audio) script=kimi_ifeval_audio_sweep.py; log=outputs/kimi-spoken-ifeval-audio-recovery-layers.log ;;
-  *) echo "Usage: bash $0 {both|pbif-heads-trio|pbif-all-heads-x1|pbif-all-heads|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare|pbif-heads-alignment|pbif-heads-checks|pbif-heads-tied} {start|summary|log}"; exit 2 ;;
+  *) echo "Usage: bash $0 {both|pbif-adaptive|pbif-heads-trio|pbif-all-heads-x1|pbif-all-heads|divergence|prefill|answer|answer-strengths|answer-timing|audio|audio-heldout|audio-variants|regressions|answer-regressions|transfer|pbif-fit|pbif-heads|pbif-heads-whole|pbif-heads-compare|pbif-heads-alignment|pbif-heads-checks|pbif-heads-tied} {start|summary|log}"; exit 2 ;;
 esac
 case "${2:-start}" in
   start)

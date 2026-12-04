@@ -87,6 +87,11 @@ if [[ -n "$pilot_pid" ]]; then
     sleep 2
   done
 fi
+if [[ "$mode" == semantic-replay ]]; then
+  shopt -s nullglob
+  saved=("$out"/answers/*.json)
+  if (( ${#saved[@]} == 64 )); then "$py" "$script" summary; exit 0; fi
+fi
 run_log="$out.log"
 if [[ "$mode" == semantic-replay ]]; then run_log=outputs/diffa-ifeval-semantic-replay.log; fi
 if [[ "$mode" == recovery || "$mode" == matched-gap ]]; then run_log="$out/run.log"; fi
