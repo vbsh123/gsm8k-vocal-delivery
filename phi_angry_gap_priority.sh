@@ -5,12 +5,13 @@ cd "$(dirname "$0")"
 py=.venv-diffa/bin/python
 mode=${1:-angry-gap}
 case "$mode" in
+  semantic-replay) script=diffa_ifeval_semantic_replay.py; out=outputs/diffa-ifeval-semantic-first-decision ;;
   angry-gap) script=diffa_ifeval_angry_gap.py; out=outputs/diffa-ifeval-angry-gap ;;
   style-probe) script=diffa_angry_style_probe.py; out=outputs/diffa-angry-style-probe ;;
   overnight) script=diffa_style_probe_overnight.py; out=outputs/diffa-angry-style-probe-overnight ;;
   recovery) script=diffa_style_probe_recovery.py; out=outputs/diffa-angry-style-probe/angry-wins ;;
   matched-gap) script=diffa_style_probe_matched_gap.py; out=outputs/diffa-angry-style-probe/angry-wins/matched-gap ;;
-  *) echo "Expected angry-gap, style-probe, overnight, recovery or matched-gap."; exit 2 ;;
+  *) echo "Expected semantic-replay, angry-gap, style-probe, overnight, recovery or matched-gap."; exit 2 ;;
 esac
 budget=outputs/v2/diffa-flipped-2048
 semantic=outputs/diffa-ifeval-semantic-first-decision
@@ -44,9 +45,10 @@ if [[ -n "$queue_pid" ]]; then
 fi
 if [[ -z "$pilot_pid" ]]; then
   if [[ ( "$mode" == recovery || "$mode" == matched-gap ) && -s "$out/complete.json" ]]; then "$py" "$script" summary; exit 0; fi
-  "$py" "$script" prepare
+  if [[ "$mode" != semantic-replay ]]; then "$py" "$script" prepare; fi
   shopt -s nullglob
   saved=("$out"/answers/*.json)
+  if [[ "$mode" == semantic-replay && ${#saved[@]} == 64 ]]; then "$py" "$script" summary; exit 0; fi
   if [[ "$mode" == angry-gap && ${#saved[@]} == 30 ]]; then exit 0; fi
   if [[ "$mode" == overnight && -s outputs/diffa-angry-style-probe/steering/complete.json ]]; then "$py" "$script" summary; exit 0; fi
   if [[ "$mode" == style-probe && -s "$out/summary.json" ]]; then "$py" "$script" summary; exit 0; fi
@@ -68,7 +70,7 @@ trap resume EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
 # Pausing via SIGSTOP would retain GPU memory and the shared lock.
-if [[ -n "$semantic_pid" ]] && kill -TERM "$semantic_pid"; then
+if [[ "$mode" != semantic-replay && -n "$semantic_pid" ]] && kill -TERM "$semantic_pid"; then
   paused_semantic=1
   echo "Paused semantic replay PID $semantic_pid."
   flock "$semantic/.lock" true
@@ -86,6 +88,7 @@ if [[ -n "$pilot_pid" ]]; then
   done
 fi
 run_log="$out.log"
+if [[ "$mode" == semantic-replay ]]; then run_log=outputs/diffa-ifeval-semantic-replay.log; fi
 if [[ "$mode" == recovery || "$mode" == matched-gap ]]; then run_log="$out/run.log"; fi
 "$py" -u "$script" run >> "$run_log" 2>&1
 "$py" "$script" summary
