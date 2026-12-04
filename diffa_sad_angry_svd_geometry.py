@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+from statistics import median
 
 import torch
 
@@ -187,13 +188,120 @@ def summary():
             )
 
 
+def coordinate_rows(ids, angry, sad, neutral, fit, scores):
+    # Orient the axis toward the average angry-minus-neutral shift. Zero is the fitted angry centroid.
+    basis = fit["basis"].double()
+    if basis.shape != (angry.shape[1], 1):
+        raise ValueError("This signed coordinate check requires a rank-one fit")
+    axis = basis[:, 0]
+    if (angry.double() - neutral.double()).mean(0) @ axis < 0:
+        axis = -axis
+    projected = [
+        (h.double() - fit["center"].double()) @ axis for h in (angry, sad, neutral)
+    ]
+    scale = median((projected[0] - projected[2]).abs().tolist())
+    if not scale > 0 or not all(t.isfinite().all() for t in projected):
+        raise ValueError("Degenerate coordinate scale")
+    rows = []
+    for q, a, s, n in zip(ids, *[t.tolist() for t in projected], strict=True):
+        rows.append(
+            dict(
+                id=q,
+                angry=a,
+                sad=s,
+                neutral=n,
+                gap=(a - s) / scale,
+                scores={style: scores[q][style] for style in ("angry", "sad")},
+            )
+        )
+    return scale, rows
+
+
+def outcomes():
+    plan = read(OUT / "plan.json")
+    fit_path = svd.OUT / "subspace.pt"
+    if digest(fit_path) != plan["fit"] or not (OUT / "complete.json").is_file():
+        raise ValueError("Expected the completed geometry run and its frozen angry fit")
+    ids = plan["ids"]
+    original = []
+    for q in ids:
+        path = prior.OUT / "captures" / f"{q}.pt"
+        if digest(path) != plan["captures"][q]:
+            raise ValueError(f"Changed capture for {q}")
+        original.append(load(path))
+    original = torch.stack(original)
+    sad = torch.stack([load(OUT / "sad" / f"{q}.pt") for q in ids])
+    scores_file = ROOT / "data/ifeval_spoken508_natural_baseline.json"
+    scale, rows = coordinate_rows(
+        ids,
+        original[:, prior.STYLES.index("angry")],
+        sad,
+        original[:, prior.STYLES.index("neutral")],
+        load(fit_path),
+        read(scores_file),
+    )
+    write_json(
+        OUT / "coordinate-outcomes.json",
+        dict(
+            fit=plan["fit"],
+            scores_sha256=digest(scores_file),
+            median_abs_angry_neutral_gap=scale,
+            rows=rows,
+        ),
+    )
+    print(
+        f"{len(rows)} matched spoken IFEval questions. One distance unit = median absolute angry-neutral gap ({scale:.4f})."
+    )
+    print(
+        "Median absolute angry-sad gap: "
+        f"{median(abs(r['gap']) for r in rows):.3f} units. "
+        f"Median distance to fitted angry centroid: angry {median(abs(r['angry']) / scale for r in rows):.3f}, "
+        f"sad {median(abs(r['sad']) / scale for r in rows):.3f}."
+    )
+    for metric in ("strict_prompt", "loose_prompt"):
+        print(metric)
+        for label, group in (
+            ("all", rows),
+            ("gap <= 0.10", [r for r in rows if abs(r["gap"]) <= 0.1]),
+            ("0.10 < gap <= 0.50", [r for r in rows if 0.1 < abs(r["gap"]) <= 0.5]),
+            ("gap > 0.50", [r for r in rows if abs(r["gap"]) > 0.5]),
+        ):
+            a = [
+                r
+                for r in group
+                if r["scores"]["angry"][metric] and not r["scores"]["sad"][metric]
+            ]
+            s = [
+                r
+                for r in group
+                if r["scores"]["sad"][metric] and not r["scores"]["angry"][metric]
+            ]
+            n = len(group)
+            rates = (
+                f", discordance {100 * (len(a) + len(s)) / n:.1f}%, angry advantage {100 * (len(a) - len(s)) / n:+.2f} pp"
+                if n
+                else ""
+            )
+            print(f"  {label}: N={n}, angry only {len(a)}, sad only {len(s)}{rates}")
+            if label == "all":
+                for style, subset in (("angry-only wins", a), ("sad-only wins", s)):
+                    if subset:
+                        print(
+                            f"    {style}: median signed angry-minus-sad gap {median(r['gap'] for r in subset):+.3f}, "
+                            f"median absolute gap {median(abs(r['gap']) for r in subset):.3f}"
+                        )
+    print(OUT / "coordinate-outcomes.json")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("prepare", "run", "summary"))
+    parser.add_argument("action", choices=("prepare", "run", "summary", "outcomes"))
     action = parser.parse_args().action
     if (ROOT.parent / ".hf_home/hub").is_dir():
         os.environ.setdefault("HF_HOME", str(ROOT.parent / ".hf_home"))
-    if action == "summary":
+    if action == "outcomes":
+        outcomes()
+    elif action == "summary":
         summary()
     elif action == "prepare":
         prepare()
