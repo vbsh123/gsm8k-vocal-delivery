@@ -117,16 +117,16 @@ class Edit(nn.Module):
         return (x + (target - x @ basis) @ basis.T).to(semantic.dtype)
 
 
-def source_path(q):
-    return OUT / "source" / f"{q}.pt"
+def source_path(q, out=OUT):
+    return out / "source" / f"{q}.pt"
 
 
-def collect(model, plan):
+def collect(model, plan, *, out=OUT, target="angry"):
     for i, q in enumerate(plan["train"] + plan["valid"], 1):
-        if source_path(q).exists():
+        if source_path(q, out).exists():
             continue
         pair = {}
-        for s in ("neutral", "angry"):
+        for s in ("neutral", target):
             args = replay.inputs(model, audio("ifeval", q, s), plan["fit_prompt"])
             if args["gen_length"] != model.budget or args["block_length"] != 32:
                 raise ValueError("Unexpected native buffer")
@@ -136,11 +136,11 @@ def collect(model, plan):
             }
             pair[s]["mask_id"] = int(args.get("mask_id", 126336))
         if not all(
-            torch.equal(pair["neutral"][k], pair["angry"][k])
+            torch.equal(pair["neutral"][k], pair[target][k])
             for k in ("ids", "audio_info_lengths")
         ):
             raise ValueError(f"Mismatched prompt for {q}")
-        source.save_tensor(source_path(q), pair)
+        source.save_tensor(source_path(q, out), pair)
         if i % 8 == 0:
             print(f"Source pairs {i}/120", flush=True)
 
@@ -219,26 +219,27 @@ def loss(logits, teacher):
     ) / logits.size(1)
 
 
-def fit(model, plan):
+def fit(model, plan, *, out=OUT, target="angry"):
     count = model.model.config.prompt_size
     q0 = plan["train"][0]
-    check_native(model, q0, load(source_path(q0))["neutral"])
+    check_native(model, q0, load(source_path(q0, out))["neutral"])
     center = torch.stack(
         [
             replay.resize(
-                load(source_path(q))["angry"]["speech_embeds"][:, count:].float(), BINS
+                load(source_path(q, out))[target]["speech_embeds"][:, count:].float(),
+                BINS,
             )
             for q in plan["train"]
         ]
     ).mean(0)
     for m in METHODS:
-        result = OUT / f"{m}.pt"
+        result = out / f"{m}.pt"
         if result.exists():
             continue
         torch.manual_seed(plan["seed"])
         edit = Edit(m, center).cuda()
         opt = torch.optim.Adam(edit.parameters(), lr=plan["lr"])
-        progress = OUT / f"{m}-progress.pt"
+        progress = out / f"{m}-progress.pt"
         start = 0
         if progress.exists():
             state = load(progress)
@@ -252,10 +253,10 @@ def fit(model, plan):
             schedule.extend(ids)
         with checkpoint_blocks(model):
             for i, q in enumerate(schedule[start:], start):
-                pair = load(source_path(q))
-                n, a = (pair[s]["speech_embeds"].cuda() for s in ("neutral", "angry"))
+                pair = load(source_path(q, out))
+                n, a = (pair[s]["speech_embeds"].cuda() for s in ("neutral", target))
                 with torch.no_grad():
-                    teacher = first(model, pair["angry"], a)
+                    teacher = first(model, pair[target], a)
                 # Interchange the matched donor, then train the same basis with its deployable target.
                 donor = a[:, count:] if m == "das" and i < len(plan["train"]) else None
                 edited = torch.cat((n[:, :count], edit(n[:, count:], donor)), 1)
@@ -284,9 +285,9 @@ def fit(model, plan):
         rows = []
         with torch.no_grad():
             for q in plan["valid"]:
-                pair = load(source_path(q))
-                n, a = (pair[s]["speech_embeds"].cuda() for s in ("neutral", "angry"))
-                teacher = first(model, pair["angry"], a)
+                pair = load(source_path(q, out))
+                n, a = (pair[s]["speech_embeds"].cuda() for s in ("neutral", target))
+                teacher = first(model, pair[target], a)
                 before = first(model, pair["neutral"], n)
                 after = first(
                     model,
@@ -300,9 +301,9 @@ def fit(model, plan):
                         edited=loss(after, teacher).item(),
                     )
                 )
-        write_json(OUT / f"{m}-validation.json", rows)
+        write_json(out / f"{m}-validation.json", rows)
         source.save_tensor(
-            result, dict(plan=digest(OUT / "plan.json"), edit=edit.cpu().state_dict())
+            result, dict(plan=digest(out / "plan.json"), edit=edit.cpu().state_dict())
         )
 
 
