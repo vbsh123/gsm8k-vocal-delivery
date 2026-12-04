@@ -33,3 +33,56 @@ def test_behavior_gradient_survives_checkpoint_for_both_edits():
             objective.backward()
         assert block.weight.grad is None
         assert any(p.grad is not None and p.grad.norm() > 0 for p in edit.parameters())
+
+
+def test_native_check_keeps_decoder_cache_usable_by_backward():
+    import sys
+    from unittest.mock import patch
+
+    import diffa_learned_semantic as experiment
+
+    class Decoder:
+        scale = None
+
+        def forward(self, speech):
+            if self.scale is None:
+                self.scale = torch.ones_like(speech)
+            return speech * self.scale
+
+        def generate(self, model, ids, *, speech_embeds, gen_length):
+            self.get_transfer_index_dynamic(self.forward(speech_embeds))
+
+        get_transfer_index_dynamic = get_transfer_index = staticmethod(
+            lambda logits: logits
+        )
+
+    decoder = Decoder()
+    native = SimpleNamespace(fast_dllm_generate=decoder.generate)
+    speech = torch.randn(1, 32, 5)
+    model = SimpleNamespace(model=object(), budget=32)
+
+    @torch.inference_mode()
+    def generate(path, prompt):
+        return native.fast_dllm_generate(
+            model.model,
+            torch.tensor([[1]]),
+            speech_embeds=speech.clone(),
+            gen_length=model.budget,
+        )
+
+    model.generate = generate
+    with (
+        patch.dict(
+            sys.modules,
+            {
+                "src": SimpleNamespace(modeling_DIFFA=native),
+                "src.modeling_DIFFA": native,
+                "src.fast_dllm": SimpleNamespace(diffa_generate=decoder),
+            },
+        ),
+        patch.object(experiment, "first", lambda backend, rec, x: decoder.forward(x)),
+    ):
+        experiment.check_native(model, "q", {"speech_embeds": speech})
+    x = speech.clone().requires_grad_()
+    decoder.forward(x).sum().backward()
+    torch.testing.assert_close(x.grad, torch.ones_like(x))

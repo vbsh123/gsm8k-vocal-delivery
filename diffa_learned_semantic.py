@@ -165,6 +165,17 @@ def first(model, rec, speech):
 def check_native(model, q, rec):
     from src.fast_dllm import diffa_generate as decoder
 
+    # Audio encoding uses inference_mode. Stop before the decoder runs there:
+    # its rotary cache is reused by the differentiable training forwards.
+    args = replay.inputs(model, audio("ifeval", q, "neutral"), ifeval.INSTRUCTION)
+    native = {
+        key: value.clone()
+        if torch.is_tensor(value) and torch.is_inference(value)
+        else value
+        for key, value in args.items()
+    }
+    ids = native.pop("ids")
+    speech = rec["speech_embeds"].to(native["speech_embeds"].device)
     captured = []
 
     def stop(logits, *args, **kwargs):
@@ -177,13 +188,13 @@ def check_native(model, q, rec):
         patch.object(decoder, "get_transfer_index", stop),
     ):
         try:
-            model.generate(audio("ifeval", q, "neutral"), ifeval.INSTRUCTION)
+            decoder.generate(model.model, ids, **native)
         except replay.CapturedInputs:
             pass
         if len(captured) != 1:
             raise ValueError("Native first step missing")
         torch.testing.assert_close(
-            first(model, rec, rec["speech_embeds"].cuda()), captured[0], atol=0, rtol=0
+            first(model, rec, speech), captured[0], atol=0, rtol=0
         )
 
 
