@@ -223,8 +223,9 @@ def select(plan, base, controls):
 
 
 @contextmanager
-def edit_heads(modules, edits, strength, *, first_only=False):
-    edited_modules = set()
+def edit_heads(modules, edits, strength, *, first_only=False, first_n=None):
+    limit = 1 if first_only else first_n
+    calls = {}
     by_layer = {}
     for e in edits:
         by_layer.setdefault(e["layer"], []).append(e)
@@ -234,10 +235,11 @@ def edit_heads(modules, edits, strength, *, first_only=False):
             # Transfer the small vectors once per response, outside the generation loop.
             shifts = [(e["head"]*WIDTH,e["delta"].to(module.weight)*strength) for e in group]
             def add(module, args, shifts=shifts):
-                if first_only:
-                    if module in edited_modules:
+                if limit is not None:
+                    count = calls.get(module, 0)
+                    if count >= limit:
                         return None
-                    edited_modules.add(module)
+                    calls[module] = count + 1
                 hidden, = args
                 updated = hidden.clone()
                 for start,delta in shifts:

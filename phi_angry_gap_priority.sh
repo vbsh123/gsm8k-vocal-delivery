@@ -4,6 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 py=.venv-diffa/bin/python
 mode=${1:-angry-gap}
+follow_subspace=0
+if [[ "$mode" == semantic-subspace ]]; then
+  follow_subspace=1
+  mode=semantic-replay
+fi
 case "$mode" in
   semantic-replay) script=diffa_ifeval_semantic_replay.py; out=outputs/diffa-ifeval-semantic-first-decision ;;
   angry-gap) script=diffa_ifeval_angry_gap.py; out=outputs/diffa-ifeval-angry-gap ;;
@@ -17,7 +22,15 @@ budget=outputs/v2/diffa-flipped-2048
 semantic=outputs/diffa-ifeval-semantic-first-decision
 mkdir -p "$out"
 exec 9>"$out/priority.lock"
-flock -n 9 || { echo "Pilot priority launcher already active."; exit 0; }
+if ((follow_subspace)); then
+  "$py" diffa_angry_subspace.py prepare
+  flock 9
+  if [[ -s outputs/diffa-ifeval-angry-subspace/complete.json ]]; then
+    "$py" diffa_angry_subspace.py summary; exit 0
+  fi
+else
+  flock -n 9 || { echo "Pilot priority launcher already active."; exit 0; }
+fi
 
 # Match a Python entry point from this checkout, including absolute interpreter paths.
 worker() {
@@ -48,7 +61,7 @@ if [[ -z "$pilot_pid" ]]; then
   if [[ "$mode" != semantic-replay ]]; then "$py" "$script" prepare; fi
   shopt -s nullglob
   saved=("$out"/answers/*.json)
-  if [[ "$mode" == semantic-replay && ${#saved[@]} == 64 ]]; then "$py" "$script" summary; exit 0; fi
+  if [[ "$mode" == semantic-replay && $follow_subspace == 0 && ${#saved[@]} == 64 ]]; then "$py" "$script" summary; exit 0; fi
   if [[ "$mode" == angry-gap && ${#saved[@]} == 30 ]]; then exit 0; fi
   if [[ "$mode" == overnight && -s outputs/diffa-angry-style-probe/steering/complete.json ]]; then "$py" "$script" summary; exit 0; fi
   if [[ "$mode" == style-probe && -s "$out/summary.json" ]]; then "$py" "$script" summary; exit 0; fi
@@ -87,13 +100,19 @@ if [[ -n "$pilot_pid" ]]; then
     sleep 2
   done
 fi
+run_log="$out.log"
+if [[ "$mode" == recovery || "$mode" == matched-gap ]]; then run_log="$out/run.log"; fi
 if [[ "$mode" == semantic-replay ]]; then
   shopt -s nullglob
   saved=("$out"/answers/*.json)
-  if (( ${#saved[@]} == 64 )); then "$py" "$script" summary; exit 0; fi
+  if (( ${#saved[@]} < 64 )); then
+    "$py" -u "$script" run >>outputs/diffa-ifeval-semantic-replay.log 2>&1
+  fi
+else
+  "$py" -u "$script" run >> "$run_log" 2>&1
 fi
-run_log="$out.log"
-if [[ "$mode" == semantic-replay ]]; then run_log=outputs/diffa-ifeval-semantic-replay.log; fi
-if [[ "$mode" == recovery || "$mode" == matched-gap ]]; then run_log="$out/run.log"; fi
-"$py" -u "$script" run >> "$run_log" 2>&1
 "$py" "$script" summary
+if ((follow_subspace)); then
+  echo "Starting DIFFA angry subspace fit and adaptive neutral/sad steering."
+  "$py" -u diffa_angry_subspace.py run
+fi
