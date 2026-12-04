@@ -5,12 +5,14 @@ import fcntl
 import json
 import os
 import random
+import shutil
+import sys
 import subprocess
 from collections import defaultdict
 from importlib import import_module
 from pathlib import Path
 from statistics import mean
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent
@@ -19,6 +21,13 @@ NATURAL = ROOT / "outputs/v2/diffa-flipped-2048"
 TASKS = ("pbif", "ifeval", "mathif", "ifbench")
 TARGET = "terrified"
 STARTING = ("neutral", "angry", "happy", "sad")
+# One descriptive endpoint per benchmark for the cross-benchmark mean.
+ENDPOINT = {
+    "pbif": "constraints",
+    "ifeval": "strict_prompt",
+    "mathif": "correct",
+    "ifbench": "strict_prompt",
+}
 PYTHON = ROOT / ".venv-diffa/bin/python"
 
 
@@ -260,32 +269,49 @@ def evaluate_task(task):
     rows = [
         read(answer_path(task, r["question_id"], r["order"], s, m)) for r, s, m in jobs
     ]
-    module = import_module("v2.benchmarks." + task)
     cache = NATURAL / task / "release"
-    metrics = module.score(
-        cache if cache.is_dir() else out / "release",
-        spec["bank"],
-        [dict(a["record"], response=a["response"]) for a in rows],
+    scores = score_rows(
+        task, cache if cache.is_dir() else out / "release", spec["bank"], rows
     )
-    write_json(
-        out / "scores.json",
-        [
-            dict(**a["record"], arm=a["arm"], metrics=v)
-            for a, v in zip(rows, metrics, strict=True)
-        ],
-    )
+    write_json(out / "scores.json", scores)
     report(task)
+
+
+def score_rows(task, cache, bank, answers):
+    module = import_module("v2.benchmarks." + task)
+    metrics = module.score(
+        cache, bank, [dict(a["record"], response=a["response"]) for a in answers]
+    )
+    return [
+        dict(**a["record"], arm=a["arm"], metrics=v)
+        for a, v in zip(answers, metrics, strict=True)
+    ]
 
 
 def report(task):
     out = OUT / task
-    if not (out / "scores.json").is_file():
-        print(
-            f"{task}: {len(list((out / 'answers').glob('*/*.json')))}/260 saved or reused answers"
-        )
-        return
+    final_scores = out / "scores.json"
+    if final_scores.is_file():
+        rows = read(final_scores)
+    else:
+        # Answer files are atomically renamed into place. Snapshot the filenames once.
+        files = sorted((out / "answers").glob("*/*.json"))
+        print(f"{task}: {len(files)}/260 saved or reused answers", flush=True)
+        if not files:
+            return
+        answers = [read(f) for f in files]
+        bank = read(out / "plan.json")["bank"]
+        cache = NATURAL / task / "release"
+        if not cache.is_dir():
+            cache = out / "release"
+        # The official scorer may fetch files. Keep it isolated from the running worker.
+        with TemporaryDirectory() as temp:
+            snapshot = Path(temp) / "release"
+            if cache.is_dir():
+                shutil.copytree(cache, snapshot)
+            rows = score_rows(task, snapshot, bank, answers)
     by_item = defaultdict(dict)
-    for r in read(out / "scores.json"):
+    for r in rows:
         by_item[r["question_id"], r["order"]][r["style"], r["arm"]] = r["metrics"]
     metrics = {
         "ifeval": ("strict_prompt", "loose_prompt"),
@@ -294,30 +320,108 @@ def report(task):
         "pbif": ("constraints", "all_seven"),
     }[task]
     for style in STARTING:
-        for metric in metrics:
-            values = {
-                arm: [v[style, arm][metric] for v in by_item.values()]
-                for arm in ("native", "das", "loreft")
-            }
-            target = [v[TARGET, "native"][metric] for v in by_item.values()]
-            base = values["native"]
-            units = (
-                "requests improved/worsened"
-                if metric in ("soft", "constraints")
-                else "rescued/broken"
-            )
-            print(
-                f"{task} {style} {metric} N={len(base)}: native {100 * mean(base):.1f}%, terrified {100 * mean(target):.1f}%",
-                end="",
-            )
-            for m in ("das", "loreft"):
-                paired = list(zip(base, values[m], strict=True))
-                print(
-                    f"; {m} {100 * mean(values[m]):.1f}% ({100 * (mean(values[m]) - mean(base)):+.1f} pp, "
-                    f"{sum(y > x for x, y in paired)}/{sum(y < x for x, y in paired)} {units})",
-                    end="",
+        for arm in ("das", "loreft"):
+            pairs = [
+                item
+                for item in by_item.values()
+                if (style, "native") in item and (style, arm) in item
+            ]
+            if not pairs:
+                continue
+            for metric in metrics:
+                base = [item[style, "native"][metric] for item in pairs]
+                edited = [item[style, arm][metric] for item in pairs]
+                delta = [y - x for x, y in zip(base, edited, strict=True)]
+                target = [
+                    item[TARGET, "native"][metric]
+                    for item in pairs
+                    if (TARGET, "native") in item
+                ]
+                reference = (
+                    f"{100 * mean(target):.1f}% on {len(target)}/{len(pairs)}"
+                    if target
+                    else "pending"
                 )
-            print()
+                units = (
+                    "requests improved/worsened"
+                    if metric in ("soft", "constraints")
+                    else "rescued/broken"
+                )
+                print(
+                    f"{task} {style} {arm} {metric} N={len(pairs)}/20: "
+                    f"native {100 * mean(base):.1f}% -> {100 * mean(edited):.1f}% ({100 * mean(delta):+.1f} pp), "
+                    f"{sum(d > 0 for d in delta)}/{sum(d < 0 for d in delta)} {units}; natural terrified {reference}"
+                )
+
+    return balanced_cells(task, by_item.values())
+
+
+def balanced_cells(task, items):
+    """All methods and references in an aggregate cell use identical question/orders."""
+    arms = ("native", "das", "loreft")
+    required = {(s, a) for s in STARTING for a in arms} | {(TARGET, "native")}
+    complete = [item for item in items if required.issubset(item)]
+    if not complete:
+        return []
+    metric = ENDPOINT[task]
+    return [
+        dict(
+            task=task,
+            style=s,
+            n=len(complete),
+            **{a: mean(item[s, a][metric] for item in complete) for a in arms},
+            terrified=mean(item[TARGET, "native"][metric] for item in complete),
+        )
+        for s in STARTING
+    ]
+
+
+def aggregate_report(cells):
+    print("\nBalanced summary using prompts with all 13 answers scored.")
+    if not cells:
+        print("Awaiting the first complete prompt.")
+        return
+    print(
+        "PBIF: fraction of constraints met. IFEval/IFBench: strict prompt pass. MathIF: correct answer."
+    )
+    print(
+        "Cells weighted equally. Changes in pp vs the matching unsteered style and vs natural terrified."
+    )
+
+    def line(label, group):
+        if not group:
+            return
+        rates = {
+            a: 100 * mean(c[a] for c in group)
+            for a in ("native", "das", "loreft", "terrified")
+        }
+        n = sum(c["n"] for c in group)
+        print(
+            f"{label} | {n} style-cases | native {rates['native']:.1f}% | terrified {rates['terrified']:.1f}%"
+            + "".join(
+                f" | {a} {rates[a]:.1f}% ({rates[a] - rates['native']:+.1f} / {rates[a] - rates['terrified']:+.1f} pp)"
+                for a in ("das", "loreft")
+            )
+        )
+
+    for c in cells:
+        line(f"{c['task']} / {c['style']}", [c])
+    for task in TASKS:
+        line(f"{task} / all starting styles", [c for c in cells if c["task"] == task])
+    count = len({c["task"] for c in cells})
+    for style in STARTING:
+        line(
+            f"{style} / {count} of 4 benchmarks",
+            [c for c in cells if c["style"] == style],
+        )
+    line(f"TOTAL / {count} of 4 benchmarks", cells)
+    for a in ("das", "loreft"):
+        gains = [c[a] - c["native"] for c in cells]
+        print(
+            f"{a} vs same-style baseline: {sum(d > 1e-12 for d in gains)} ahead / "
+            f"{sum(abs(d) <= 1e-12 for d in gains)} tied / {sum(d < -1e-12 for d in gains)} behind "
+            f"across {len(cells)}/16 benchmark-style cells."
+        )
 
 
 def worker():
@@ -368,6 +472,7 @@ def main():
         nargs="?",
     )
     p.add_argument("task", choices=TASKS, nargs="?")
+    p.add_argument("--cells-file", type=Path, help=argparse.SUPPRESS)
     args = p.parse_args()
     if (ROOT.parent / ".hf_home/hub").is_dir():
         os.environ.setdefault("HF_HOME", str(ROOT.parent / ".hf_home"))
@@ -403,9 +508,26 @@ def main():
         evaluate_task(args.task)
     elif args.action == "pack":
         pack()
+    elif args.task:
+        cells = report(args.task) or []
+        if args.cells_file:
+            args.cells_file.write_text(json.dumps(cells))
+        else:
+            aggregate_report(cells)
     else:
-        for task in TASKS:
-            report(task)
+        # The benchmark verifiers import conflicting module names. Each snapshot
+        # uses its own interpreter, just like the final evaluation worker.
+        python = PYTHON if PYTHON.is_file() else sys.executable
+        cells = []
+        with TemporaryDirectory() as temp:
+            for task in TASKS:
+                path = Path(temp) / (task + ".json")
+                subprocess.run(
+                    [python, __file__, "summary", task, "--cells-file", str(path)],
+                    check=True,
+                )
+                cells.extend(read(path))
+        aggregate_report(cells)
 
 
 if __name__ == "__main__":
