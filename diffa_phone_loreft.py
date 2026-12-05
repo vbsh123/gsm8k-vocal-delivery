@@ -275,7 +275,7 @@ def summary(task="pbif"):
 
 if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action",choices=("run","summary","evaluate","fit"))
+    parser.add_argument("action",choices=("run","queue","summary","evaluate","fit"))
     parser.add_argument("task",nargs="?",choices=TASKS)
     parser.add_argument("--states",type=Path)
     parser.add_argument("--output",type=Path,default=OUT/"refit.pt")
@@ -294,7 +294,7 @@ if __name__ == "__main__":
             parser.error("Specify a task")
         experiment(args.task)
     else:
-        with lock(OUT/"worker.lock"):
+        with lock(OUT/"worker.lock", wait=args.action == "queue"):
             prepare_fit()
             task = args.task or "pbif"
             subprocess.run([sys.executable,"-u",__file__,"evaluate",task],check=True)

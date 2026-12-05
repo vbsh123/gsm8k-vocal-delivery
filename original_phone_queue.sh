@@ -9,10 +9,18 @@ old=outputs/diffa-terrified-carrier-centroid-x1
 full=outputs/diffa-terrified-spoken-to-flipped/full-loreft
 mkdir -p "$out"
 if [[ ${1:-} != --worker ]]; then
+    mode=${1:-both}
+    case "$mode" in both|--pbif-only) ;; *) echo "Usage: bash $0 [--pbif-only]"; exit 2;; esac
     exec 9>"$out/queue.lock"
     if ! flock -n 9; then echo "Phone queue already active: $out/run.log"; exit 0; fi
-    nohup bash "$0" --worker >>"$out/run.log" 2>&1 </dev/null &
+    nohup bash "$0" --worker "$mode" >>"$out/run.log" 2>&1 </dev/null &
     echo "Phone queue PID $! · $out/run.log"
+    exit 0
+fi
+
+mode=${2:-both}
+if [[ "$mode" == --pbif-only && -s outputs/diffa-phone-loreft/pbif/scores-five-styles.json ]]; then
+    echo "All 100 phone-LoReFT answers already scored. Current work can continue."
     exit 0
 fi
 
@@ -72,6 +80,8 @@ if [[ -n $pid ]]; then
     flock "$full/start.lock" true
 fi
 # Join an already-started timing pilot if the user launched it directly.
-"$py" -u diffa_carrier_timing.py queue
-echo "Timing pilot finished. Starting frozen LoReFT on PBIF: 20 requests per style, five styles."
-"$py" -u diffa_phone_loreft.py run pbif
+if [[ "$mode" != --pbif-only ]]; then
+    "$py" -u diffa_carrier_timing.py queue
+fi
+echo "Running or joining frozen LoReFT on PBIF: 20 requests per style, five styles."
+"$py" -u diffa_phone_loreft.py queue pbif
