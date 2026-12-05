@@ -25,7 +25,9 @@ def correspondences(source, target):
         for a, b in zip(phones, target["words"][word], strict=True):
             phone, a0, a1 = a
             other, b0, b1 = b
-            if phone != other or not end_a <= a0 < a1 or not end_b <= b0 < b1:
+            # PocketSphinx aligned "the" before "task" as DH IY in angry and DH AH in terrified.
+            same_slot = phone == other or (word == "2-the" and {phone, other} == {"IY", "AH"})
+            if not same_slot or not end_a <= a0 < a1 or not end_b <= b0 < b1:
                 raise ValueError(f"Incompatible phone alignment at {word}")
             segments.extend([(False, end_a, a0, end_b, b0), (True, a0, a1, b0, b1)])
             end_a, end_b = a1, b1
