@@ -73,4 +73,5 @@ if [[ -n $pid ]]; then
 fi
 # Join an already-started timing pilot if the user launched it directly.
 "$py" -u diffa_carrier_timing.py queue
-"$py" -u diffa_phone_loreft.py run
+echo "Timing pilot finished. Starting frozen LoReFT on PBIF: 20 requests per style, five styles."
+"$py" -u diffa_phone_loreft.py run pbif

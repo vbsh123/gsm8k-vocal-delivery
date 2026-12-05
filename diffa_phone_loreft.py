@@ -23,6 +23,7 @@ BANK = ROOT / "data/diffa_style_probe/multiarith-steering30.json"
 STYLES = ("neutral", "angry", "happy")
 ARM = "phone-loreft"
 TASKS = (*timing.TASKS, "multiarith")
+PBIF_STYLES = (*pilot.STARTING, pilot.TARGET)
 
 
 def load_alignment():
@@ -156,11 +157,13 @@ def experiment(task):
         base = pilot.OUT / task
         settings = dict(plan=digest(base/"plan.json"), controls=digest(base/"scores.json"),
                         model=digest(base/"model.json"))
-        records = [dict(c,style="sad") for c in spec["cases"]]
-        wave = pilot.OUT/"carriers/sad.wav"
-        if digest(wave) != spec["hashes"]["sad"]:
-            raise ValueError("Changed sad carrier")
-        jobs = [(r, ARM, wave) for r in records]
+        styles = PBIF_STYLES if task == "pbif" else ("sad",)
+        waves = {style: pilot.OUT / "carriers" / (style + ".wav") for style in styles}
+        for style, wave in waves.items():
+            if digest(wave) != spec["hashes"][style]:
+                raise ValueError(f"Changed {style} carrier")
+        jobs = [(dict(case, style=style), ARM, waves[style])
+                for case in spec["cases"] for style in styles]
         budget = spec["budget"]
     freeze(OUT/task/"settings.json", dict(**settings, budget=budget, weights=digest(checkpoint())))
     jobs = [(r,a,w,OUT/task/"answers"/a/(r["question_id"]+"-"+r["style"]+".json")) for r,a,w in jobs]
@@ -186,10 +189,52 @@ def experiment(task):
             raise ValueError(f"Unexpected saved answer at {path}")
         answers.append(a)
     cache = OUT/task/"release" if task=="multiarith" else timing.centroid.scorer_cache(task)
-    write_json(OUT/task/"scores.json",pilot.score_rows(task,cache,bank,answers))
+    write_json(score_path(task),pilot.score_rows(task,cache,bank,answers))
 
 
-def summary():
+def score_path(task):
+    return OUT / task / ("scores-five-styles.json" if task == "pbif" else "scores.json")
+
+
+def pbif_summary():
+    spec, gold = timing.centroid.controls("pbif")
+    expected = {(c["question_id"], c["order"], style): dict(c, style=style)
+                for c in spec["cases"] for style in PBIF_STYLES}
+    path = score_path("pbif")
+    if path.exists():
+        rows = pilot.read(path)
+        if len(rows) != len(expected):
+            raise ValueError("Incomplete final PBIF scores")
+    else:
+        # Score a read-only snapshot using an isolated copy of the PBIF scorer.
+        files = sorted((OUT / "pbif" / "answers" / ARM).glob("*.json"))
+        rows = timing.centroid.score_partial("pbif", spec["bank"], files) if files else []
+    seen = set()
+    groups = {s: [] for s in PBIF_STYLES}
+    for row in rows:
+        key = row["question_id"], row["order"], row["style"]
+        if key in seen or key not in expected or row["arm"] != ARM or row["prompt"] != expected[key]["prompt"]:
+            raise ValueError(f"Unexpected PBIF score: {key}")
+        seen.add(key)
+        groups[row["style"]].append((gold[key], row["metrics"], gold[(*key[:2], pilot.TARGET)]))
+    print(f"PBIF {len(seen)}/100 scored. Scores are fractions of the seven constraints met.")
+    for style, cases in [*groups.items(), ("all", [case for group in groups.values() for case in group])]:
+        if not cases:
+            print(f"  {style}: awaiting answers")
+            continue
+        native, steered, target = (100 * mean(v["constraints"] for v in group) for group in zip(*cases))
+        flags = [bits for case in cases for bits in zip(*(v["instructions"] for v in case), strict=True)]
+        rescued = sum(not a and b for a,b,_ in flags)
+        broken = sum(a and not b for a,b,_ in flags)
+        print(f"  {style} N={len(cases)}: native {native:.1f}% -> LoReFT {steered:.1f}% "
+              f"({steered-native:+.2f} pp); natural terrified {target:.1f}%; "
+              f"{rescued} rescued / {broken} broken constraints.")
+
+
+def summary(task="pbif"):
+    if task == "pbif":
+        pbif_summary()
+        return
     if not checkpoint().is_file():
         print("Awaiting fitted phone-LoReFT edit.")
         return
@@ -197,36 +242,35 @@ def summary():
     validation = snap["validation"]
     print(f"Spoken IFEval validation MSE: {mean(v['baseline'] for v in validation):.5f} -> "
           f"{mean(v['edited'] for v in validation):.5f}")
-    for task in TASKS:
-        path = OUT/task/"scores.json"
-        if not path.is_file():
-            n = len(list((OUT/task/"answers").glob("*/*.json")))
-            print(f"{task}: {n}/{90 if task=='multiarith' else 20} saved")
+    path = OUT/task/"scores.json"
+    if not path.is_file():
+        n = len(list((OUT/task/"answers").glob("*/*.json")))
+        print(f"{task}: {n}/{90 if task=='multiarith' else 20} saved")
+        return
+    rows = pilot.read(path)
+    if task == "multiarith":
+        gold = {(r["question_id"],r["order"],r["style"]):r["metrics"] for r in rows if r["arm"]=="native"}
+        metric = "flexible-numeric"
+    else:
+        _,gold = timing.centroid.controls(task)
+        metric = pilot.ENDPOINT[task]
+    values = []
+    hits = total = 0
+    for r in rows:
+        if r["arm"] != ARM:
             continue
-        rows = pilot.read(path)
-        if task == "multiarith":
-            gold = {(r["question_id"],r["order"],r["style"]):r["metrics"] for r in rows if r["arm"]=="native"}
-            metric = "flexible-numeric"
-        else:
-            _,gold = timing.centroid.controls(task)
-            metric = pilot.ENDPOINT[task]
-        values = []
-        hits = total = 0
-        for r in rows:
-            if r["arm"] != ARM:
-                continue
-            k = r["question_id"],r["order"]
-            base, ref = [gold[(*k,s)] for s in ("sad","terrified")]
-            edited = r["metrics"]
-            values.append((base[metric],edited[metric],ref[metric]))
-            flags = [v["instructions"] if task=="pbif" else [v[metric]] for v in (base,edited,ref)]
-            for a,b,c in zip(*flags,strict=True):
-                total += int(c and not a)
-                hits += int(c and b and not a)
-        a,b,c = [100*mean(x) for x in zip(*values)]
-        print(f"{task} N={len(values)}: sad {a:.1f}% -> {b:.1f}% ({b-a:+.2f} pp); terrified {c:.1f}%; "
-              f"{sum(y>x for x,y,_ in values)} improved / {sum(y<x for x,y,_ in values)} worsened; "
-              f"{hits}/{total} terrified-only {'constraints' if task=='pbif' else 'passes'} recovered.")
+        k = r["question_id"],r["order"]
+        base, ref = [gold[(*k,s)] for s in ("sad","terrified")]
+        edited = r["metrics"]
+        values.append((base[metric],edited[metric],ref[metric]))
+        flags = [v["instructions"] if task=="pbif" else [v[metric]] for v in (base,edited,ref)]
+        for a,b,c in zip(*flags,strict=True):
+            total += int(c and not a)
+            hits += int(c and b and not a)
+    a,b,c = [100*mean(x) for x in zip(*values)]
+    print(f"{task} N={len(values)}: sad {a:.1f}% -> {b:.1f}% ({b-a:+.2f} pp); terrified {c:.1f}%; "
+          f"{sum(y>x for x,y,_ in values)} improved / {sum(y<x for x,y,_ in values)} worsened; "
+          f"{hits}/{total} terrified-only {'constraints' if task=='pbif' else 'passes'} recovered.")
 
 
 if __name__ == "__main__":
@@ -244,7 +288,7 @@ if __name__ == "__main__":
         torch.set_num_threads(2)
         fit_states(args.states,args.output)
     elif args.action=="summary":
-        summary()
+        summary(args.task or "pbif")
     elif args.action=="evaluate":
         if not args.task:
             parser.error("Specify a task")
@@ -252,6 +296,6 @@ if __name__ == "__main__":
     else:
         with lock(OUT/"worker.lock"):
             prepare_fit()
-            for task in TASKS:
-                subprocess.run([sys.executable,"-u",__file__,"evaluate",task],check=True)
-        summary()
+            task = args.task or "pbif"
+            subprocess.run([sys.executable,"-u",__file__,"evaluate",task],check=True)
+        summary(task)
