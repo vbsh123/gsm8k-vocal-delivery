@@ -4,6 +4,10 @@ import hashlib
 import json
 import shutil
 import time
+import stat
+import tarfile
+import zipfile
+from pathlib import Path
 from urllib.request import urlopen
 
 from v2.utils import ROOT, gpu
@@ -27,16 +31,86 @@ def checksum(path):
     return h.hexdigest()
 
 
-def clear_transfers():
+def extracted_copy_exists(path):
+    """Conservatively require a complete byte-identical local copy in one extraction root."""
+    roots = [ROOT, WORKSPACE, ROOT / path.stem, WORKSPACE / path.stem]
+    # Ignore directory entries. Unsupported entries or changed files keep the archive.
+    if path.suffix == ".zip":
+        archive = zipfile.ZipFile(path)
+    elif path.suffix == ".tar":
+        archive = tarfile.open(path)
+    else:
+        return False
+    checked = 0
+    with archive:
+        members = (
+            archive.infolist() if isinstance(archive, zipfile.ZipFile) else archive
+        )
+        for member in members:
+            if isinstance(member, zipfile.ZipInfo):
+                if member.is_dir():
+                    continue
+                if stat.S_IFMT(member.external_attr >> 16) not in (0, stat.S_IFREG):
+                    return False
+                name, size = member.filename, member.file_size
+            else:
+                if member.isdir():
+                    continue
+                if not member.isfile():
+                    return False
+                name, size = member.name, member.size
+            rel = Path(name)
+            if rel.is_absolute() or ".." in rel.parts:
+                return False
+            candidates = [
+                r
+                for r in roots
+                if (r / rel).is_file() and (r / rel).stat().st_size == size
+            ]
+            if not candidates:
+                return False
+            stream = (
+                archive.open(member)
+                if isinstance(archive, zipfile.ZipFile)
+                else archive.extractfile(member)
+            )
+            h = hashlib.sha256()
+            with stream:
+                for block in iter(lambda: stream.read(4 * 1024**2), b""):
+                    h.update(block)
+            roots = [r for r in candidates if checksum(r / rel) == h.hexdigest()]
+            if not roots:
+                return False
+            checked += 1
+    return checked > 0
+
+
+def clear_transfers(*, audit=False):
     receipts = json.loads((ROOT / "data/phi-transfer-backups.json").read_text())
     for name, (size, expected) in receipts.items():
         path = WORKSPACE / name
-        if path.is_file() and not path.is_symlink() and path.stat().st_size == size:
-            if checksum(path) == expected:
-                path.unlink()
-                print(
-                    f"Reclaimed {size / GIB:.2f} GiB from backed-up {name}", flush=True
-                )
+        if not path.is_file() or path.is_symlink():
+            continue
+        if (
+            path.stat().st_size != size
+            or checksum(path) != expected
+            or not extracted_copy_exists(path)
+        ):
+            print(
+                f"Keep {name}: backup and complete local extraction could not both be verified.",
+                flush=True,
+            )
+            continue
+        if audit:
+            print(
+                f"Verified on Phi and laptop: {name} ({size / GIB:.2f} GiB)", flush=True
+            )
+        else:
+            path.unlink()
+            print(
+                f"Reclaimed {size / GIB:.2f} GiB from verified duplicate {name}",
+                flush=True,
+            )
 
 
 def space_needed(cache, installed):
@@ -116,3 +190,7 @@ def reserve(cache, installed, evict):
 
     while shutil.disk_usage(WORKSPACE).free < needed:
         time.sleep(60)
+
+
+if __name__ == "__main__":
+    clear_transfers(audit=True)
