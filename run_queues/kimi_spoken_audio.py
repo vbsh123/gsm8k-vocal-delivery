@@ -19,6 +19,10 @@ from v2.workflow import main as stage
 RUNS = ROOT / "outputs/v2/kimi-spoken-2048"
 STYLES = ("neutral", "angry", "sad", "happy", "terrified")
 TOTAL = dict(ifeval=2540, pbif=1980, ifbench=1500, mathif=2100)
+MISSING_RUNS = ROOT / "outputs/v2/kimi-spoken-missing-emotions-1024"
+MISSING_STYLES = ("happy", "sad", "terrified")
+MISSING_TOTAL = {"ifbench": 900, "mathif": 1260}
+REFERENCE = ROOT / "data/kimi-spoken-missing-emotions-controls.json"
 ARCHIVES = {
     "ifeval": ("jenny-six-datasets-audio-*.zip", "jenny-terrified-math-ifeval.zip"),
     "pbif": ("kimi-pbif-spoken-audio.zip", "pbif-spoken-happy-sad-terrified.zip"),
@@ -53,10 +57,14 @@ def save_clip(run, key, data, checksum, source):
     )
 
 
-def prepare_audio(task, synthesize=False, workspace=Path("/workspace")):
+def prepare_audio(
+    task, synthesize=False, workspace=Path("/workspace"), *, missing_emotions=False
+):
     with gzip.open(ROOT / "data/kimi-spoken-if-source.json.gz", "rt") as stream:
         reference = json.load(stream)[task]
-    run = RUNS / task
+    runs, totals = (MISSING_RUNS, MISSING_TOTAL) if missing_emotions else (RUNS, TOTAL)
+    styles = MISSING_STYLES if missing_emotions else STYLES
+    run = runs / task
     with TemporaryDirectory() as directory:
         bank = Path(directory) / "bank.json"
         write_json(bank, reference["bank"])
@@ -73,13 +81,14 @@ def prepare_audio(task, synthesize=False, workspace=Path("/workspace")):
                 "--bank",
                 str(bank),
                 "--budget",
-                "2048",
+                "1024" if missing_emotions else "2048",
                 "--styles",
-                *STYLES,
+                *styles,
+                *(["--unpaired"] if missing_emotions else []),
             ],
         )
     plan = json.loads((run / "plan.json").read_text())
-    if len(plan["records"]) != TOTAL[task]:
+    if len(plan["records"]) != totals[task]:
         raise ValueError(f"Wrong cohort size for {task}")
     (run / "audio").mkdir(exist_ok=True)
     historical = {(q, o, s): (h, size) for q, o, s, h, size in reference["clips"]}
@@ -96,6 +105,20 @@ def prepare_audio(task, synthesize=False, workspace=Path("/workspace")):
                 rec and rec[0] != saved["audio_sha256"]
             ):
                 raise ValueError(f"Changed recording: {path}")
+            continue
+        sibling = (
+            (RUNS if missing_emotions else MISSING_RUNS)
+            / task
+            / "audio"
+            / (key + ".wav")
+        )
+        if not rec and sibling.is_file() and sibling.with_suffix(".json").is_file():
+            other = json.loads(sibling.with_suffix(".json").read_text())
+            if other["clip_id"] != key or other["audio_sha256"] != digest(sibling):
+                raise ValueError(f"Changed shared recording: {sibling}")
+            save_clip(
+                run, key, sibling.read_bytes(), other["audio_sha256"], sibling.resolve()
+            )
             continue
         if rec:
             wanted[rec].append(key)
@@ -116,7 +139,8 @@ def prepare_audio(task, synthesize=False, workspace=Path("/workspace")):
         dirs[:] = [
             d
             for d in dirs
-            if not d.startswith(("hf-", ".")) and d != "kimi-spoken-2048"
+            if not d.startswith(("hf-", "."))
+            and d not in (RUNS.name, MISSING_RUNS.name)
         ]
         directory = Path(folder)
         if "plan.jsonl" in names and new and task in str(directory).lower():
@@ -159,7 +183,7 @@ def prepare_audio(task, synthesize=False, workspace=Path("/workspace")):
                                     f"{path}:{member.name}",
                                 )
     missing = sorted(h for h, size in wanted)
-    write_json(RUNS / f"{task}-missing.json", missing)
+    write_json(runs / f"{task}-missing.json", missing)
     if missing or (new and not synthesize):
         print(
             f"{task}: missing {len(missing)} historical WAV hashes and {len(new)} new-style WAVs. "

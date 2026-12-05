@@ -11,12 +11,19 @@ import traceback
 from pathlib import Path
 
 from run_queues.kimi_phi_space import WORKSPACE, clear_transfers, reserve
-from run_queues.kimi_spoken_audio import ROOT, RUNS, TOTAL, prepare_audio
+from run_queues.kimi_spoken_audio import (
+    MISSING_RUNS,
+    MISSING_TOTAL,
+    REFERENCE,
+    ROOT,
+    RUNS,
+    TOTAL,
+    prepare_audio,
+)
 from v2.utils import lock
 
 DIFFA = ROOT / "outputs/v2/diffa-flipped-2048"
 SCORER = ROOT / ".venv-diffa/bin/python"
-LOG = RUNS / "phi.log"
 
 
 def space():
@@ -39,20 +46,23 @@ def clean():
     space()
 
 
-def start(args):
-    RUNS.mkdir(parents=True, exist_ok=True)
-    with (RUNS / "phi.start.lock").open("a") as owner:
+def start(args, runs):
+    log_file = runs / "phi.log"
+    runs.mkdir(parents=True, exist_ok=True)
+    with (runs / "phi.start.lock").open("a") as owner:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print(f"Already scheduled. Log: {LOG}")
+            print(f"Already scheduled. Log: {log_file}")
             return
         command = [sys.executable, "-u", "-m", __spec__.name, "run"]
+        if args.missing_emotions:
+            command.append("--missing-emotions")
         if args.reclaim:
             command.append("--reclaim")
         if args.synthesize_missing:
             command.append("--synthesize-missing")
-        with LOG.open("a") as log:
+        with log_file.open("a") as log:
             job = subprocess.Popen(
                 command,
                 cwd=ROOT,
@@ -62,7 +72,7 @@ def start(args):
                 start_new_session=True,
                 pass_fds=(owner.fileno(),),
             )
-        print(f"Scheduled Phi Kimi queue PID {job.pid}. Log: {LOG}")
+        print(f"Scheduled Phi Kimi queue PID {job.pid}. Log: {log_file}")
 
 
 def kimi_python():
@@ -90,8 +100,8 @@ def setup():
     return kimi_python()
 
 
-def run(args):
-    with lock(RUNS / "worker.lock"):
+def run(args, runs, totals):
+    with lock(runs / "worker.lock"):
         if (
             not (DIFFA / "phi.lock").exists()
             or not (DIFFA / "mathif/plan.json").is_file()
@@ -147,9 +157,13 @@ def run(args):
         reserve(cache, installed, args.reclaim)
         python = None
         failed = []
-        for task in TOTAL:
+        for task in totals:
             try:
-                if not prepare_audio(task, args.synthesize_missing):
+                if not prepare_audio(
+                    task,
+                    args.synthesize_missing,
+                    missing_emotions=args.missing_emotions,
+                ):
                     failed.append(task)
                     continue
                 if python is None:
@@ -163,7 +177,7 @@ def run(args):
                             f"v2.benchmarks.{task}",
                             action,
                             "--run",
-                            str(RUNS / task),
+                            str(runs / task),
                         ],
                         check=True,
                     )
@@ -190,20 +204,35 @@ def main():
         action="store_true",
         help="Allow paid Azure requests for new style cells missing from local manifests.",
     )
+    parser.add_argument(
+        "--missing-emotions",
+        action="store_true",
+        help="Complete only the three absent natural spoken IFBench and MathIF styles at the original 1024-token budget.",
+    )
     args = parser.parse_args()
+    runs, totals = (
+        (MISSING_RUNS, MISSING_TOTAL) if args.missing_emotions else (RUNS, TOTAL)
+    )
     os.chdir(ROOT)
     if args.action == "space":
         space()
     elif args.action == "start":
-        start(args)
+        start(args, runs)
     elif args.action == "summary":
-        for task, total in TOTAL.items():
+        for task, total in totals.items():
             subprocess.run(
-                [str(SCORER), "-m", "v2.natural_summary", str(RUNS / task), str(total)],
+                [
+                    str(SCORER),
+                    "-m",
+                    "v2.natural_summary",
+                    str(runs / task),
+                    str(total),
+                    *(["--reference", str(REFERENCE)] if args.missing_emotions else []),
+                ],
                 check=True,
             )
     else:
-        run(args)
+        run(args, runs, totals)
 
 
 if __name__ == "__main__":
