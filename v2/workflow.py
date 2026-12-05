@@ -33,6 +33,7 @@ def main(name, argv=None):
                 stage.add_argument("--objects", choices=("three", "five", "seven"), default="three")
             stage.add_argument("--model", required=True, choices=("diffa", "kimi"))
             stage.add_argument("--placement", required=True, choices=("spoken", "flipped"))
+            stage.add_argument("--kimi-audio-first", action="store_true", help="Place Kimi media before task text.")
             stage.add_argument("--bank", type=Path, help="Use a saved question bank or questions.jsonl.")
             stage.add_argument("--ids", type=Path, help="JSON list of the exact cohort IDs")
             stage.add_argument("--limit", type=int, help="Use the first N examples in the selected bank.")

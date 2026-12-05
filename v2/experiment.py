@@ -16,6 +16,8 @@ def backend(plan, group="answer", head=None, schedule="all"):
         return Diffa(plan["budget"], group)
     from .kimi import Kimi
 
+    if plan.get("kimi_audio_first"):
+        return Kimi(plan["budget"], group, head, schedule, audio_first=True)
     return Kimi(plan["budget"], group, head, schedule)
 
 

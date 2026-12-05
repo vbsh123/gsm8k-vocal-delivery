@@ -95,6 +95,10 @@ def prepare(benchmark, name, args):
         requests=requests,
         records=records,
     )
+    if getattr(args, "kimi_audio_first", False):
+        if args.model != "kimi":
+            raise ValueError("Audio-first order is an option for Kimi only.")
+        plan["kimi_audio_first"] = True
     freeze(args.run / "plan.json", plan)
     print(
         f"{len(bank)} questions, {len(requests)} distinct WAVs, {len(records)} natural responses planned."

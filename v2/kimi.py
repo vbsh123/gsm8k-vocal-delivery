@@ -36,6 +36,24 @@ def messages(audio_path, prompt):
     ]
 
 
+def audio_before_task(history, prompt_ids, tokens):
+    """Move the marked media block before task text, retaining Kimi's terminal control tokens."""
+    a, t, mask = history.audio_token_ids, history.text_token_ids, history.is_continuous_mask
+    start = 1 + len(prompt_ids)
+    end = start + 1 + sum(mask)
+    if (not prompt_ids or not history.is_valid() or sum(mask) == 0
+            or a[:1] != [tokens.kimia_user_msg_start] or t[1:start] != prompt_ids
+            or a[1:start] != [tokens.kimia_text_blank] * len(prompt_ids)
+            or a[start:start+1] != [tokens.media_begin] or a[end:end+1] != [tokens.media_end]
+            or a[end+1:] != [tokens.kimia_speech_ct_id, tokens.msg_end, tokens.kimia_assistant_msg_start]
+            or not all(mask[start+1:end]) or len(history.continuous_feature) != 1):
+        raise ValueError("Unexpected native Kimi layout for the audio-first comparison")
+    for field in ("audio_token_ids", "text_token_ids", "is_continuous_mask",
+                  "audio_token_loss_mask", "text_token_loss_mask"):
+        sequence = getattr(history, field)
+        setattr(history, field, sequence[:1] + sequence[start:end+1] + sequence[1:start] + sequence[end+1:])
+
+
 def assets(source, model_id=MODEL, revision=REVISION):
     source = source.resolve()
     actual = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
@@ -138,7 +156,7 @@ def steer_layer(layer, direction, strength=1.0, group="answer", audio_state=None
 class Kimi:
     """Generate text with Kimi and capture/edit its native answer or audio positions."""
 
-    def __init__(self, budget, group="answer", head=None, schedule="all"):
+    def __init__(self, budget, group="answer", head=None, schedule="all", *, audio_first=False):
         from .utils import ROOT
 
         model_path, tokenizer_path, model_class = assets(ROOT / "external/Kimi-Audio")
@@ -155,6 +173,7 @@ class Kimi:
         self.group = group
         self.head = head
         self.schedule = schedule
+        self.audio_first = audio_first
         self.audio_state = {}
         self.checkpoint = dict(model=REVISION, source=SOURCE_REVISION, tokenizer=TOKENIZER_REVISION)
         self.settings = dict(
@@ -165,6 +184,9 @@ class Kimi:
             decoding=dict(PARAMS, max_new_tokens=budget),
         )
 
+        if audio_first:
+            self.settings["input_order"] = "audio-first"
+
     def generate(self, path, prompt):
         import torch
 
@@ -173,6 +195,10 @@ class Kimi:
 
         def checked(chats, **kwargs):
             history = native(chats, **kwargs)
+            if self.audio_first:
+                manager = self.model.prompt_manager
+                ids = manager.text_tokenizer.encode(prompt, bos=False, eos=False)
+                audio_before_task(history, ids, manager.extra_tokens)
             check_history(history, path, self.model.alm.config.max_position_embeddings, self.budget)
             return history
 
