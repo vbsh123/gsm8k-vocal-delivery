@@ -2,6 +2,11 @@
 
 import argparse
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 import os
 from statistics import mean
 import subprocess
@@ -80,6 +85,11 @@ def fit_target(model, count):
     return torch.load(path, map_location="cpu", weights_only=True)
 
 
+def scorer_cache(task):
+    cache = pilot.NATURAL / task / "release"
+    return cache if cache.is_dir() else pilot.OUT / task / "release"
+
+
 def evaluate(task):
     import torch
     from diffa_learned_semantic import intervention
@@ -116,11 +126,19 @@ def evaluate(task):
     answers = [pilot.read(p) for p in files]
     if any(a["record"] != r or a["arm"] != ARM for a, r in zip(answers, records, strict=True)):
         raise ValueError(f"Saved answers differ from the frozen cohort for {task}")
-    cache = pilot.NATURAL / task / "release"
-    if not cache.is_dir():
-        cache = base / "release"
-    scores = pilot.score_rows(task, cache, spec["bank"], answers)
+    scores = pilot.score_rows(task, scorer_cache(task), spec["bank"], answers)
     write_json(out / "scores.json", scores)
+
+
+def score_partial(task, bank, files):
+    # A live summary must not publish a final score file or modify the worker's scorer cache.
+    answers = [pilot.read(p) for p in files]
+    with TemporaryDirectory() as temp:
+        snapshot = Path(temp) / "release"
+        cache = scorer_cache(task)
+        if cache.is_dir():
+            shutil.copytree(cache, snapshot)
+        return pilot.score_rows(task, snapshot, bank, answers)
 
 
 def summary():
@@ -129,24 +147,42 @@ def summary():
     for task in pilot.TASKS:
         out = OUT / task
         scores = out / "scores.json"
-        if not scores.is_file():
-            print(f"{task}: {len(list((out / 'answers').glob('*.json')))}/80 answers saved; awaiting scoring.")
+        final = scores.is_file()
+        files = [] if final else sorted((out / "answers").glob("*.json"))
+        if not final and not files:
+            print(f"{task}: 0/80 answers saved.")
             continue
         spec, gold = controls(task)
+        if final:
+            rows = pilot.read(scores)
+        else:
+            # The official benchmark scorers import conflicting module names.
+            with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
+                rows = pool.submit(score_partial, task, spec["bank"], files).result()
+        prompts = {(c["question_id"], c["order"]): c["prompt"] for c in spec["cases"]}
         metric = pilot.ENDPOINT[task]
         by_style = defaultdict(list)
-        for r in pilot.read(scores):
+        seen = set()
+        for r in rows:
             q = r["question_id"], r["order"]
             s = r["style"]
+            if ((q, s) in seen or s not in pilot.STARTING or r["arm"] != ARM
+                    or q not in prompts or prompts[q] != r["prompt"]):
+                raise ValueError(f"Unexpected score in centroid summary: {task}/{q}/{s}")
+            seen.add((q, s))
             by_style[s].append((gold[q + (s,)][metric], r["metrics"][metric], gold[q + (pilot.TARGET,)][metric]))
-        for s in pilot.STARTING:
-            values = by_style[s]
-            if len(values) != len(spec["cases"]):
-                raise ValueError(f"Incomplete scores for {task}/{s}")
+        expected = len(prompts) * len(pilot.STARTING)
+        if final and len(seen) != expected:
+            raise ValueError(f"Incomplete final scores for {task}")
+        status = "final" if final else "live snapshot"
+        print(f"{task}: {len(rows)}/{expected} answers scored ({status}).")
+        for s, values in by_style.items():
             for key in (f"{task} / {s}", f"{task} / all", f"all scored tasks / {s}", "TOTAL"):
                 groups[key].extend(values)
     labels = [f"{t} / {s}" for t in pilot.TASKS for s in (*pilot.STARTING, "all")]
     labels += [f"all scored tasks / {s}" for s in pilot.STARTING] + ["TOTAL"]
+    if groups:
+        print("Totals pool the matched style-cases scored so far.")
     for label in labels:
         if label not in groups:
             continue
