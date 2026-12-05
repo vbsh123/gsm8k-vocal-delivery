@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+env_only=false
+if [[ $# -eq 1 && $1 == --env-only ]]; then
+    env_only=true
+    export GIT_LFS_SKIP_SMUDGE=1
+elif [[ $# -ne 0 ]]; then
+    echo 'Usage: bash setup_kimi_audio.sh [--env-only]' >&2
+    exit 2
+fi
 cd "$(dirname "$0")"
 export PIP_NO_CACHE_DIR=1
 command -v conda >/dev/null || { echo 'Conda is required for the separate kimi-audio environment.'; exit 1; }
@@ -33,5 +41,11 @@ print("https://github.com/Dao-AILab/flash-attention/releases/download/v2.7.4.pos
 "$kimi_python" -m pip install -r requirements-kimi.txt
 "$kimi_python" -m pip install --no-deps "$FLASH_WHEEL"
 "$kimi_python" -m pip install --no-deps --no-build-isolation -e "$SOURCE_DIR"
+if [[ $env_only == true ]]; then
+    HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 "$kimi_python" -c 'import torch, torchaudio, flash_attn, transformers; from kimia_infer.api.kimia import KimiAudio'
+    echo "Kimi environment ready: $kimi_prefix"
+    df -h "$PWD"
+    exit 0
+fi
 "$kimi_python" -u evaluate_kimi_audio.py --download-only
 echo 'Ready for smoke: conda run --no-capture-output -n kimi-audio python -u evaluate_kimi_audio.py'
