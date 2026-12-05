@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 from hashlib import sha256
@@ -50,9 +51,44 @@ def prepare(task):
         stage(task, ["audio", "--run", str(run), "--manifest", str(manifest)])
 
 
+def pause():
+    # Older handoffs may still call "start" when their pilot lock is released.
+    # Persist intent before stopping an active worker so those handoffs also skip.
+    (RUNS / "paused").touch()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            argv = (proc / "cmdline").read_bytes().rstrip(b"\0").decode(errors="replace").split("\0")
+            pid = int(proc.name)
+            if (argv[-3:] in (["-m", "v2.flipped_heldout", "run"],
+                              ["-m", "run_queues.flipped_heldout", "run"])
+                    and (proc / "cwd").resolve() == ROOT
+                    and os.getsid(pid) == os.getpgid(pid) == pid):
+                os.killpg(pid, signal.SIGTERM)
+                print(f"Stopped the 1k held-out worker group {pid}.")
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
+    print("1k held-out queue paused. Saved answers retained. Use resume to restart it.")
+
+
+def start(log):
+    import fcntl
+    with (RUNS / "queue.lock").open("a") as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Queue is already running. Log: {log}")
+            return
+        with log.open("a") as out:
+            worker = subprocess.Popen([sys.executable, "-u", "-m", "v2.flipped_heldout", "run"],
+                                      stdin=subprocess.DEVNULL, stdout=out, stderr=out,
+                                      start_new_session=True, pass_fds=(owner.fileno(),))
+    print(f"Started queue PID {worker.pid}. Log: {log}")
+    return
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "run", "summary"))
+    parser.add_argument("action", choices=("start", "run", "summary", "pause", "resume"))
     action = parser.parse_args().action
     os.chdir(ROOT)
     RUNS.mkdir(parents=True, exist_ok=True)
@@ -62,19 +98,20 @@ def main():
             subprocess.run([sys.executable, "-m", "v2.natural_summary", str(RUNS / task),
                             str(size * len(STYLES)), "--reference", str(REFERENCE)], check=True)
         return
-    if action == "start":
-        import fcntl
-        with (RUNS / "queue.lock").open("a") as owner:
-            try:
-                fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                print(f"Queue is already running. Log: {log}")
+    if action in ("start", "pause", "resume"):
+        with lock(RUNS / "dispatch.lock", wait=True):
+            if action == "pause":
+                pause()
                 return
-            with log.open("a") as out:
-                worker = subprocess.Popen([sys.executable, "-u", "-m", "v2.flipped_heldout", "run"],
-                                          stdin=subprocess.DEVNULL, stdout=out, stderr=out,
-                                          start_new_session=True, pass_fds=(owner.fileno(),))
-        print(f"Started queue PID {worker.pid}. Log: {log}")
+            if action == "resume":
+                (RUNS / "paused").unlink(missing_ok=True)
+            if (RUNS / "paused").exists():
+                print("1k held-out queue is paused.")
+                return
+            start(log)
+        return
+    if (RUNS / "paused").exists():
+        print("1k held-out queue is paused.")
         return
     if Path("/workspace/.hf_home/hub").is_dir():
         os.environ.setdefault("HF_HOME", "/workspace/.hf_home")

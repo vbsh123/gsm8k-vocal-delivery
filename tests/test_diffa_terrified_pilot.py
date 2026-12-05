@@ -134,3 +134,22 @@ def test_balanced_total_uses_equal_task_and_style_weights():
         in output.getvalue()
     )
     assert "4 ahead / 0 tied / 4 behind" in output.getvalue()
+
+
+def test_full_loreft_includes_both_orders_but_requires_no_das():
+    bank = {"q": {"prompts": {"tau+1": "a", "tau-1": "b"}}}
+    assert pilot.full_items("pbif", bank, []) == [("q", "tau+1"), ("q", "tau-1")]
+    assert pilot.full_items(
+        "ifeval", {"q": {"prompt": "x"}, "held": {"prompt": "y"}}, ["q"]
+    ) == [("held", "")]
+    item = {
+        (s, a): {"constraints": 0.5}
+        for s in pilot.STARTING
+        for a in ("native", "loreft")
+    }
+    item[pilot.TARGET, "native"] = {"constraints": 1}
+    cells = pilot.balanced_cells("pbif", [item], full=True)
+    assert len(cells) == 4 and all(c["n"] == 1 and "das" not in c for c in cells)
+    assert pilot.answer_path(
+        "pbif", "q", "tau+1", "happy", "loreft", True
+    ) != pilot.answer_path("pbif", "q", "tau+1", "happy", "loreft")

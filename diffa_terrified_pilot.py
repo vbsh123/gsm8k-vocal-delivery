@@ -35,6 +35,23 @@ def read(path):
     return json.loads(path.read_text())
 
 
+def output_root(full):
+    return OUT / "full-loreft" if full else OUT
+
+
+def methods(full):
+    return ("loreft",) if full else ("das", "loreft")
+
+
+def full_items(task, bank, excluded):
+    module = import_module("v2.benchmarks." + task)
+    return [
+        (q, order)
+        for q in sorted(set(bank) - set(excluded))
+        for order in module.prompts(bank[q])
+    ]
+
+
 def source_plan():
     import diffa_learned_semantic as learn
     from v2.benchmarks import ifeval
@@ -84,7 +101,7 @@ def choose(task, bank, excluded):
     return list(zip(ids, orders, strict=True))
 
 
-def prepare_task(task, source):
+def prepare_task(task, source, full=False):
     from v2.flipped_budget import BANKS, CARRIER, WAV_HASHES
     from v2.utils import freeze
 
@@ -112,7 +129,7 @@ def prepare_task(task, source):
     if len(bank) != BANKS[task][1]:
         raise ValueError(f"Incomplete bank for {task}")
     exclude = source["train"] + source["valid"] if task == "ifeval" else []
-    items = choose(task, bank, exclude)
+    items = full_items(task, bank, exclude) if full else choose(task, bank, exclude)
     cases = [
         dict(question_id=q, order=order, prompt=module.prompts(bank[q])[order])
         for q, order in items
@@ -126,7 +143,7 @@ def prepare_task(task, source):
         cases=cases,
         bank={q: bank[q] for q, _ in items},
     )
-    freeze(OUT / task / "plan.json", spec)
+    freeze(output_root(full) / task / "plan.json", spec)
     return spec
 
 
@@ -164,11 +181,11 @@ def stage_fit():
         torch.cuda.empty_cache()
 
 
-def answer_path(task, q, order, style, arm):
+def answer_path(task, q, order, style, arm, full=False):
     from v2.experiment import row_id
 
     key = row_id(dict(question_id=q, order=order, style=style))
-    return OUT / task / "answers" / arm / (key + ".json")
+    return output_root(full) / task / "answers" / arm / (key + ".json")
 
 
 def saved_natural(task, r, settings, plan_hash):
@@ -194,16 +211,20 @@ def saved_natural(task, r, settings, plan_hash):
     )
 
 
-def evaluate_task(task):
+def evaluate_task(task, full=False):
     import torch
     from contextlib import nullcontext
     import diffa_learned_semantic as learn
     from v2.utils import digest, freeze, gpu, write_json
 
     source, _ = source_plan()
-    spec = prepare_task(task, source)
-    out = OUT / task
-    fits = {m: digest(OUT / f"{m}.pt") for m in learn.METHODS}
+    spec = prepare_task(task, source, full)
+    if full:
+        for style, h in spec["hashes"].items():
+            if digest(OUT / "carriers" / f"{style}.wav") != h:
+                raise ValueError(f"Pilot carrier changed: {style}")
+    out = output_root(full) / task
+    fits = {m: digest(OUT / f"{m}.pt") for m in methods(full)}
     freeze(
         out / "interventions.json",
         dict(
@@ -218,12 +239,12 @@ def evaluate_task(task):
         (r, s, m)
         for r in spec["cases"]
         for s in (*STARTING, TARGET)
-        for m in (("native",) if s == TARGET else ("native", *learn.METHODS))
+        for m in (("native",) if s == TARGET else ("native", *methods(full)))
     ]
     pending = [
         (r, s, m)
         for r, s, m in jobs
-        if not answer_path(task, r["question_id"], r["order"], s, m).exists()
+        if not answer_path(task, r["question_id"], r["order"], s, m, full).exists()
     ]
     if pending:
         with gpu(), torch.inference_mode():
@@ -232,15 +253,49 @@ def evaluate_task(task):
                 raise ValueError("Evaluation checkpoint differs")
             freeze(out / "model.json", model.settings)
             edits = {}
-            for m in learn.METHODS:
+            for m in methods(full):
                 fit = learn.load(OUT / f"{m}.pt")
                 if fit["plan"] != digest(OUT / "plan.json"):
                     raise ValueError("Fit is from a different plan")
                 edit = learn.Edit(m, fit["edit"]["center"])
                 edit.load_state_dict(fit["edit"])
                 edits[m] = edit.cuda().eval()
+            pilot_spec = None
+            if full and (OUT / task / "interventions.json").is_file():
+                receipt = read(OUT / task / "interventions.json")
+                prior_plan = OUT / task / "plan.json"
+                if (
+                    receipt["source"] != digest(OUT / "plan.json")
+                    or receipt["weights"]["loreft"] != fits["loreft"]
+                    or receipt["plan"] != digest(prior_plan)
+                    or read(OUT / task / "model.json") != model.settings
+                ):
+                    raise ValueError(f"Pilot provenance differs for {task}")
+                pilot_spec = read(prior_plan)
+                for field in ("task", "budget", "carrier", "hashes", "styles"):
+                    if pilot_spec[field] != spec[field]:
+                        raise ValueError(f"Different pilot {field} for {task}")
+            pilot_cases = (
+                {
+                    (r["question_id"], r["order"]): r["prompt"]
+                    for r in pilot_spec["cases"]
+                }
+                if pilot_spec
+                else {}
+            )
             for i, (r, s, m) in enumerate(pending, 1):
                 record = dict(r, style=s)
+                if pilot_cases.get((r["question_id"], r["order"])) == r["prompt"]:
+                    prior = answer_path(task, r["question_id"], r["order"], s, m)
+                    if prior.is_file():
+                        a = read(prior)
+                        if a["record"] != record or a["arm"] != m:
+                            raise ValueError(f"Pilot answer mismatch: {prior}")
+                        write_json(
+                            answer_path(task, r["question_id"], r["order"], s, m, full),
+                            dict(a, origin="reused pilot"),
+                        )
+                        continue
                 answer = (
                     saved_natural(task, record, model.settings, plan_hash)
                     if m == "native"
@@ -258,7 +313,7 @@ def evaluate_task(task):
                         )
                     answer["origin"] = "generated"
                 write_json(
-                    answer_path(task, r["question_id"], r["order"], s, m),
+                    answer_path(task, r["question_id"], r["order"], s, m, full),
                     dict(record=record, arm=m, **answer),
                 )
                 if i % 5 == 0:
@@ -267,14 +322,15 @@ def evaluate_task(task):
                         flush=True,
                     )
     rows = [
-        read(answer_path(task, r["question_id"], r["order"], s, m)) for r, s, m in jobs
+        read(answer_path(task, r["question_id"], r["order"], s, m, full))
+        for r, s, m in jobs
     ]
     cache = NATURAL / task / "release"
     scores = score_rows(
         task, cache if cache.is_dir() else out / "release", spec["bank"], rows
     )
     write_json(out / "scores.json", scores)
-    report(task)
+    report(task, full)
 
 
 def score_rows(task, cache, bank, answers):
@@ -288,15 +344,21 @@ def score_rows(task, cache, bank, answers):
     ]
 
 
-def report(task):
-    out = OUT / task
+def report(task, full=False):
+    out = output_root(full) / task
+    count = (
+        {"pbif": 396, "ifeval": 421, "mathif": 420, "ifbench": 300}[task]
+        if full
+        else 20
+    )
+    total = count * (1 + len(STARTING) * (1 + len(methods(full))))
     final_scores = out / "scores.json"
     if final_scores.is_file():
         rows = read(final_scores)
     else:
         # Answer files are atomically renamed into place. Snapshot the filenames once.
         files = sorted((out / "answers").glob("*/*.json"))
-        print(f"{task}: {len(files)}/260 saved or reused answers", flush=True)
+        print(f"{task}: {len(files)}/{total} saved or reused answers", flush=True)
         if not files:
             return
         answers = [read(f) for f in files]
@@ -320,7 +382,7 @@ def report(task):
         "pbif": ("constraints", "all_seven"),
     }[task]
     for style in STARTING:
-        for arm in ("das", "loreft"):
+        for arm in methods(full):
             pairs = [
                 item
                 for item in by_item.values()
@@ -348,17 +410,17 @@ def report(task):
                     else "rescued/broken"
                 )
                 print(
-                    f"{task} {style} {arm} {metric} N={len(pairs)}/20: "
+                    f"{task} {style} {arm} {metric} N={len(pairs)}/{count}: "
                     f"native {100 * mean(base):.1f}% -> {100 * mean(edited):.1f}% ({100 * mean(delta):+.1f} pp), "
                     f"{sum(d > 0 for d in delta)}/{sum(d < 0 for d in delta)} {units}; natural terrified {reference}"
                 )
 
-    return balanced_cells(task, by_item.values())
+    return balanced_cells(task, by_item.values(), full)
 
 
-def balanced_cells(task, items):
+def balanced_cells(task, items, full=False):
     """All methods and references in an aggregate cell use identical question/orders."""
-    arms = ("native", "das", "loreft")
+    arms = ("native", *methods(full))
     required = {(s, a) for s in STARTING for a in arms} | {(TARGET, "native")}
     complete = [item for item in items if required.issubset(item)]
     if not complete:
@@ -376,8 +438,10 @@ def balanced_cells(task, items):
     ]
 
 
-def aggregate_report(cells):
-    print("\nBalanced summary using prompts with all 13 answers scored.")
+def aggregate_report(cells, full=False):
+    print(
+        f"\nBalanced summary using prompts with all {9 if full else 13} answers scored."
+    )
     if not cells:
         print("Awaiting the first complete prompt.")
         return
@@ -393,14 +457,14 @@ def aggregate_report(cells):
             return
         rates = {
             a: 100 * mean(c[a] for c in group)
-            for a in ("native", "das", "loreft", "terrified")
+            for a in ("native", *methods(full), "terrified")
         }
         n = sum(c["n"] for c in group)
         print(
             f"{label} | {n} style-cases | native {rates['native']:.1f}% | terrified {rates['terrified']:.1f}%"
             + "".join(
                 f" | {a} {rates[a]:.1f}% ({rates[a] - rates['native']:+.1f} / {rates[a] - rates['terrified']:+.1f} pp)"
-                for a in ("das", "loreft")
+                for a in methods(full)
             )
         )
 
@@ -415,7 +479,7 @@ def aggregate_report(cells):
             [c for c in cells if c["style"] == style],
         )
     line(f"TOTAL / {count} of 4 benchmarks", cells)
-    for a in ("das", "loreft"):
+    for a in methods(full):
         gains = [c[a] - c["native"] for c in cells]
         print(
             f"{a} vs same-style baseline: {sum(d > 1e-12 for d in gains)} ahead / "
@@ -424,20 +488,36 @@ def aggregate_report(cells):
         )
 
 
-def worker():
+def worker(full=False):
     from v2.utils import lock
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    with lock(OUT / "worker.lock"):
+    root = output_root(full)
+    root.mkdir(parents=True, exist_ok=True)
+    extra = ["--full-loreft"] if full else []
+    with lock(root / "worker.lock"):
+        if full:
+            print("Waiting for current terrified pilot.", flush=True)
+            with (
+                lock(OUT / "start.lock", wait=True),
+                lock(OUT / "worker.lock", wait=True),
+            ):
+                pass
+            if not (OUT / "loreft.pt").is_file():
+                raise FileNotFoundError(
+                    "The terrified pilot must produce loreft.pt first."
+                )
         print("Waiting for original DIFFA natural eval queue.", flush=True)
         with lock(NATURAL / "original.lock", wait=True):
             pass
         # Each CUDA worker exits before the next acquires the shared GPU lock.
-        subprocess.run([PYTHON, "-u", __file__, "fit"], check=True)
+        if not full:
+            subprocess.run([PYTHON, "-u", __file__, "fit"], check=True)
         failed = []
         for task in TASKS:
-            if not (OUT / task / "scores.json").is_file():
-                result = subprocess.run([PYTHON, "-u", __file__, "evaluate", task])
+            if not (root / task / "scores.json").is_file():
+                result = subprocess.run(
+                    [PYTHON, "-u", __file__, "evaluate", task, *extra]
+                )
                 if result.returncode:
                     failed.append(task)
         if failed:
@@ -473,23 +553,33 @@ def main():
     )
     p.add_argument("task", choices=TASKS, nargs="?")
     p.add_argument("--cells-file", type=Path, help=argparse.SUPPRESS)
+    p.add_argument(
+        "--full-loreft",
+        action="store_true",
+        help="Reuse the pilot fit across all eligible flipped items.",
+    )
     args = p.parse_args()
+    full = args.full_loreft
+    if full and args.action in ("fit", "pack"):
+        p.error("Full LoReFT reuses the existing pilot fit.")
+    root = output_root(full)
+    extra = ["--full-loreft"] if full else []
     if (ROOT.parent / ".hf_home/hub").is_dir():
         os.environ.setdefault("HF_HOME", str(ROOT.parent / ".hf_home"))
     bundle = ROOT.parent / "terrified-pilot-source.zip"
     if bundle.is_file():
         os.environ.setdefault("DIFFA_STYLE_AUDIO_DIR", str(bundle))
     if args.action == "start":
-        OUT.mkdir(parents=True, exist_ok=True)
-        with (OUT / "start.lock").open("a") as guard:
+        root.mkdir(parents=True, exist_ok=True)
+        with (root / "start.lock").open("a") as guard:
             try:
                 fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print("Terrified pilot already queued or running.")
                 return
-            with (OUT / "run.log").open("a") as log:
+            with (root / "run.log").open("a") as log:
                 child = subprocess.Popen(
-                    [PYTHON, "-u", __file__, "run"],
+                    [PYTHON, "-u", __file__, "run", *extra],
                     cwd=ROOT,
                     stdin=subprocess.DEVNULL,
                     stdout=log,
@@ -497,23 +587,23 @@ def main():
                     start_new_session=True,
                     pass_fds=(guard.fileno(),),
                 )
-            print(f"Original DIFFA pilot PID {child.pid}. Log: {OUT / 'run.log'}")
+            print(f"Original DIFFA worker PID {child.pid}. Log: {root / 'run.log'}")
     elif args.action == "run":
-        worker()
+        worker(full)
     elif args.action == "fit":
         stage_fit()
     elif args.action == "evaluate":
         if not args.task:
             p.error("evaluate requires a task")
-        evaluate_task(args.task)
+        evaluate_task(args.task, full)
     elif args.action == "pack":
         pack()
     elif args.task:
-        cells = report(args.task) or []
+        cells = report(args.task, full) or []
         if args.cells_file:
             args.cells_file.write_text(json.dumps(cells))
         else:
-            aggregate_report(cells)
+            aggregate_report(cells, full)
     else:
         # The benchmark verifiers import conflicting module names. Each snapshot
         # uses its own interpreter, just like the final evaluation worker.
@@ -523,11 +613,19 @@ def main():
             for task in TASKS:
                 path = Path(temp) / (task + ".json")
                 subprocess.run(
-                    [python, __file__, "summary", task, "--cells-file", str(path)],
+                    [
+                        python,
+                        __file__,
+                        "summary",
+                        task,
+                        "--cells-file",
+                        str(path),
+                        *extra,
+                    ],
                     check=True,
                 )
                 cells.extend(read(path))
-        aggregate_report(cells)
+        aggregate_report(cells, full)
 
 
 if __name__ == "__main__":
