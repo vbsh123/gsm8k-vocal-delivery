@@ -13,6 +13,7 @@ from urllib.request import urlopen
 from v2.utils import ROOT, gpu
 
 GIB = 2**30
+ANSWER_HEADROOM = GIB // 2
 WORKSPACE = ROOT.parent
 HUB = WORKSPACE / ".hf_home/hub"
 # Pinned Kimi text/input snapshots total 22.43 GiB. The fresh-install estimate also
@@ -113,7 +114,7 @@ def clear_transfers(*, audit=False):
             )
 
 
-def space_needed(cache, installed):
+def space_needed(cache, installed, *, missing_emotions=False):
     present = set()
     for model, rev in KIMI.items():
         snapshot = cache / "hub" / ("models--" + model) / "snapshots" / rev
@@ -124,7 +125,9 @@ def space_needed(cache, installed):
             ):
                 present.add(path.resolve())
     cached = min(sum(p.stat().st_size for p in present), 22.43 * GIB)
-    return (22.43 + (0 if installed else 13) + 5) * GIB - cached
+    # For the missing-style queue, download first and budget real WAV bytes as they arrive.
+    headroom = ANSWER_HEADROOM if missing_emotions else 5 * GIB
+    return (22.43 + (0 if installed else 13)) * GIB - cached + headroom
 
 
 def reclaim_weights(repo, required):
@@ -168,8 +171,19 @@ def reclaim_weights(repo, required):
                 )
 
 
-def reserve(cache, installed, evict):
-    needed = space_needed(cache, installed)
+def wait_for_space(path, needed):
+    free = shutil.disk_usage(path).free
+    if free < needed:
+        print(
+            f"Waiting for disk: {free / GIB:.2f} GiB free, {needed / GIB:.2f} GiB needed on {path}.",
+            flush=True,
+        )
+        while shutil.disk_usage(path).free < needed:
+            time.sleep(60)
+
+
+def reserve(cache, installed, evict, *, missing_emotions=False):
+    needed = space_needed(cache, installed, missing_emotions=missing_emotions)
     free = shutil.disk_usage(WORKSPACE).free
     if free < needed and evict:
         with gpu():
@@ -180,16 +194,7 @@ def reserve(cache, installed, evict):
             ):
                 if shutil.disk_usage(WORKSPACE).free < needed:
                     reclaim_weights(repo, needed)
-    free = shutil.disk_usage(WORKSPACE).free
-    if free < needed:
-        print(
-            f"{free / GIB:.1f} GiB free; estimated {needed / GIB:.1f} GiB needed. "
-            "Queue will wait for more space.",
-            flush=True,
-        )
-
-    while shutil.disk_usage(WORKSPACE).free < needed:
-        time.sleep(60)
+    wait_for_space(WORKSPACE, needed)
 
 
 if __name__ == "__main__":

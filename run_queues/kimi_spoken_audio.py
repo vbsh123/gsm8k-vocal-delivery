@@ -12,6 +12,7 @@ from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from run_queues.kimi_phi_space import ANSWER_HEADROOM, wait_for_space
 from v2 import azure
 from v2.utils import ROOT, atomic_bytes, digest, read_rows, write_json
 from v2.workflow import main as stage
@@ -192,6 +193,10 @@ def prepare_audio(
         )
         return False
     for (_, ssml), key in new.items():
+        if missing_emotions:
+            wait_for_space(run, ANSWER_HEADROOM)
         data = azure.synthesize(ssml)
+        if missing_emotions:
+            wait_for_space(run, ANSWER_HEADROOM + len(data))
         save_clip(run, key, data, sha256(data).hexdigest(), "Azure synthesis")
     return True
