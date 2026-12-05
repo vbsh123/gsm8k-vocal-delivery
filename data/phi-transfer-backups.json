@@ -1,0 +1,50 @@
+{
+  "azure-new-batches-upload.tar": [
+    3585628160,
+    "c35b495dccaa1374cf7066a4f4c78ea267aea82a0e2f963390760934afbcd333"
+  ],
+  "experiment-evidence-additional-benchmarks-b8a38ec62049-20261120T114355198986Z.zip": [
+    1485160,
+    "8c080bbb3a08888a5a84f69dcd27983fc3852b61bac0b1289cf8694300b39287"
+  ],
+  "experiment-evidence-b8a38ec62049-20261117T131043964845Z.zip": [
+    77354881,
+    "5bf443aad939f0f7d9e54b9a70578690e23ae02059e7b61727c68ff3e7d11072"
+  ],
+  "experiment-evidence-c07fda817837-20261116T183849237348Z.zip": [
+    1624608567,
+    "b2b749dbe5120da9bd4516526c91abbb5700ddf05d8c83963d001013fc17fd7c"
+  ],
+  "experiment-evidence-ifeval-c07fda817837-20261117T183721061080Z.zip": [
+    39544717,
+    "a6dd7b934aed055841ecc1a794f710566654135c9e0be37c18cfa46d661bda1e"
+  ],
+  "experiment-evidence-multiarith-ifeval-moss-kimi-c07fda817837-20261116T192339399055Z.zip": [
+    52255225,
+    "de83c49dd75e13bedb80a72e3afbdade17327568b2efa2fcaf756889e411bdaf"
+  ],
+  "experiment-evidence-representations-b8a38ec62049-20261119T114149731542Z.zip": [
+    2619269104,
+    "e164541454bad488c525485d1910048506e3b4e6dfc3cf394fc81e4c899e6754"
+  ],
+  "experiment-evidence-strengths-voice-transfer-emotions-c07fda817837-20261119T103754843690Z.zip": [
+    291229593,
+    "ac005049b7352ebdf925e3522ff24e35b151b8ec704829e911a75efd343d86a1"
+  ],
+  "experiment-evidence-transfer-c07fda817837-20261119T163246546876Z.zip": [
+    265834002,
+    "fe9561e5f8f78d3e42a130a49f6f5054caf53de91b015a750b398a2a1a258018"
+  ],
+  "experiment-evidence-transfer-c07fda817837-20261119T181414556219Z.zip": [
+    266370867,
+    "33c2ecdd842ce15e62b0999ee6fb686a0d383c2f634c2ff993e5632e8254ce66"
+  ],
+  "experiment-evidence-transfer-c07fda817837-20261120T112201752239Z.zip": [
+    268855702,
+    "b5087931d53e63380ce0cd8772aeacf78d9a39d452969d615fd7f6673017e1dd"
+  ],
+  "experiment-evidence-transfer-c07fda817837-20261120T152912035035Z.zip": [
+    269285613,
+    "488fa6e5dacc2d7e2b5a0a94eaf613607f081ff4d977f32ac5613da6718969c0"
+  ]
+}
