@@ -149,7 +149,7 @@ def report(task):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("run", "summary", "evaluate", "report"))
+    parser.add_argument("action", choices=("run", "queue", "summary", "evaluate", "report"))
     parser.add_argument("task", nargs="?", choices=TASKS)
     args = parser.parse_args()
     if (ROOT.parent / ".hf_home/hub").is_dir():
@@ -162,7 +162,7 @@ if __name__ == "__main__":
         for task in TASKS:
             subprocess.run([sys.executable, __file__, "report", task], check=True)
     else:
-        with lock(OUT / "worker.lock"):
+        with lock(OUT / "worker.lock", wait=args.action == "queue"):
             for task in TASKS:
                 for action in ("evaluate", "report"):
                     subprocess.run([sys.executable, "-u", __file__, action, task], check=True)
