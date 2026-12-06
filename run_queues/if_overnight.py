@@ -199,6 +199,10 @@ def score_direction(task, emotion):
 
 def benchmark(python, task, action, run, *args):
     if run.parent == RUNS["diffa"] and action in ("collect", "steer"):
+        from run_queues.diffa_global_priority import GATE
+
+        with lock(GATE, wait=True):
+            pass
         priority = ROOT / "outputs/diffa-pbif-retimed-centroid/start.lock"
         if priority.exists():
             with lock(priority, wait=True):
