@@ -154,7 +154,7 @@ def run(args, runs, totals):
             ).returncode
             == 0
         )
-        reserve(cache, installed, args.reclaim, missing_emotions=args.missing_emotions)
+        reserve(cache, installed, args.reclaim)
         # Keep space for the model download before writing any new paid recordings.
         python = setup() if args.missing_emotions else None
         failed = []

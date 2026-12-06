@@ -19,7 +19,7 @@ from v2.workflow import main as stage
 
 RUNS = ROOT / "outputs/v2/kimi-spoken-2048"
 STYLES = ("neutral", "angry", "sad", "happy", "terrified")
-TOTAL = dict(ifeval=2540, pbif=1980, ifbench=1500, mathif=2100)
+TOTAL = dict(ifeval=2540, mathif=2100, ifbench=1500, pbif=1980)
 MISSING_RUNS = ROOT / "outputs/v2/kimi-spoken-missing-emotions-1024"
 MISSING_STYLES = ("happy", "sad", "terrified")
 MISSING_TOTAL = {"ifbench": 900, "mathif": 1260}
@@ -27,7 +27,7 @@ REFERENCE = ROOT / "data/kimi-spoken-missing-emotions-controls.json"
 ARCHIVES = {
     "ifeval": ("jenny-six-datasets-audio-*.zip", "jenny-terrified-math-ifeval.zip"),
     "pbif": ("kimi-pbif-spoken-audio.zip", "pbif-spoken-happy-sad-terrified.zip"),
-    "ifbench": ("kimi-ifbench-spoken-inputs.tar.gz",),
+    "ifbench": ("kimi-ifbench-spoken-inputs.tar.gz", "if-evidence-kimi-20261129T222326Z.tar.gz"),
     "mathif": ("mathif-spoken-inputs.tar.gz",),
 }
 
@@ -51,6 +51,7 @@ def save_clip(run, key, data, checksum, source):
         tmp.symlink_to(source.resolve())
         tmp.replace(path)
     else:
+        wait_for_space(run, ANSWER_HEADROOM + len(data))
         atomic_bytes(path, data)
     write_json(
         path.with_suffix(".json"),
@@ -193,10 +194,7 @@ def prepare_audio(
         )
         return False
     for (_, ssml), key in new.items():
-        if missing_emotions:
-            wait_for_space(run, ANSWER_HEADROOM)
+        wait_for_space(run, ANSWER_HEADROOM)
         data = azure.synthesize(ssml)
-        if missing_emotions:
-            wait_for_space(run, ANSWER_HEADROOM + len(data))
         save_clip(run, key, data, sha256(data).hexdigest(), "Azure synthesis")
     return True

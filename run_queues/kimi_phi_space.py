@@ -114,7 +114,7 @@ def clear_transfers(*, audit=False):
             )
 
 
-def space_needed(cache, installed, *, missing_emotions=False):
+def space_needed(cache, installed):
     present = set()
     for model, rev in KIMI.items():
         snapshot = cache / "hub" / ("models--" + model) / "snapshots" / rev
@@ -125,9 +125,8 @@ def space_needed(cache, installed, *, missing_emotions=False):
             ):
                 present.add(path.resolve())
     cached = min(sum(p.stat().st_size for p in present), 22.43 * GIB)
-    # For the missing-style queue, download first and budget real WAV bytes as they arrive.
-    headroom = ANSWER_HEADROOM if missing_emotions else 5 * GIB
-    return (22.43 + (0 if installed else 13)) * GIB - cached + headroom
+    # Loose WAVs are linked. Reserve archive and synthesis bytes only when staging a copy.
+    return (22.43 + (0 if installed else 13)) * GIB - cached + ANSWER_HEADROOM
 
 
 def reclaim_weights(repo, required):
@@ -182,8 +181,8 @@ def wait_for_space(path, needed):
             time.sleep(60)
 
 
-def reserve(cache, installed, evict, *, missing_emotions=False):
-    needed = space_needed(cache, installed, missing_emotions=missing_emotions)
+def reserve(cache, installed, evict):
+    needed = space_needed(cache, installed)
     free = shutil.disk_usage(WORKSPACE).free
     if free < needed and evict:
         with gpu():
