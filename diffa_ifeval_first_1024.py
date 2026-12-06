@@ -68,7 +68,7 @@ def controls():
                                          full_scores=digest(FULL / "scores.jsonl"))
 
 
-def run():
+def run(priority=global_priority):
     plan, fit, records, full, settings = controls()
     freeze(OUT / "settings.json", settings)
     files = {}
@@ -89,7 +89,7 @@ def run():
     print(f"{len(pending)}/271 pending with the original 2k vector.", flush=True)
     if not pending:
         return
-    with global_priority(), gpu(), torch.inference_mode():
+    with priority(), gpu(), torch.inference_mode():
         model = Diffa(BUDGET)
         if model.settings != original.read(RUN / "model.json") or model.checkpoint != fit["checkpoint"]:
             raise ValueError("Decoder or checkpoint differs from the full-buffer arm.")
