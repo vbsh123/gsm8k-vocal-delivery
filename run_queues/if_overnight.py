@@ -116,7 +116,7 @@ def prepare(model, task):
         stage(task, ["split", "--run", str(run)])
 
 
-def score_direction(task, emotion):
+def score_direction(task, emotion, group="answer"):
     from v2.scoring import paired, paired_mean
 
     run = RUNS["diffa"] / task
@@ -127,7 +127,7 @@ def score_direction(task, emotion):
         for r in plan["records"]
         if r["style"] == "neutral" and r["question_id"] in test_ids
     ]
-    arm = run / "steered" / f"{emotion}-L31-answer-all-x1"
+    arm = run / "steered" / f"{emotion}-L31-{group}-all-x1"
     meta = reference()["tasks"][task]
     answers = load_answers(
         [arm / "answers" / (row_id(r) + ".json") for r in records],
@@ -222,7 +222,7 @@ def benchmark(python, task, action, run, *args):
     )
 
 
-def summary(model):
+def summary(model, group="answer"):
     for task in TASKS:
         run = RUNS[model] / task
         if model == "kimi":
@@ -241,7 +241,7 @@ def summary(model):
             continue
         split = read(run / "split.json")
         for e in EMOTIONS:
-            vector = run / "vectors" / f"{e}-L31-answer"
+            vector = run / "vectors" / f"{e}-L31-{group}"
             arm = run / "steered" / (vector.name + "-all-x1")
             count = len(list((arm / "answers").glob("*.json")))
             print(
@@ -256,9 +256,20 @@ def summary(model):
                     )
 
 
-def worker(model):
-    base = RUNS[model]
+def queue_folder(model, group):
+    if group == "active":
+        return OUTPUTS / "diffa-flipped-active-steering-2048"
+    return RUNS[model]
+
+
+def worker(model, group="answer"):
+    base = queue_folder(model, group)
     with lock(base / "worker.lock"):
+        if group == "active":
+            pilot = ROOT / "outputs/diffa-ifeval-2048-angry-active"
+            print("Waiting for the angry IFEval active-block pilot before continuing.", flush=True)
+            with lock(pilot / "start.lock", wait=True), lock(pilot / "worker.lock", wait=True):
+                pass
         python = SCORER
         if model == "kimi":
             print(
@@ -279,7 +290,7 @@ def worker(model):
                 raise FileNotFoundError("Kimi inference interpreter unavailable")
         failed = []
         for task in TASKS:
-            run = base / task
+            run = RUNS[model] / task
             try:
                 prepare(model, task)
                 if model == "kimi":
@@ -287,7 +298,7 @@ def worker(model):
                     benchmark(SCORER, task, "score", run)
                 else:
                     for e in EMOTIONS:
-                        vector = run / "vectors" / f"{e}-L31-answer" / "direction.pt"
+                        vector = run / "vectors" / f"{e}-L31-{group}" / "direction.pt"
                         benchmark(
                             python,
                             task,
@@ -300,7 +311,7 @@ def worker(model):
                             "--layer",
                             "31",
                             "--group",
-                            "answer",
+                            group,
                         )
                         benchmark(
                             python,
@@ -313,7 +324,8 @@ def worker(model):
                             "1",
                         )
                         subprocess.run(
-                            [str(SCORER), "-m", __spec__.name, model, "score", task, e],
+                            [str(SCORER), "-m", __spec__.name, model, "score", task, e,
+                             *(["--active-block"] if group == "active" else [])],
                             check=True,
                         )
             except Exception:
@@ -324,8 +336,8 @@ def worker(model):
         print("Queue complete.", flush=True)
 
 
-def start(model):
-    base = RUNS[model]
+def start(model, group="answer"):
+    base = queue_folder(model, group)
     base.mkdir(exist_ok=True, parents=True)
     with (base / "start.lock").open("a") as owner:
         try:
@@ -335,7 +347,8 @@ def start(model):
             return
         with (base / "run.log").open("a") as log:
             child = subprocess.Popen(
-                [sys.executable, "-u", "-m", __spec__.name, model, "run"],
+                [sys.executable, "-u", "-m", __spec__.name, model, "run",
+                 *(["--active-block"] if group == "active" else [])],
                 cwd=ROOT,
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
@@ -352,13 +365,18 @@ if __name__ == "__main__":
     p.add_argument("action", choices=("start", "run", "summary", "score"))
     p.add_argument("task", nargs="?", choices=TASKS)
     p.add_argument("emotion", nargs="?", choices=EMOTIONS)
+    p.add_argument("--active-block", action="store_true",
+                   help="Collect DIFFA L31 from the active 32-position block and steer held-out neutral at ×1.")
     args = p.parse_args()
+    if args.active_block and args.model != "diffa":
+        p.error("--active-block requires DIFFA")
+    group = "active" if args.active_block else "answer"
     os.chdir(ROOT)
     if (ROOT.parent / ".hf_home").is_dir():
         os.environ.setdefault("HF_HOME", str(ROOT.parent / ".hf_home"))
     if args.action == "score":
         if args.model != "diffa" or not args.task or not args.emotion:
             p.error("score requires diffa, benchmark and emotion")
-        score_direction(args.task, args.emotion)
+        score_direction(args.task, args.emotion, group)
     else:
-        {"run": worker, "start": start, "summary": summary}[args.action](args.model)
+        {"run": worker, "start": start, "summary": summary}[args.action](args.model, group)
