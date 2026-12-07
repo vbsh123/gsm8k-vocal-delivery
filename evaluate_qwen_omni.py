@@ -14,20 +14,17 @@ import random
 import time
 import wave
 
-import librosa
 import numpy as np
-import soundfile as sf
 import torch
 
 from cloud_tts_smoke import STYLES, AZURE_EXTRA_STYLES
 from compare_cloud_accuracy import PROMPT, read, summarize_deliveries
 from scoring import score_response
 
-MODEL = "Qwen/Qwen2.5-Omni-7B"
-REVISION = "ae9e1690543ffd5c0221dc27f79834d0294cba00"
+from qwen_omni_text import MODEL, REVISION, SYSTEM_PROMPT, conversation as chat, generate_text, load_model
+
 RESULTS = "results-qwen-omni.jsonl"
 SETTINGS = "qwen-omni-settings.json"
-SYSTEM_PROMPT = "You are a helpful assistant."
 
 
 def select_tasks(paths, styles, num_questions):
@@ -52,10 +49,7 @@ def select_tasks(paths, styles, num_questions):
 
 
 def conversation(prompt=PROMPT):
-    # Neither the question transcript, reference answer, nor intended emotion is
-    # included. The processor gets the actual waveform separately.
-    return [{"role": "system", "content": [{"type": "text", "text": SYSTEM_PROMPT}]},
-            {"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": prompt}]}]
+    return chat(prompt)
 
 
 def main():
@@ -112,17 +106,7 @@ def main():
         os.environ["HUGGINGFACE_HUB_CACHE"] = str(cache/"hub")
         os.environ.pop("TRANSFORMERS_CACHE", None)
         (cache/"hub").mkdir(parents=True, exist_ok=True)
-        import transformers
-        from transformers import Qwen2_5OmniForConditionalGeneration, Qwen2_5OmniProcessor
-
-        if transformers.__version__ != recipe["transformers"]:
-            raise RuntimeError("Run setup_qwen_omni.sh and use the qwen-omni environment.")
-        processor = Qwen2_5OmniProcessor.from_pretrained(MODEL, revision=REVISION)
-        model = Qwen2_5OmniForConditionalGeneration.from_pretrained(
-            MODEL, revision=REVISION, torch_dtype=torch.bfloat16,
-            device_map="cuda:0", attn_implementation="sdpa").eval()
-        model.disable_talker()
-        torch.cuda.empty_cache()
+        model, processor = load_model()
         print(f"Loaded Qwen; GPU allocated: {torch.cuda.memory_allocated()/2**30:.2f} GiB", flush=True)
         for folder in folders:
             (folder/settings_name).write_text(json.dumps(recipe, indent=2)+"\n")
@@ -133,29 +117,12 @@ def main():
             torch.manual_seed(args.seed)
             torch.cuda.manual_seed_all(args.seed)
             start = time.monotonic()
-            audio, rate = sf.read(folder/task["audio_path"], dtype="float32")
-            if audio.ndim == 2:
-                audio = audio.mean(axis=1)
-            if rate != 16000:
-                audio = librosa.resample(audio, orig_sr=rate, target_sr=16000)
-            inputs = processor(text=text, audio=[audio], sampling_rate=16000,
-                               return_tensors="pt", padding=True).to(model.device).to(model.dtype)
-            if "input_features" not in inputs or "feature_attention_mask" not in inputs:
-                raise RuntimeError("Processor did not produce audio features and their mask.")
-            audio_token_index = model.config.thinker_config.audio_token_index
-            if not (inputs.input_ids == audio_token_index).any().item():
-                raise RuntimeError("Chat template did not insert audio tokens.")
             print(f"[{index}/{len(pending)}] {task['question_id']} {task['style']}", flush=True)
-            with torch.inference_mode():
-                generated = model.generate(**inputs, return_audio=False,
-                                           thinker_max_new_tokens=args.max_new_tokens,
-                                           thinker_do_sample=False)
-            suffix = generated[:, inputs.input_ids.shape[1]:]
-            response = processor.batch_decode(suffix, skip_special_tokens=True,
-                                              clean_up_tokenization_spaces=False)[0].strip()
+            response, output_tokens = generate_text(model, processor, folder/task["audio_path"],
+                                                    text, args.max_new_tokens)
             score = score_fn(response, str(task["answer"]).rsplit("####", 1)[-1].strip())
             row = {**{key: task[key] for key in ("audio_path", "question_id", "voice", "style")},
-                   **recipe, **score, "response": response, "output_tokens": suffix.shape[1],
+                   **recipe, **score, "response": response, "output_tokens": output_tokens,
                    "generation_seconds": time.monotonic()-start}
             with (folder/results_name).open("a") as handle:
                 handle.write(json.dumps(row)+"\n")
