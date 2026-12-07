@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .flipped_budget import RUNS as BUDGET_RUNS, carrier
-from v2.utils import ROOT, digest, lock
+from v2.utils import ROOT, digest, lock, read_rows
 from v2.workflow import main as stage
 
 RUNS = ROOT / "outputs/v2/diffa-flipped-heldout-natural-1024"
@@ -49,6 +49,34 @@ def prepare(task):
         manifest = directory / "plan.jsonl"
         manifest.write_text("".join(json.dumps(row) + "\n" for row in rows))
         stage(task, ["audio", "--run", str(run), "--manifest", str(manifest)])
+
+
+def scored(task, ids):
+    run = RUNS / task
+    path = run / "natural/scores.jsonl"
+    if not path.is_file():
+        return False
+    rows = read_rows(path)
+    expected = {(q, s) for q in ids for s in STYLES}
+    sha = digest(run / "plan.json")
+    return (len(rows) == len(expected) and
+            {(r["record"]["question_id"], r["record"]["style"]) for r in rows} == expected and
+            all(r["plan_sha256"] == sha and r["metrics"] for r in rows))
+
+
+def finish_scored():
+    """Resume or join the existing queue and verify both scored cohorts before returning."""
+    ref = json.loads(REFERENCE.read_text())
+    if all(scored(task, ref[task]["ids"]) for task in SIZES):
+        return
+    with lock(RUNS / "dispatch.lock", wait=True):
+        (RUNS / "paused").unlink(missing_ok=True)
+        start(RUNS / "queue.log")
+    with lock(RUNS / "queue.lock", wait=True):
+        pass
+    missing = [task for task in SIZES if not scored(task, ref[task]["ids"])]
+    if missing:
+        raise RuntimeError(f"Incomplete 1k scores for {missing}. See {RUNS / 'queue.log'}")
 
 
 def pause():

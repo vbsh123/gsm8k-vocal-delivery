@@ -8,7 +8,8 @@ import diffa_ifeval_first_1024 as prefix
 from run_queues import flipped_heldout as heldout
 from run_queues import if_overnight as standard
 from run_queues.diffa_global_priority import global_priority
-from v2.utils import ROOT, digest, lock, read_rows
+from run_queues.flipped_heldout import scored
+from v2.utils import ROOT, lock
 
 OUT = ROOT / "outputs/diffa-ifeval-prefix-then-1k"
 
@@ -18,19 +19,6 @@ def finish_prefix():
     # The supervisor owns both the prefix worker lock and the steering priority gate.
     prefix.run(priority=nullcontext)
     prefix.summary()
-
-
-def scored(task, ids):
-    run = heldout.RUNS / task
-    path = run / "natural/scores.jsonl"
-    if not path.is_file():
-        return False
-    rows = read_rows(path)
-    expected = {(q, s) for q in ids for s in heldout.STYLES}
-    sha = digest(run / "plan.json")
-    return (len(rows) == len(expected) and
-            {(r["record"]["question_id"], r["record"]["style"]) for r in rows} == expected and
-            all(r["plan_sha256"] == sha and r["metrics"] for r in rows))
 
 
 def run():

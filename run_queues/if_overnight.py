@@ -116,7 +116,7 @@ def prepare(model, task):
         stage(task, ["split", "--run", str(run)])
 
 
-def score_direction(task, emotion, group="answer", *, snapshot=None):
+def score_direction(task, emotion, group="answer", *, strength=1.0, snapshot=None):
     from v2.scoring import paired, paired_mean
 
     run = RUNS["diffa"] / task
@@ -127,7 +127,7 @@ def score_direction(task, emotion, group="answer", *, snapshot=None):
         for r in plan["records"]
         if r["style"] == "neutral" and r["question_id"] in test_ids
     ]
-    arm = run / "steered" / f"{emotion}-L31-{group}-all-x1"
+    arm = run / "steered" / f"{emotion}-L31-{group}-all-x{strength:g}"
     meta = reference()["tasks"][task]
     files = snapshot if snapshot is not None else [arm / "answers" / (row_id(r) + ".json") for r in records]
     answers = load_answers(files, records, digest(run / "plan.json"))
@@ -222,7 +222,7 @@ def benchmark(python, task, action, run, *args):
     )
 
 
-def summary(model, group="answer"):
+def summary(model, group="answer", strength=1.0):
     for task in TASKS:
         run = RUNS[model] / task
         if model == "kimi":
@@ -242,7 +242,7 @@ def summary(model, group="answer"):
         split = read(run / "split.json")
         for e in EMOTIONS:
             vector = run / "vectors" / f"{e}-L31-{group}"
-            arm = run / "steered" / (vector.name + "-all-x1")
+            arm = run / "steered" / f"{vector.name}-all-x{strength:g}"
             files = sorted((arm / "answers").glob("*.json"))
             count = len(files)
             print(
@@ -253,7 +253,7 @@ def summary(model, group="answer"):
                 rows = read(arm / "paired-summary.json")["results"]
             elif files:
                 print(f"    Live scores on {count} matched answers", flush=True)
-                rows = score_direction(task, e, group, snapshot=files)
+                rows = score_direction(task, e, group, strength=strength, snapshot=files)
             else:
                 continue
             for row in rows:
@@ -263,15 +263,26 @@ def summary(model, group="answer"):
                 )
 
 
-def queue_folder(model, group):
+def queue_folder(model, group, strength=1.0):
     if group == "active":
-        return OUTPUTS / "diffa-flipped-active-steering-2048"
+        base = OUTPUTS / "diffa-flipped-active-steering-2048"
+        return base if strength == 1 else base.with_name(f"{base.name}-x{strength:g}")
     return RUNS[model]
 
 
-def worker(model, group="answer"):
-    base = queue_folder(model, group)
+def worker(model, group="answer", strength=1.0, finish_1k_first=False):
+    base = queue_folder(model, group, strength)
     with lock(base / "worker.lock"):
+        if finish_1k_first:
+            from run_queues import flipped_heldout
+            from diffa_ifeval_terrified_strength import OUT as strength_pilot
+
+            print("Waiting for the current terrified strength pilot.", flush=True)
+            with lock(strength_pilot / "start.lock", wait=True), lock(strength_pilot / "worker.lock", wait=True):
+                pass
+            print("Resuming the flipped 1k natural IFBench and MathIF cohorts.", flush=True)
+            flipped_heldout.finish_scored()
+            print(f"1k scores verified. Starting flipped 2k active-block steering at ×{strength:g}.", flush=True)
         if group == "active":
             pilot = ROOT / "outputs/diffa-ifeval-2048-angry-active"
             print("Waiting for the angry IFEval active-block pilot before continuing.", flush=True)
@@ -328,11 +339,12 @@ def worker(model, group="answer"):
                             "--vector",
                             str(vector),
                             "--strength",
-                            "1",
+                            f"{strength:g}",
                         )
                         subprocess.run(
                             [str(SCORER), "-m", __spec__.name, model, "score", task, e,
-                             *(["--active-block"] if group == "active" else [])],
+                             *(["--active-block"] if group == "active" else []),
+                             *(["--strength", f"{strength:g}"] if strength != 1 else [])],
                             check=True,
                         )
             except Exception:
@@ -343,8 +355,8 @@ def worker(model, group="answer"):
         print("Queue complete.", flush=True)
 
 
-def start(model, group="answer"):
-    base = queue_folder(model, group)
+def start(model, group="answer", strength=1.0, finish_1k_first=False):
+    base = queue_folder(model, group, strength)
     base.mkdir(exist_ok=True, parents=True)
     with (base / "start.lock").open("a") as owner:
         try:
@@ -355,7 +367,9 @@ def start(model, group="answer"):
         with (base / "run.log").open("a") as log:
             child = subprocess.Popen(
                 [sys.executable, "-u", "-m", __spec__.name, model, "run",
-                 *(["--active-block"] if group == "active" else [])],
+                 *(["--active-block"] if group == "active" else []),
+                 *(["--strength", f"{strength:g}"] if strength != 1 else []),
+                 *(["--finish-1k-first"] if finish_1k_first else [])],
                 cwd=ROOT,
                 start_new_session=True,
                 stdin=subprocess.DEVNULL,
@@ -373,8 +387,15 @@ if __name__ == "__main__":
     p.add_argument("task", nargs="?", choices=TASKS)
     p.add_argument("emotion", nargs="?", choices=EMOTIONS)
     p.add_argument("--active-block", action="store_true",
-                   help="Collect DIFFA L31 from the active 32-position block and steer held-out neutral at ×1.")
+                   help="Collect DIFFA L31 from the active 32-position block and steer held-out neutral.")
+    p.add_argument("--strength", type=float, choices=(1.0, 1.5), default=1.0)
+    p.add_argument("--finish-1k-first", action="store_true",
+                   help="Join the IFEval strength pilot, then complete and verify the flipped 1k natural scores before steering.")
     args = p.parse_args()
+    if args.strength != 1 and not args.active_block:
+        p.error("--strength 1.5 requires --active-block")
+    if args.finish_1k_first and (not args.active_block or args.action not in ("start", "run")):
+        p.error("--finish-1k-first requires an active-block start or run")
     if args.active_block and args.model != "diffa":
         p.error("--active-block requires DIFFA")
     group = "active" if args.active_block else "answer"
@@ -384,6 +405,8 @@ if __name__ == "__main__":
     if args.action == "score":
         if args.model != "diffa" or not args.task or not args.emotion:
             p.error("score requires diffa, benchmark and emotion")
-        score_direction(args.task, args.emotion, group)
+        score_direction(args.task, args.emotion, group, strength=args.strength)
+    elif args.action == "summary":
+        summary(args.model, group, args.strength)
     else:
-        {"run": worker, "start": start, "summary": summary}[args.action](args.model, group)
+        {"run": worker, "start": start}[args.action](args.model, group, args.strength, args.finish_1k_first)

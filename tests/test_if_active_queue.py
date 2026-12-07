@@ -49,6 +49,37 @@ class ActiveQueueTests(unittest.TestCase):
                     queue.start("diffa", "active")
                 self.assertEqual(spawn.call_count, 1)
 
+    def test_1k_scores_gate_all_16_active_x1p5_arms(self):
+        from run_queues import flipped_heldout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(queue, "ROOT", root), patch.object(queue, "OUTPUTS", root),
+                patch("diffa_ifeval_terrified_strength.OUT", root / "pilot"),
+                patch.object(flipped_heldout, "finish_scored") as finish,
+                patch.object(queue, "prepare") as prepare, patch.object(queue, "benchmark") as stage,
+                patch.object(queue.subprocess, "run") as score,
+            ):
+                finish.side_effect = RuntimeError("Incomplete 1k")
+                with self.assertRaisesRegex(RuntimeError, "Incomplete 1k"):
+                    queue.worker("diffa", "active", 1.5, True)
+                prepare.assert_not_called()
+                stage.assert_not_called()
+                finish.side_effect = None
+                queue.worker("diffa", "active", 1.5, True)
+                stages = [c.args for c in stage.call_args_list]
+                self.assertEqual(len(stages), 32)
+                for collect, steer in zip(stages[::2], stages[1::2]):
+                    self.assertEqual(collect[-2:], ("--group", "active"))
+                    self.assertEqual(steer[-2:], ("--strength", "1.5"))
+                self.assertEqual(score.call_count, 16)
+                self.assertTrue(all(c.args[0][-2:] == ["--strength", "1.5"] for c in score.call_args_list))
+                self.assertNotEqual(queue.queue_folder("diffa", "active", 1.5), queue.queue_folder("diffa", "active"))
+                with patch.object(queue.subprocess, "Popen") as spawn:
+                    queue.start("diffa", "active", 1.5, True)
+                    self.assertEqual(spawn.call_args.args[0][-4:], ["--active-block", "--strength", "1.5", "--finish-1k-first"])
+
     def test_live_scores_pair_only_saved_prompt_and_preserve_final_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
