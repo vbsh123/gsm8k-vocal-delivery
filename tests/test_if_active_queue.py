@@ -48,3 +48,33 @@ class ActiveQueueTests(unittest.TestCase):
                     fcntl.flock(owner, fcntl.LOCK_EX)
                     queue.start("diffa", "active")
                 self.assertEqual(spawn.call_count, 1)
+
+    def test_live_scores_pair_only_saved_prompt_and_preserve_final_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run = root / "ifeval"
+            records = [dict(question_id=q, order="", style="neutral") for q in ("a", "b")]
+            queue.write_json(run / "plan.json", dict(records=records, bank={}))
+            queue.write_json(run / "split.json", dict(test_ids=["a", "b"]))
+            arm = run / "steered/terrified-L31-active-all-x1"
+            def save(r):
+                path = arm / "answers" / (queue.row_id(r) + ".json")
+                queue.write_json(path, dict(record=r, response="pass", plan_sha256=queue.digest(run / "plan.json"),
+                                            audio_sha256=queue.natural.WAV_HASHES["neutral"]))
+                return path
+            neutral = {queue.row_id(r): {"strict_prompt": r["question_id"] == "a"} for r in records}
+            ref = {"tasks": {"ifeval": dict(neutral=neutral, source_plan_sha256="test")}}
+            with (
+                patch.dict(queue.RUNS, diffa=root),
+                patch.object(queue, "reference", return_value=ref),
+                patch.object(queue, "import_module") as module,
+            ):
+                module.return_value.score.side_effect = lambda cache, bank, rows: [
+                    dict(strict_prompt=True) for _ in rows]
+                result = queue.score_direction("ifeval", "terrified", "active", snapshot=[save(records[1])])
+                self.assertEqual(result[0]["gain_pp"], 100)
+                self.assertFalse((arm / "paired-summary.json").exists())
+                self.assertFalse((arm / "scores.jsonl").exists())
+                save(records[0])
+                queue.score_direction("ifeval", "terrified", "active")
+                self.assertEqual(queue.read(arm / "paired-summary.json")["results"][0]["gain_pp"], 50)

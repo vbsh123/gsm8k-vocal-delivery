@@ -116,7 +116,7 @@ def prepare(model, task):
         stage(task, ["split", "--run", str(run)])
 
 
-def score_direction(task, emotion, group="answer"):
+def score_direction(task, emotion, group="answer", *, snapshot=None):
     from v2.scoring import paired, paired_mean
 
     run = RUNS["diffa"] / task
@@ -129,11 +129,8 @@ def score_direction(task, emotion, group="answer"):
     ]
     arm = run / "steered" / f"{emotion}-L31-{group}-all-x1"
     meta = reference()["tasks"][task]
-    answers = load_answers(
-        [arm / "answers" / (row_id(r) + ".json") for r in records],
-        records,
-        digest(run / "plan.json"),
-    )
+    files = snapshot if snapshot is not None else [arm / "answers" / (row_id(r) + ".json") for r in records]
+    answers = load_answers(files, records, digest(run / "plan.json"))
     module = import_module("v2.benchmarks." + task)
     scores = module.score(
         run / "release",
@@ -141,7 +138,8 @@ def score_direction(task, emotion, group="answer"):
         [dict(a["record"], response=a["response"]) for a in answers],
     )
     groups = defaultdict(list)
-    for r, answer, metrics in zip(records, answers, scores, strict=True):
+    for answer, metrics in zip(answers, scores, strict=True):
+        r = answer["record"]
         if answer["audio_sha256"] != natural.WAV_HASHES["neutral"]:
             raise ValueError("Unexpected steered waveform")
         groups[r["order"]].append((meta["neutral"][row_id(r)], metrics))
@@ -184,6 +182,8 @@ def score_direction(task, emotion, group="answer"):
                     vs_neutral=stats,
                 )
             )
+    if snapshot is not None:
+        return result
     atomic_bytes(
         arm / "scores.jsonl",
         "".join(
@@ -243,17 +243,24 @@ def summary(model, group="answer"):
         for e in EMOTIONS:
             vector = run / "vectors" / f"{e}-L31-{group}"
             arm = run / "steered" / (vector.name + "-all-x1")
-            count = len(list((arm / "answers").glob("*.json")))
+            files = sorted((arm / "answers").glob("*.json"))
+            count = len(files)
             print(
                 f"  {e}: fit {len(list((vector / 'pairs').glob('*.pt')))}/{len(split['collection_ids'])}, "
                 f"answers {count}/{len(split['test_ids']) * (2 if task == 'pbif' else 1)}"
             )
             if (arm / "paired-summary.json").exists():
-                for row in read(arm / "paired-summary.json")["results"]:
-                    print(
-                        f"    {row['order']} {row['metric']}: {100 * row['native']:.1f}% -> "
-                        f"{100 * row['steered']:.1f}% ({row['gain_pp']:+.2f} pp)"
-                    )
+                rows = read(arm / "paired-summary.json")["results"]
+            elif files:
+                print(f"    Live scores on {count} matched answers", flush=True)
+                rows = score_direction(task, e, group, snapshot=files)
+            else:
+                continue
+            for row in rows:
+                print(
+                    f"    {row['order']} {row['metric']}: {100 * row['native']:.1f}% -> "
+                    f"{100 * row['steered']:.1f}% ({row['gain_pp']:+.2f} pp)"
+                )
 
 
 def queue_folder(model, group):
