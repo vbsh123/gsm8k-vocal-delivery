@@ -1,4 +1,4 @@
-"""Compare three strengths of the frozen active-block terrified vector on flipped IFEval."""
+"""Compare strengths of the frozen active-block terrified vector on flipped IFEval."""
 import argparse
 import os
 import random
@@ -12,7 +12,7 @@ from v2.utils import ROOT, digest, freeze, lock, read_rows
 RUN = standard.RUNS["diffa"] / "ifeval"
 OUT = ROOT / "outputs/diffa-ifeval-2k-terrified-strength64"
 VECTOR = RUN / "vectors/terrified-L31-active/direction.pt"
-STRENGTHS = (0.5, 1.0, 1.5)
+STRENGTHS = (0.5, 1.0, 1.5, 2.0)
 
 
 def cohort():
@@ -74,6 +74,11 @@ def report():
             print(f"  ×{strength:g}: {sum(edited)}/{len(ids)} ({100*sum(edited)/len(ids):.1f}%), "
                   f"{wins} rescued / {losses} broken vs neutral "
                   f"({100*(wins-losses)/len(ids):+.2f} pp); vs ×1 {100*vs_one/len(ids):+.2f} pp")
+        switches = list(zip(passes[1.5], passes[2.0]))
+        gained = sum(new and not old for old, new in switches)
+        lost = sum(old and not new for old, new in switches)
+        print(f"  ×2 vs ×1.5: {gained} gained / {lost} lost "
+              f"({100*(gained-lost)/len(switches):+.2f} pp)")
 
 
 def run():
@@ -81,7 +86,7 @@ def run():
     with lock(OUT / "worker.lock"), lock(RUN / ".lock", wait=True):
         freeze(OUT / "cohort.json", dict(plan_sha256=digest(RUN / "plan.json"),
                vector_sha256=digest(VECTOR), ids=[r["question_id"] for r in records]))
-        for strength in (1.0, 0.5, 1.5):
+        for strength in STRENGTHS:
             print(f"Running ×{strength:g} on the same 64 prompts.", flush=True)
             generate(RUN, dict(plan, records=records), vector=VECTOR, strength=strength)
     report()
