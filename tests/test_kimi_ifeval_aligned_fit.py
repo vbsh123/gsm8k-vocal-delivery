@@ -55,9 +55,9 @@ class AlignedTests(unittest.TestCase):
             self.assertEqual(a["snapshots"][0,pos][-1].item(), previous)
         self.assertEqual(m.budget, 5)
         self.assertFalse(m.layers[0]._forward_hooks)
-        with patch.object(pilot, "LAYERS", (0,)), patch.object(pilot, "checked_input", side_effect=lambda s,r:r["inputs"]):
+        with patch.object(pilot, "checked_input", side_effect=lambda s,r:r["inputs"]):
             pair = pilot.fit_one(m, Sampler, None, {("q",s):dict(inputs=(s,""),response=m.generate(s,"")["response"])
-                                                    for s in ("neutral","angry")}, "q")
+                                                    for s in ("neutral","angry")}, "q", layers=(0,))
         self.assertEqual(pair["aligned"][0,-1].item(), 0)
         self.assertNotEqual(pair["whole"][0,-1].item(), 0)
 
@@ -71,6 +71,15 @@ class AlignedTests(unittest.TestCase):
         self.assertFalse(m.layers[0]._forward_hooks)
         with pilot.edit(m, 0, v, 0):
             self.assertEqual(m.generate("angry", "")["response"], "[3]")
+
+    def test_all_layer_candidates_and_selection(self):
+        arms = pilot.development_arms(pilot.ALL_LAYERS)
+        self.assertEqual(arms[0], pilot.ZERO)
+        self.assertEqual(len(arms), 57)
+        self.assertEqual({(l, s) for _, l, s in arms[1:]},
+                         {(l, s) for l in range(28) for s in (-1, 1)})
+        results = {pilot.arm_name(a): {"strict_prompt": {"steered_correct": int(a[1] == 9)}} for a in arms}
+        self.assertEqual(pilot.select(results, arms), ("aligned", 9, 1))
 
     def test_cohort_selection_and_scored_pairs(self):
         groups = pilot.partition(pilot.read(pilot.SPLIT))

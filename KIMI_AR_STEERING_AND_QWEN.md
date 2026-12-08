@@ -50,6 +50,10 @@ When ready to give this experiment the GPU, run the command below. It takes the 
 nohup /venv/kimi-audio/bin/python -u kimi_ifeval_aligned_fit.py run > outputs/kimi-aligned-fit.log 2>&1 </dev/null &
 ```
 
+### All 28 answer layers
+
+Pass `--all-layers` to `prepare`, `run`, and `summary` to use a separate output directory. Each fitting forward captures all 28 layers. Development tests one layer and sign at a time on the same 64 prompts, for 3,584 active generations plus 64 zero-strength and 128 comparator answers. The winning layer and sign are frozen before the 254-question evaluation. Ties favor the lowest layer, then +1. The three-layer fitting files lack activations for the other 25 layers, so this mode refits the 190 questions. Rerunning the all-layer command resumes its own saved pairs and answers. The optional `fit --all-layers` action stops after saving the vectors.
+
 ## Qwen backup
 
 Use the repo's pinned Qwen2.5-Omni-7B as a third-model replication. Keep Kimi in the paper regardless of the Qwen ranking. Draw 200 question IDs with seed 42 from the sorted, archived 508-question spoken IFEval bank before using any outcomes. Use those same IDs in both placements and every style. Each placement has 200 neutral, angry, happy, sad and terrified responses, for 2,000 total. Use 1,024 new tokens, greedy text generation and audio before text in both placements. Spoken uses the archived question WAV and the standard written instruction. Flipped uses the written IFEval prompt and one verified default-rate carrier per style. Scores use the existing official IFEval evaluator. For direct model comparisons, restrict Kimi's 1k scores to these same IDs and match the input protocol. [Qwen model card](https://huggingface.co/Qwen/Qwen2.5-Omni-7B)

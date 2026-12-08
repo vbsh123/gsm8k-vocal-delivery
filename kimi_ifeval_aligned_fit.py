@@ -19,6 +19,7 @@ SOURCE = ROOT / "outputs/v2/kimi-spoken-2048/ifeval"
 OUT = ROOT / "outputs/kimi-spoken-ifeval-aligned-fit-2048"
 SPLIT = ROOT / "configs/ifeval-spoken508-split.json"
 LAYERS = (14, 21, 27)
+ALL_LAYERS = tuple(range(28))
 POSITIONS = (0, 1, 4, 8, 16)  # count of answer tokens already consumed
 STRENGTHS = (1, -1)
 
@@ -36,7 +37,7 @@ def partition(split):
     return dict(fit=[q for q in pool if q not in dev], dev=sorted(dev), test=test)
 
 
-def prepare(source, out):
+def prepare(source, out, layers=LAYERS):
     plan = read(source / "plan.json")
     if (plan["model"], plan["placement"], plan["benchmark"], plan["budget"]) != (
         "kimi", "spoken", "ifeval", 2048
@@ -59,7 +60,7 @@ def prepare(source, out):
         controls[key] = row
     if set(controls) != {(q, s) for q in ids for s in ("neutral", "angry")}:
         raise ValueError("Incomplete natural neutral/angry controls")
-    freeze(out / "protocol.json", dict(version=1, splits=splits, layers=list(LAYERS),
+    freeze(out / "protocol.json", dict(version=1, splits=splits, layers=list(layers),
            prefix_lengths=list(POSITIONS), strengths=list(STRENGTHS), source_plan=sha,
            natural_scores=digest(source / "natural/scores.jsonl"), model=read(source / "model.json")))
     return splits, controls
@@ -120,36 +121,36 @@ def trace(model, sampler, inputs, *, forced=None, short=False, layers=(), margin
                 means={l: h / len(emitted) for l, h in sums.items()}, margins=margins)
 
 
-def fit_one(model, sampler, source, controls, q):
+def fit_one(model, sampler, source, controls, q, layers=LAYERS):
     import torch
     natural = {}
     for style in ("neutral", "angry"):
         row = controls[q, style]
-        natural[style] = trace(model, sampler, checked_input(source, row), layers=LAYERS)
+        natural[style] = trace(model, sampler, checked_input(source, row), layers=layers)
         if natural[style]["answer"] != row["response"]:
             raise ValueError(f"Native replay differs on fitting prompt {q}/{style}")
     neutral, angry = natural["neutral"], natural["angry"]
     replay = trace(model, sampler, checked_input(source, controls[q, "angry"]),
-                   forced=neutral["ids"], layers=LAYERS)
+                   forced=neutral["ids"], layers=layers)
     positions = [i for i in POSITIONS if i < len(neutral["ids"])]
     aligned = torch.stack([torch.stack([replay["snapshots"][l, i] - neutral["snapshots"][l, i]
-                           for i in positions]).mean(0) for l in LAYERS])
-    whole = torch.stack([angry["means"][l] - neutral["means"][l] for l in LAYERS])
+                           for i in positions]).mean(0) for l in layers])
+    whole = torch.stack([angry["means"][l] - neutral["means"][l] for l in layers])
     return dict(q=q, aligned=aligned.cpu(), whole=whole.cpu(), positions=positions)
 
 
-def fit(model, sampler, source, out, controls, ids):
+def fit(model, sampler, source, out, controls, ids, layers=LAYERS):
     import torch
     totals = {}
     for i, q in enumerate(ids, 1):
         path = out / "pairs" / f"{q}.pt"
         if not path.exists():
-            save_tensor(path, fit_one(model, sampler, source, controls, q))
+            save_tensor(path, fit_one(model, sampler, source, controls, q, layers))
             print(f"fit {i}/{len(ids)} {q}", flush=True)
         pair = torch.load(path, map_location="cpu", weights_only=True)
         for name in ("aligned", "whole"):
             h = pair[name].double()
-            if pair["q"] != q or h.shape != (len(LAYERS), 3584) or not h.isfinite().all():
+            if pair["q"] != q or h.shape != (len(layers), 3584) or not h.isfinite().all():
                 raise ValueError(f"Incompatible fit pair {path}")
             totals[name] = totals.get(name, 0) + h
     vectors = {name: (value / len(ids)).float() for name, value in totals.items()}
@@ -197,7 +198,7 @@ def arm_name(arm):
     return f"{method}-L{layer}-x{strength}"
 
 
-def sweep(model, sampler, source, out, controls, ids, split, arms, vectors):
+def sweep(model, sampler, source, out, controls, ids, split, arms, vectors, layers=LAYERS):
     for q in ids:
         base = controls[q, "neutral"]
         inputs = checked_input(source, base)
@@ -212,7 +213,7 @@ def sweep(model, sampler, source, out, controls, ids, split, arms, vectors):
             target = out / split / arm_name(arm) / f"{q}.json"
             if target.exists():
                 continue
-            vector = vectors[method][LAYERS.index(layer)]
+            vector = vectors[method][layers.index(layer)]
             with edit(model, layer, vector, strength):
                 response = model.generate(*inputs)["response"]
             if strength == 0 and response != base["response"]:
@@ -253,13 +254,19 @@ def score(out, source, split, ids, controls, arms):
 
 
 ZERO = ("aligned", LAYERS[0], 0)
-DEV = [ZERO, *(("aligned", l, s) for l in LAYERS for s in STRENGTHS)]
 
 
-def select(results):
+def development_arms(layers):
+    return [ZERO, *(("aligned", layer, strength) for layer in layers for strength in STRENGTHS)]
+
+
+DEV = development_arms(LAYERS)
+
+
+def select(results, arms=DEV):
     # Ties follow the frozen layer/strength order. Retain the strongest active
     # candidate for the test comparison even if development favored zero.
-    return max(DEV[1:], key=lambda arm: results[arm_name(arm)]["strict_prompt"]["steered_correct"])
+    return max(arms[1:], key=lambda arm: results[arm_name(arm)]["strict_prompt"]["steered_correct"])
 
 
 def comparators(winner):
@@ -267,7 +274,7 @@ def comparators(winner):
     return [(method, layer, strength) for method in ("whole", "random")]
 
 
-def run(source, out, splits, controls):
+def run(source, out, splits, controls, layers=LAYERS, fit_only=False):
     import torch
     with gpu(), torch.inference_mode():
         model = Kimi(2048)
@@ -275,13 +282,18 @@ def run(source, out, splits, controls):
 
         if model.settings != read(source / "model.json"):
             raise ValueError("Decoder settings differ from the archived natural controls")
-        vectors = fit(model, KimiASampler, source, out, controls, splits["fit"])
+        vectors = fit(model, KimiASampler, source, out, controls, splits["fit"], layers)
+        if fit_only:
+            return
+        dev = development_arms(layers)
+
         def generate(split, arms):
-            sweep(model, KimiASampler, source, out, controls, splits[split], split, arms, vectors)
+            sweep(model, KimiASampler, source, out, controls, splits[split], split, arms, vectors, layers)
         def official(stage):
             subprocess.run([str(ROOT/".venv-diffa/bin/python"), __file__, stage,
-                            "--source", str(source), "--out", str(out)], check=True)
-        generate("dev", DEV)
+                            "--source", str(source), "--out", str(out),
+                            *(["--all-layers"] if layers == ALL_LAYERS else [])], check=True)
+        generate("dev", dev)
         official("select")
         winner = tuple(read(out / "winner.json")["arm"])
         generate("dev", comparators(winner))
@@ -290,8 +302,8 @@ def run(source, out, splits, controls):
         official("score-test")
 
 
-def summary(out):
-    for split, expected in (("pairs", 190), ("dev", 64 * (len(DEV) + 2)), ("test", 254 * 4)):
+def summary(out, layers=LAYERS):
+    for split, expected in (("pairs", 190), ("dev", 64 * (len(development_arms(layers)) + 2)), ("test", 254 * 4)):
         path = out / split
         pattern = "*.pt" if split == "pairs" else "*/*.json"
         print(f"{split}: {sum(1 for _ in path.glob(pattern))}/{expected} saved")
@@ -310,33 +322,37 @@ def summary(out):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("prepare", "run", "summary", "select", "score-dev", "score-test"))
+    p.add_argument("action", choices=("prepare", "fit", "run", "summary", "select", "score-dev", "score-test"))
     p.add_argument("--source", type=Path, default=SOURCE)
-    p.add_argument("--out", type=Path, default=OUT)
+    p.add_argument("--all-layers", action="store_true", help="Fit and screen each answer layer L0–L27 independently.")
+    p.add_argument("--out", type=Path)
     args = p.parse_args()
-    source, out = args.source.resolve(), args.out.resolve()
+    layers = ALL_LAYERS if args.all_layers else LAYERS
+    dev = development_arms(layers)
+    default_out = OUT.with_name(OUT.name + "-all-layers") if args.all_layers else OUT
+    source, out = args.source.resolve(), (args.out or default_out).resolve()
     if args.action == "summary":
-        summary(out)
+        summary(out, layers)
         return
-    splits, controls = prepare(source, out)
+    splits, controls = prepare(source, out, layers)
     if args.action == "prepare":
-        print("190 fit / 64 development / 254 held-out prompts; complete 2k natural controls verified.")
-    elif args.action == "run":
+        print(f"{len(layers)} answer layers; 190 fit / 64 development / 254 held-out prompts; complete 2k natural controls verified.")
+    elif args.action in ("run", "fit"):
         if (ROOT.parent / ".hf_home").is_dir():
             os.environ.setdefault("HF_HOME", str(ROOT.parent / ".hf_home"))
         with lock(out / "worker.lock"):
-            run(source, out, splits, controls)
-        summary(out)
+            run(source, out, splits, controls, layers, fit_only=args.action == "fit")
+        summary(out, layers)
     elif args.action == "select":
-        results = score(out, source, "dev", splits["dev"], controls, DEV)
-        best = select(results)
+        results = score(out, source, "dev", splits["dev"], controls, dev)
+        best = select(results, dev)
         freeze(out / "winner.json", dict(arm=list(best), strict_beats_zero=(
             results[arm_name(best)]["strict_prompt"]["steered_correct"] >
             results[arm_name(ZERO)]["strict_prompt"]["steered_correct"])))
     else:
         winner = tuple(read(out / "winner.json")["arm"])
         split = args.action.removeprefix("score-")
-        arms = DEV + comparators(winner) if split == "dev" else [ZERO, winner, *comparators(winner)]
+        arms = dev + comparators(winner) if split == "dev" else [ZERO, winner, *comparators(winner)]
         score(out, source, split, splits[split], controls, arms)
 
 
