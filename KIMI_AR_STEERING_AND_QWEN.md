@@ -29,6 +29,27 @@ Contrastive Activation Addition fits differences in residual activations at comp
 
 The queued Kimi flipped condition places its spoken carrier before the written request. An order effect requires a text-first flipped comparator with identical prompts, WAVs, decode budget and model settings. The legacy 1k carrier wording and rate protocol differ. Comparing those runs directly cannot isolate order.
 
+## Running the matched-prefix experiment
+
+The prepared runner uses the completed spoken 2k IFEval inputs and official natural controls on Phi. The historical 254-question fitting half supplies 190 fitting and 64 outcome-blind development questions (seed 42). The historical test half supplies 254 held-out questions. These IDs are disjoint for this experiment, although earlier 1k experiments examined the historical holdout.
+
+Each fitting question contributes once. Capture neutral and angry whole-answer means during native greedy generation and verify that both decoded texts reproduce their archived answers. Replay angry audio while feeding the exact native neutral text-token IDs. Take angry-minus-neutral residual differences after 0, 1, 4, 8 and 16 consumed answer tokens, up to the last available prediction on short answers. Average those differences within each question and then across questions. EOS is included as a prediction when reached. Only the fitting run forces answer histories. All scored steering responses are freely decoded from neutral audio.
+
+At development, use layers 14, 21 and 27 (zero-based) with strengths +1 and −1. Edit the same five prediction positions used in the fit. Zero-strength generation must match the archived neutral text. Choose the highest strict pass count among the six active arms and record whether it beats zero; a tie favors the earlier listed layer, then +1. At that layer and signed strength, compare the aligned vector, the same-cohort 2k whole-answer vector, and a deterministic random direction matched to the aligned vector's norm. The development diagnostic reads the raw angry-token minus neutral-token logit margin at the first **sampled position** where the recordings favor different tokens under the same neutral prefix. The frozen test compares all three edits and zero, with exact McNemar, paired confidence intervals, rescues, breaks and overlap with natural angry-only passes.
+
+From the repo on Phi, prepare and view progress with the following commands.
+
+```bash
+python3 kimi_ifeval_aligned_fit.py prepare
+python3 kimi_ifeval_aligned_fit.py summary
+```
+
+When ready to give this experiment the GPU, run the command below. It takes the shared GPU lock, resumes saved fitting pairs and generations, invokes the existing IFEval scorer in `.venv-diffa`, and writes a summary. The prepared experiment has no entry in the spoken or flipped queues.
+
+```bash
+nohup /venv/kimi-audio/bin/python -u kimi_ifeval_aligned_fit.py run > outputs/kimi-aligned-fit.log 2>&1 </dev/null &
+```
+
 ## Qwen backup
 
 Use the repo's pinned Qwen2.5-Omni-7B as a third-model replication. Keep Kimi in the paper regardless of the Qwen ranking. Draw 200 question IDs with seed 42 from the sorted, archived 508-question spoken IFEval bank before using any outcomes. Use those same IDs in both placements and every style. Each placement has 200 neutral, angry, happy, sad and terrified responses, for 2,000 total. Use 1,024 new tokens, greedy text generation and audio before text in both placements. Spoken uses the archived question WAV and the standard written instruction. Flipped uses the written IFEval prompt and one verified default-rate carrier per style. Scores use the existing official IFEval evaluator. For direct model comparisons, restrict Kimi's 1k scores to these same IDs and match the input protocol. [Qwen model card](https://huggingface.co/Qwen/Qwen2.5-Omni-7B)
