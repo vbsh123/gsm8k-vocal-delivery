@@ -122,6 +122,14 @@ def trace(model, sampler, inputs, *, forced=None, short=False, layers=(), margin
                 means={l: h / len(emitted) for l, h in sums.items()}, margins=margins)
 
 
+def aligned_difference(neutral, replay, layers):
+    import torch
+    positions = [i for i in POSITIONS if i < len(neutral["ids"])]
+    aligned = torch.stack([torch.stack([replay["snapshots"][l, i] - neutral["snapshots"][l, i]
+                           for i in positions]).mean(0) for l in layers])
+    return aligned, positions
+
+
 def fit_one(model, sampler, source, controls, q, layers=LAYERS):
     import torch
     natural = {}
@@ -133,9 +141,7 @@ def fit_one(model, sampler, source, controls, q, layers=LAYERS):
     neutral, angry = natural["neutral"], natural["angry"]
     replay = trace(model, sampler, checked_input(source, controls[q, "angry"]),
                    forced=neutral["ids"], layers=layers)
-    positions = [i for i in POSITIONS if i < len(neutral["ids"])]
-    aligned = torch.stack([torch.stack([replay["snapshots"][l, i] - neutral["snapshots"][l, i]
-                           for i in positions]).mean(0) for l in layers])
+    aligned, positions = aligned_difference(neutral, replay, layers)
     whole = torch.stack([angry["means"][l] - neutral["means"][l] for l in layers])
     return dict(q=q, aligned=aligned.cpu(), whole=whole.cpu(), positions=positions)
 
