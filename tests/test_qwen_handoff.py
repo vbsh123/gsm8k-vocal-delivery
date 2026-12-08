@@ -1,9 +1,9 @@
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import kimi_ifeval_aligned_fit as aligned
 from run_queues import qwen_after_kimi as queue
@@ -50,3 +50,29 @@ class HandoffTests(unittest.TestCase):
             with patch.object(queue.time, "sleep", side_effect=finish) as sleep:
                 queue.wait_for_kimi()
             sleep.assert_called_once()
+
+    def test_release_only_after_scores_and_stop_once_enough(self):
+        events = []
+        available = Mock(free=11 * queue.GIB)
+        def reclaim(repo, needed):
+            events.append(repo)
+            available.free = needed
+        with patch.object(queue, "ROOT", Path("/workspace/gsm8k-vocal-delivery")), \
+                patch.object(queue.subprocess, "run", side_effect=lambda *a, **k: events.append("check")), \
+                patch.object(queue, "wait_for_kimi", side_effect=lambda: events.append("scores")), \
+                patch.object(queue, "gpu", return_value=nullcontext()), \
+                patch.object(queue, "env_ready", return_value=None), \
+                patch.object(queue.shutil, "disk_usage", return_value=available), \
+                patch.object(queue, "reclaim_weights", side_effect=reclaim), \
+                patch.object(queue, "launch", side_effect=lambda *a: events.append(a)):
+            queue.release_then_start(False)
+        self.assertEqual(events, ["check", "scores", "moonshotai/Kimi-Audio-7B-Instruct", ("worker", False)])
+
+    def test_failed_input_check_leaves_weights_and_queue_untouched(self):
+        with patch.object(queue, "ROOT", Path("/workspace/gsm8k-vocal-delivery")), \
+                patch.object(queue.subprocess, "run", side_effect=FileNotFoundError), \
+                patch.object(queue, "reclaim_weights") as reclaim, patch.object(queue, "launch") as launch:
+            with self.assertRaises(FileNotFoundError):
+                queue.release_then_start(False)
+            reclaim.assert_not_called()
+            launch.assert_not_called()

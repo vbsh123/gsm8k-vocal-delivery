@@ -11,7 +11,7 @@ from pathlib import Path
 
 from kimi_ifeval_aligned_fit import OUT as KIMI_OUT
 from qwen_ifeval import OUT, qwen
-from run_queues.kimi_phi_space import GIB, HUB, reclaim_weights
+from run_queues.kimi_phi_space import GIB, HUB, KIMI as KIMI_SNAPSHOTS, reclaim_weights
 from v2.utils import ROOT, gpu, lock
 
 KIMI = KIMI_OUT.with_name(KIMI_OUT.name + "-all-layers")
@@ -101,33 +101,81 @@ def worker(clean):
     pilot(SCORER, "summary")
 
 
+def release_forecast(needed):
+    # Count private, allocated blobs only. Shared, hard-linked, and partial downloads
+    # cannot safely be credited to the handoff.
+    blobs = set()
+    for repo, revision in KIMI_SNAPSHOTS.items():
+        cache = HUB / ("models--" + repo)
+        for link in (cache / "snapshots" / revision).rglob("*"):
+            if link.suffix not in (".safetensors", ".bin", ".pt", ".pth") or not link.is_symlink():
+                continue
+            blob = link.resolve()
+            if blob.parent == cache / "blobs" and blob.is_file() and blob.stat().st_nlink == 1:
+                blobs.add(blob)
+    capacity = sum(p.stat().st_blocks * 512 for p in blobs)
+    free = shutil.disk_usage(ROOT).free
+    print(f"Kimi checkpoint and voice tokenizer: estimated {capacity/GIB:.2f} GiB reclaimable "
+          f"after scoring; {free/GIB:.2f} GiB free now. "
+          f"Projected shortfall: {max(0, needed-free-capacity)/GIB:.2f} GiB.", flush=True)
+
+
+def release_then_start(clean):
+    if ROOT.parent != Path("/workspace"):
+        raise ValueError("Kimi cache handoff expects the Phi workspace")
+    # Validate Qwen's actual inputs before evicting even one checkpoint shard.
+    subprocess.run([SCORER, "-u", "qwen_ifeval.py", "check"], cwd=ROOT, check=True)
+    wait_for_kimi()
+    with gpu():
+        needed = disk_target(HUB, bool(env_ready()))
+        for repo in KIMI_SNAPSHOTS:
+            if shutil.disk_usage(ROOT).free >= needed:
+                break
+            reclaim_weights(repo.replace("--", "/", 1), needed)
+        print_space(needed)
+    # Joins an existing queue, including one started using the previous launcher.
+    launch("worker", clean)
+
+
+def launch(action, clean):
+    OUT.mkdir(parents=True, exist_ok=True)
+    lease_name = "after-kimi.lock" if action == "worker" else "release-kimi.lock"
+    with (OUT / lease_name).open("a") as lease, LOG.open("ab") as log:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"Already queued ({action}). Log: {LOG}", flush=True)
+            return
+        process = subprocess.Popen([sys.executable, "-u", "-m", "run_queues.qwen_after_kimi", action,
+                                    *(["--clean-diffa"] if clean else [])],
+                                   cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                   start_new_session=True, pass_fds=(lease.fileno(),))
+        print(f"Queued {action} PID {process.pid}. Log: {LOG}", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "worker", "space"))
+    parser.add_argument("action", choices=("start", "worker", "space", "release-then-start"))
     parser.add_argument("--clean-diffa", action="store_true", help="Evict verified downloadable DIFFA weights if needed on Phi.")
+    parser.add_argument("--release-kimi", action="store_true", help="After final Kimi scores, reclaim Kimi weights as needed and start or join Qwen.")
     args = parser.parse_args()
     if args.action == "space":
-        print_space(disk_target(HUB, bool(env_ready())))
+        needed = disk_target(HUB, bool(env_ready()))
+        print_space(needed)
+        release_forecast(needed)
         paths = [HUB / ("models--" + model.replace("/", "--")) for model in DIFFA_MODELS]
         for path in paths:
             if path.exists():
                 subprocess.run(["du", "-sh", path], check=True)
-        return
-    if args.action == "worker":
+    elif args.action == "worker":
         worker(args.clean_diffa)
-        return
-    OUT.mkdir(parents=True, exist_ok=True)
-    with (OUT / "after-kimi.lock").open("a") as lease, LOG.open("ab") as log:
-        try:
-            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print(f"Already queued. Log: {LOG}")
-            return
-        process = subprocess.Popen([sys.executable, "-u", "-m", "run_queues.qwen_after_kimi", "worker",
-                                    *(["--clean-diffa"] if args.clean_diffa else [])],
-                                   cwd=ROOT, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                   start_new_session=True, pass_fds=(lease.fileno(),))
-        print(f"Queued PID {process.pid}. Log: {LOG}")
+    elif args.action == "release-then-start":
+        release_then_start(args.clean_diffa)
+    elif args.release_kimi:
+        release_forecast(disk_target(HUB, bool(env_ready())))
+        launch("release-then-start", args.clean_diffa)
+    else:
+        launch("worker", args.clean_diffa)
 
 
 if __name__ == "__main__":
