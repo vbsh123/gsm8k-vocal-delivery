@@ -388,12 +388,12 @@ if __name__ == "__main__":
     p.add_argument("emotion", nargs="?", choices=EMOTIONS)
     p.add_argument("--active-block", action="store_true",
                    help="Collect DIFFA L31 from the active 32-position block and steer held-out neutral.")
-    p.add_argument("--strength", type=float, choices=(1.0, 1.5), default=1.0)
+    p.add_argument("--strength", type=float, choices=(1.0, 1.5, 2.0), default=1.0)
     p.add_argument("--finish-1k-first", action="store_true",
                    help="Join the IFEval strength pilot, then complete and verify the flipped 1k natural scores before steering.")
     args = p.parse_args()
     if args.strength != 1 and not args.active_block:
-        p.error("--strength 1.5 requires --active-block")
+        p.error("Strengths other than 1 require --active-block")
     if args.finish_1k_first and (not args.active_block or args.action not in ("start", "run")):
         p.error("--finish-1k-first requires an active-block start or run")
     if args.active_block and args.model != "diffa":
