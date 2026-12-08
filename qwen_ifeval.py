@@ -64,7 +64,8 @@ def verified_audio(run, plan, spoken_audio):
         else:
             path = run / "audio" / (key + ".wav")
             if not path.exists():
-                candidates = [flipped_budget.RUNS / t / "audio" / path.name for t in flipped_budget.BANKS]
+                candidates = [ROOT / "outputs/v2/kimi-audio-first-flipped-2048/ifeval/audio" / path.name]
+                candidates.extend(flipped_budget.RUNS / t / "audio" / path.name for t in flipped_budget.BANKS)
                 candidates.append(ROOT / "outputs/diffa-terrified-spoken-to-flipped/carriers" /
                                   (request["style"] + ".wav"))
                 atomic_bytes(path, flipped_budget.carrier(request["style"], candidates))

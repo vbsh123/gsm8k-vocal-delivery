@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import random
 import subprocess
+import sys
 from unittest.mock import patch
 
 from v2.benchmarks import ifeval
@@ -302,6 +303,55 @@ def run(source, out, splits, controls, layers=LAYERS, fit_only=False):
         official("score-test")
 
 
+def live_scores(source, out, layers):
+    splits, controls = prepare(source, out, layers)
+    bank = read(source / "plan.json")["bank"]
+    winner_file = out / "winner.json"
+    winner = tuple(read(winner_file)["arm"]) if winner_file.exists() else None
+    groups = [("dev", development_arms(layers))]
+    if winner:
+        groups.extend([("dev", comparators(winner)), ("test", [ZERO, winner, *comparators(winner)])])
+    for split, arms in groups:
+        saved = out / f"{split}-scores.json"
+        official = read(saved) if saved.exists() else {}
+        if all(arm_name(a) in official for a in arms):
+            continue
+        names = [arm_name(a) for a in arms]
+        folders = [out / split / name for name in names]
+        ids = [q for q in splits[split] if all((folder / f"{q}.json").is_file() for folder in folders)]
+        if not ids:
+            if any(next(folder.glob("*.json"), None) for folder in folders):
+                print(f"{split}: waiting for the first question with all {len(arms)} comparison answers.")
+            continue
+        # Many arms generate exactly the same text for the same prompt.
+        cached = {(q, c["response"]): c["metrics"] for (q, _), c in controls.items()}
+        rows = {}
+        for name, folder in zip(names, folders):
+            keys = []
+            for q in ids:
+                row = read(folder / f"{q}.json")
+                if row["arm"] != name or row["q"] != q:
+                    raise ValueError(f"Saved answer identity mismatch in {folder}")
+                keys.append((q, row["response"]))
+            rows[name] = keys
+        missing = list(dict.fromkeys(k for keys in rows.values() for k in keys if k not in cached))
+        if missing:
+            scored = ifeval.score(source / "release", bank, [dict(question_id=q, response=t) for q,t in missing])
+            cached.update(zip(missing, scored, strict=True))
+        print(f"Live {split}, {len(ids)}/{len(splits[split])} common questions. Strict / loose prompt passes.")
+        for style in ("neutral", "angry"):
+            metrics = [controls[q,style]["metrics"] for q in ids]
+            print(f"  natural {style}: {sum(m['strict_prompt'] for m in metrics)} / {sum(m['loose_prompt'] for m in metrics)}")
+        print("  arm                      strict / loose     strict rescued / broken vs neutral")
+        for name, keys in rows.items():
+            scores = [cached[k] for k in keys]
+            pairs = [(controls[q,"neutral"]["metrics"]["strict_prompt"], m["strict_prompt"]) for q,m in zip(ids,scores)]
+            wins = sum(e and not n for n,e in pairs)
+            losses = sum(n and not e for n,e in pairs)
+            print(f"  {name:24} {sum(m['strict_prompt'] for m in scores):3} / {sum(m['loose_prompt'] for m in scores):3}"
+                  f"               {wins} / {losses}")
+
+
 def summary(out, layers=LAYERS):
     for split, expected in (("pairs", 190), ("dev", 64 * (len(development_arms(layers)) + 2)), ("test", 254 * 4)):
         path = out / split
@@ -322,7 +372,7 @@ def summary(out, layers=LAYERS):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("prepare", "fit", "run", "summary", "select", "score-dev", "score-test"))
+    p.add_argument("action", choices=("prepare", "fit", "run", "summary", "live-scores", "select", "score-dev", "score-test"))
     p.add_argument("--source", type=Path, default=SOURCE)
     p.add_argument("--all-layers", action="store_true", help="Fit and screen each answer layer L0–L27 independently.")
     p.add_argument("--out", type=Path)
@@ -333,6 +383,15 @@ def main():
     source, out = args.source.resolve(), (args.out or default_out).resolve()
     if args.action == "summary":
         summary(out, layers)
+        if (out / "dev").is_dir() and not (out / "test-scores.json").exists():
+            scorer = ROOT / ".venv-diffa/bin/python"
+            sys.stdout.flush()
+            subprocess.run([str(scorer) if scorer.is_file() else sys.executable, __file__, "live-scores",
+                            "--source", str(source), "--out", str(out),
+                            *(["--all-layers"] if args.all_layers else [])], check=True)
+        return
+    if args.action == "live-scores":
+        live_scores(source, out, layers)
         return
     splits, controls = prepare(source, out, layers)
     if args.action == "prepare":
