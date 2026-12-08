@@ -37,6 +37,33 @@ class ActiveQueueTests(unittest.TestCase):
                 self.assertEqual(steer[1:], (task, "steer", run, "--vector", str(vector), "--strength", "1"))
                 self.assertEqual(score.call_args_list[i].args[0][-4:], ["score", task, emotion, "--active-block"])
 
+    def test_x2_waits_for_existing_ifeval_jobs_before_prepare(self):
+        from contextlib import contextmanager
+
+        acquired = []
+
+        @contextmanager
+        def record_lock(path, wait=False):
+            acquired.append((path, wait))
+            yield
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with (
+                patch.object(queue, "ROOT", root), patch.object(queue, "OUTPUTS", root),
+                patch.dict(queue.RUNS, diffa=root), patch.object(queue, "lock", record_lock),
+                patch("diffa_ifeval_terrified_strength.OUT", root / "strength"),
+                patch("diffa_ifeval_cross_budget.OUT", root / "frozen"),
+                patch.object(queue, "prepare", side_effect=lambda *args: acquired.append("prepare")),
+                patch.object(queue, "benchmark"), patch.object(queue.subprocess, "run"),
+            ):
+                queue.worker("diffa", "active", 2)
+            waits = [entry for entry in acquired[:acquired.index("prepare")] if entry[1]]
+            self.assertEqual(waits[:5], [(root / p, True) for p in (
+                "strength/start.lock", "strength/worker.lock", "frozen/start.lock",
+                "frozen/worker.lock", "ifeval/.lock",
+            )])
+
     def test_active_start_has_separate_lock_and_forwards_option(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(queue, "OUTPUTS", Path(tmp)):
             base = queue.queue_folder("diffa", "active")

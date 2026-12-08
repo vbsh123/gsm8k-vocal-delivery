@@ -273,6 +273,18 @@ def queue_folder(model, group, strength=1.0):
 def worker(model, group="answer", strength=1.0, finish_1k_first=False):
     base = queue_folder(model, group, strength)
     with lock(base / "worker.lock"):
+        if group == "active" and strength == 2:
+            from diffa_ifeval_cross_budget import OUT as frozen
+            from diffa_ifeval_terrified_strength import OUT as strength_pilot
+
+            for label, folder in (("terrified ×2 run", strength_pilot), ("frozen-vector check", frozen)):
+                print(f"Waiting for any queued {label}.", flush=True)
+                with lock(folder / "start.lock", wait=True), lock(folder / "worker.lock", wait=True):
+                    pass
+            # A manually launched evaluation can hold the dataset lock alone.
+            print("Waiting for the IFEval run lock before preparing the sweep.", flush=True)
+            with lock(RUNS[model] / "ifeval/.lock", wait=True):
+                pass
         if finish_1k_first:
             from run_queues import flipped_heldout
             from diffa_ifeval_terrified_strength import OUT as strength_pilot
