@@ -24,21 +24,22 @@ VECTOR = RUN / "vectors/angry-L31-active/direction.pt"
 ARM = RUN / "steered/angry-L31-active-all-x1"
 
 
-def stop_session(folder, args):
+def stop_session(folder, args, *, optional_suffix=()):
     """Only signal the matching detached launcher holding this job's start.lock."""
     path = folder / "start.lock"
     deadline = time.monotonic() + 15
     while True:
         try:
             with lock(path):
-                return
+                return False
         except BlockingIOError:
             pass
         for proc in Path("/proc").glob("[0-9]*"):
             pid = int(proc.name)
             try:
                 argv = (proc / "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
-                if argv[1:] != [os.fsencode(a) for a in args] or (proc / "cwd").resolve() != ROOT:
+                expected = [os.fsencode(a) for a in args]
+                if argv[1:] not in (expected, expected + list(map(os.fsencode, optional_suffix))) or (proc / "cwd").resolve() != ROOT:
                     continue
                 if os.getsid(pid) != pid or os.getpgid(pid) != pid:
                     continue
@@ -47,7 +48,7 @@ def stop_session(folder, args):
                 os.killpg(pid, signal.SIGTERM)
                 print(f"Stopped {folder.name} session {pid}.", flush=True)
                 with lock(path, wait=True):
-                    return
+                    return True
             except (FileNotFoundError, ProcessLookupError, PermissionError):
                 continue
         if time.monotonic() >= deadline:
