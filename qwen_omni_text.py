@@ -27,10 +27,9 @@ def load_model():
     return model, processor
 
 
-def generate_text(model, processor, path, rendered_prompt, budget):
+def prepare_inputs(model, processor, path, rendered_prompt):
     import librosa
     import soundfile as sf
-    import torch
 
     audio, rate = sf.read(path, dtype="float32")
     if audio.ndim == 2:
@@ -50,6 +49,12 @@ def generate_text(model, processor, path, rendered_prompt, budget):
     inputs = inputs.to(model.device).to(model.dtype)
     if not (inputs.input_ids == model.config.thinker_config.audio_token_index).any().item():
         raise ValueError("Audio token missing from Qwen input")
+    return inputs
+
+
+def generate_prepared(model, processor, inputs, budget):
+    import torch
+
     with torch.inference_mode():
         ids = model.generate(**inputs, return_audio=False, thinker_max_new_tokens=budget,
                              thinker_do_sample=False)
@@ -57,3 +62,8 @@ def generate_text(model, processor, path, rendered_prompt, budget):
     text = processor.batch_decode(suffix, skip_special_tokens=True,
                                   clean_up_tokenization_spaces=False)[0].strip()
     return text, suffix.shape[1]
+
+
+def generate_text(model, processor, path, rendered_prompt, budget):
+    inputs = prepare_inputs(model, processor, path, rendered_prompt)
+    return generate_prepared(model, processor, inputs, budget)
