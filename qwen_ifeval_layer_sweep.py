@@ -168,7 +168,16 @@ def run():
     import torch
     plan, clips, controls = prepare()
     receipt = digest(OUT / "protocol.json")
+    if all((OUT / "answers" / f"{group}-L{layer:02}" / f"{q}.json").is_file()
+           for q in plan["test"] for group in GROUPS for layer in LAYERS):
+        return
     with gpu(), torch.inference_mode():
+        if ROOT.parent == Path("/workspace"):
+            from run_queues.qwen_after_kimi import HUB, disk_target, release_kimi_weights
+            from run_queues.kimi_phi_space import wait_for_space
+            needed = disk_target(HUB, True)
+            release_kimi_weights(needed)
+            wait_for_space(ROOT, needed)
         model, processor = qwen.load_model()
         layers = model.thinker.model.layers
         if len(layers) != len(LAYERS):
@@ -239,6 +248,9 @@ def summary():
         print(f"{arm:11} {len(keys):3}   {counts[0]:3} -> {counts[1]:3}              {rescues:3} / {breaks:<3} "
               f"    {100*(rescues-breaks)/len(keys):+6.2f}       {counts[2]:3} -> {counts[3]:3}")
 
+    if len(files) == len(plan["test"]) * len(GROUPS) * len(LAYERS):
+        write_json(OUT / "scored.json", dict(protocol=receipt, answers=len(files)))
+
 
 def queue():
     OUT.mkdir(parents=True, exist_ok=True)
@@ -265,7 +277,8 @@ def main():
         with lock(natural.OUT / "after-kimi.lock", wait=True):
             pass
         if (ROOT.parent / ".hf_home").is_dir():
-            os.environ.update(HF_HOME=str(ROOT.parent / ".hf_home"), HF_HUB_CACHE=str(ROOT.parent / ".hf_home/hub"))
+            os.environ.update(HF_HOME=str(ROOT.parent / ".hf_home"), HF_HUB_CACHE=str(ROOT.parent / ".hf_home/hub"),
+                              HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0")
         subprocess.run(["conda", "run", "--no-capture-output", "-n", "qwen-omni", "python", "-u", __file__, "run"], check=True)
         subprocess.run([SCORER, "-u", __file__, "summary"], check=True)
     elif action == "run":

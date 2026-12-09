@@ -68,13 +68,17 @@ def wait_for_kimi():
 
 
 def worker(clean):
-    os.environ.update(HF_HOME=str(HUB.parent), HF_HUB_CACHE=str(HUB), HF_HUB_DISABLE_XET="1")
+    os.environ.update(HF_HOME=str(HUB.parent), HF_HUB_CACHE=str(HUB), HF_HUB_DISABLE_XET="1",
+                      HF_HUB_OFFLINE="0", TRANSFORMERS_OFFLINE="0")
     def pilot(python, action):
         subprocess.run([python, "-u", "qwen_ifeval.py", action], cwd=ROOT, check=True)
     pilot(SCORER, "check")
     wait_for_kimi()
     python = env_ready()
     needed = disk_target(HUB, bool(python))
+    if ROOT.parent == Path("/workspace") and shutil.disk_usage(ROOT).free < needed:
+        with gpu():
+            release_kimi_weights(needed)
     if clean and print_space(needed) < needed:
         if ROOT.parent != Path("/workspace"):
             raise ValueError("Phi cleanup expects /workspace/gsm8k-vocal-delivery")
@@ -120,6 +124,13 @@ def release_forecast(needed):
           f"Projected shortfall: {max(0, needed-free-capacity)/GIB:.2f} GiB.", flush=True)
 
 
+def release_kimi_weights(needed):
+    for repo in KIMI_SNAPSHOTS:
+        if shutil.disk_usage(ROOT).free >= needed:
+            break
+        reclaim_weights(repo.replace("--", "/", 1), needed)
+
+
 def release_then_start(clean):
     if ROOT.parent != Path("/workspace"):
         raise ValueError("Kimi cache handoff expects the Phi workspace")
@@ -128,10 +139,7 @@ def release_then_start(clean):
     wait_for_kimi()
     with gpu():
         needed = disk_target(HUB, bool(env_ready()))
-        for repo in KIMI_SNAPSHOTS:
-            if shutil.disk_usage(ROOT).free >= needed:
-                break
-            reclaim_weights(repo.replace("--", "/", 1), needed)
+        release_kimi_weights(needed)
         print_space(needed)
     # Joins an existing queue, including one started using the previous launcher.
     launch("worker", clean)

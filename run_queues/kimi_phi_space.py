@@ -129,7 +129,7 @@ def space_needed(cache, installed):
     return (22.43 + (0 if installed else 13)) * GIB - cached + ANSWER_HEADROOM
 
 
-def reclaim_weights(repo, required):
+def reclaim_weights(repo, required, *, revision=None):
     """Remove only locally verified, publicly available weight blobs from named models."""
     folder = HUB / ("models--" + repo.replace("/", "--"))
     snapshots = folder / "snapshots"
@@ -137,6 +137,8 @@ def reclaim_weights(repo, required):
         return
     for snapshot in sorted(snapshots.iterdir()):
         rev = snapshot.name
+        if revision is not None and rev != revision:
+            continue
         if len(rev) != 40 or any(c not in "0123456789abcdef" for c in rev):
             continue
         url = f"https://huggingface.co/api/models/{repo}/revision/{rev}?blobs=true"
@@ -145,7 +147,7 @@ def reclaim_weights(repo, required):
         if info["sha"] != rev:
             raise ValueError(f"Unexpected upstream revision for {repo}")
         for item in info["siblings"]:
-            if shutil.disk_usage(WORKSPACE).free >= required:
+            if required is not None and shutil.disk_usage(WORKSPACE).free >= required:
                 return
             name = item["rfilename"]
             if not name.endswith((".safetensors", ".bin", ".pt", ".pth")):
