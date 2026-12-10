@@ -7,6 +7,7 @@ import sys
 from contextlib import nullcontext
 from statistics import mean
 
+import kimi_spoken_l12 as full_kimi
 import qwen_ifeval_selected as previous
 from qwen_ifeval_layer_sweep import audio_mask, capture, edit, natural, qwen, read, SCORER
 from run_queues import kimi_x2_after_qwen as kimi
@@ -199,7 +200,11 @@ def summary():
 
 def start():
     OUT.mkdir(parents=True, exist_ok=True)
-    with (OUT / 'start.lock').open('a') as owner, (OUT / 'run.log').open('a') as log:
+    # A worker started before the L12 upgrade can still own the old start lease.
+    # The worker lock serializes both versions. Its next generate subprocess reads
+    # the priority request below even when its parent already has the old code loaded.
+    (OUT / 'kimi-l12-first.requested').touch()
+    with (OUT / 'l12-first-start.lock').open('a') as owner, (OUT / 'run.log').open('a') as log:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -208,7 +213,7 @@ def start():
         child = subprocess.Popen([sys.executable, '-u', __file__, 'run'], cwd=ROOT,
                                  start_new_session=True, pass_fds=(owner.fileno(),),
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-        print(f'Queued Qwen after Kimi, PID {child.pid}. Log: {log.name}')
+        print(f'Queued Kimi 1k screen, Kimi 2k L12, then Qwen 1k L19, PID {child.pid}. Log: {log.name}')
 
 
 def worker():
@@ -220,6 +225,7 @@ def worker():
     with lock(kimi.OUT / 'queue.lock', wait=True):
         # Join an active worker, or resume its missing work if it has exited.
         kimi.worker()
+        full_kimi.run_before_qwen()
         todo = []
         for task in TASKS:
             spec, records, hashes = prepare(task)
@@ -262,6 +268,15 @@ if __name__ == '__main__':
     elif args.action == 'summary':
         summary()
     elif args.task:
+        # An already queued legacy coordinator may enter here after reclaiming
+        # Kimi weights. Restore the normal model handoff before it starts Qwen.
+        if (args.action == 'generate' and (OUT / 'kimi-l12-first.requested').exists()
+                and not all(full_kimi.complete(task) for task in TASKS)):
+            full_kimi.run_before_qwen()
+            with gpu():
+                needed = cache.disk_target(cache.HUB, ready=True)
+                cache.release_kimi_weights(needed)
+                wait_for_space(ROOT, needed)
         {'generate': generate, 'score': score}[args.action](args.task)
     else:
         parser.error('Specify a benchmark')
