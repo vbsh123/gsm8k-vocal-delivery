@@ -98,8 +98,8 @@ def run(source, out):
                 response = model.generate(*base)["response"]
                 checksum = hashlib.sha256(response.encode()).hexdigest()
                 if checksum != controls[q]["neutral"][2]:
-                    raise ValueError(f"Neutral 1k replay differs from archive: {q}")
-                write_json(replay, dict(q=q, sha256=checksum))
+                    print(f"{q}: neutral replay differs from archive; scoring the saved replay as baseline.", flush=True)
+                write_json(replay, dict(q=q, sha256=checksum, response=response))
             for layer in LAYERS:
                 path = out / "answers" / f"L{layer:02}" / f"{q}.json"
                 if path.exists():
@@ -124,10 +124,28 @@ def summary(source, out):
         raise ValueError("Saved pilot differs from the archived cohort")
     target = plan["target"]
     controls = history["dev"]
-    for s in ("neutral", target):
-        print(f"Natural {s}: {sum(controls[q][s][0] for q in common)} strict, "
-              f"{sum(controls[q][s][1] for q in common)} loose passes of {len(common)}.")
     bank = archived(AUDIO_SOURCE)["ifeval"]["bank"]
+    neutral = {}
+    changed = []
+    for q in common:
+        replay = aligned.read(out / "replay" / f"{q}.json")
+        strict, loose, expected = controls[q]["neutral"]
+        if replay["q"] != q:
+            raise ValueError(f"Wrong neutral replay for {q}")
+        if "response" in replay and hashlib.sha256(replay["response"].encode()).hexdigest() != replay["sha256"]:
+            raise ValueError(f"Corrupt neutral replay for {q}")
+        if replay["sha256"] == expected:
+            neutral[q] = dict(strict_prompt=strict, loose_prompt=loose)
+        else:
+            changed.append(dict(question_id=q, response=replay["response"]))
+    if changed:
+        scores = ifeval.score(source / "release", bank, changed)
+        neutral.update((row["question_id"], metrics) for row, metrics in zip(changed, scores, strict=True))
+    print(f"Neutral replay: {sum(m['strict_prompt'] for m in neutral.values())} strict, "
+          f"{sum(m['loose_prompt'] for m in neutral.values())} loose passes of {len(common)}. "
+          f"{len(changed)} replay texts differ from archive.")
+    print(f"Archived natural {target}: {sum(controls[q][target][0] for q in common)} strict, "
+          f"{sum(controls[q][target][1] for q in common)} loose passes of {len(common)}.")
     cache = {}
     print("Layer   Strict   Loose   Strict rescued / broken vs neutral   Strict gain (pp)")
     for layer, paths in files.items():
@@ -140,8 +158,8 @@ def summary(source, out):
             batch = [dict(question_id=q,response=text) for q,text in missing]
             cache.update(zip(missing, ifeval.score(source / "release", bank, batch), strict=True))
         strict = [cache[k]["strict_prompt"] for k in keys]
-        wins = sum(p and not controls[q]["neutral"][0] for q,p in zip(common, strict))
-        lost = sum(not p and controls[q]["neutral"][0] for q,p in zip(common, strict))
+        wins = sum(p and not neutral[q]["strict_prompt"] for q,p in zip(common, strict))
+        lost = sum(not p and neutral[q]["strict_prompt"] for q,p in zip(common, strict))
         print(f"L{layer:02} {sum(strict):9} {sum(cache[k]['loose_prompt'] for k in keys):7} "
               f"{wins:16} / {lost:<10} {(wins-lost)*100/len(common):+8.2f}")
 
