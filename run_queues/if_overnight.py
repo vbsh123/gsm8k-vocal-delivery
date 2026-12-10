@@ -44,13 +44,13 @@ def reference():
         return json.load(f)
 
 
-def prepare(model, task):
+def prepare(model, task, *, destination=None, budget=2048):
     with gzip.open(ROOT / "data/kimi-spoken-if-source.json.gz", "rt") as f:
         bank = json.load(f)[task]["bank"]
     ref = reference()
     if task == "ifeval":
         bank.update(ref["ifeval_extra"])
-    run = RUNS[model] / task
+    run = destination if destination is not None else RUNS[model] / task
     with TemporaryDirectory() as tmp:
         tmp = Path(tmp)
         write_json(tmp / "bank.json", bank)
@@ -67,7 +67,7 @@ def prepare(model, task):
                 "--placement",
                 "flipped",
                 "--budget",
-                "2048",
+                str(budget),
                 "--styles",
                 *STYLES,
                 *(["--kimi-audio-first"] if model == "kimi" else []),
@@ -101,6 +101,7 @@ def prepare(model, task):
         path.write_text("".join(json.dumps(row) + "\n" for row in manifest))
         stage(task, ["audio", "--run", str(run), "--manifest", str(path)])
     for old in (
+        RUNS[model] / task / "release",
         natural.RUNS / task / "release",
         SPOKEN / task / "release",
         ROOT / "outputs/diffa-terrified-spoken-to-flipped" / task / "release",
@@ -112,7 +113,7 @@ def prepare(model, task):
         settings = read(natural.RUNS / "ifeval/model.json")
         if settings["budget"] != 2048:
             raise ValueError("Unexpected natural DIFFA decoder budget")
-        freeze(run / "model.json", settings)
+        freeze(run / "model.json", dict(settings, budget=budget))
         stage(task, ["split", "--run", str(run)])
 
 
@@ -274,6 +275,9 @@ def worker(model, group="answer", strength=1.0, finish_1k_first=False):
     base = queue_folder(model, group, strength)
     with lock(base / "worker.lock"):
         if group == "active" and strength == 2:
+            if (OUTPUTS / "diffa-flipped-1024-followup" / "priority.requested").exists():
+                print("1k strengths and transfers have priority; their launcher will resume this queue.", flush=True)
+                return
             from diffa_ifeval_cross_budget import OUT as frozen
             from diffa_ifeval_terrified_strength import OUT as strength_pilot
 
