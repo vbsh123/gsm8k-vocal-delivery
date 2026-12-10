@@ -107,7 +107,7 @@ def capture(model, processor, inputs, layers):
 
 
 @contextmanager
-def edit(layer, group, vector, mask):
+def edit(layer, group, vector, mask, strength=STRENGTH):
     first = True
     def apply(module, args, outputs):
         nonlocal first
@@ -118,9 +118,9 @@ def edit(layer, group, vector, mask):
             return
         h = hidden.clone()
         if group == "audio":
-            h[mask] += STRENGTH * vector.to(h)
+            h[mask] += strength * vector.to(h)
         elif group == "answer":
-            h[:, -1] += STRENGTH * vector.to(h)
+            h[:, -1] += strength * vector.to(h)
         else:
             raise ValueError(group)
         return (h, *outputs[1:])
