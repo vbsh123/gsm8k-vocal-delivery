@@ -75,7 +75,7 @@ def check_shape(hidden, mask, first):
         raise ValueError(f"Unexpected decoder positions: {hidden.shape[:2]} vs {expected}")
 
 
-def capture(model, processor, inputs, layers):
+def capture(model, processor, inputs, layers, *, budget=natural.BUDGET):
     import torch
     mask = audio_mask(model, inputs)
     counts = [0] * len(layers)
@@ -99,7 +99,7 @@ def capture(model, processor, inputs, layers):
     with ExitStack() as stack:
         for i, layer in enumerate(layers):
             stack.callback(layer.register_forward_hook(hook(i)).remove)
-        text, tokens = qwen.generate_prepared(model, processor, inputs, natural.BUDGET)
+        text, tokens = qwen.generate_prepared(model, processor, inputs, budget)
     if tokens < 1 or any(c != tokens for c in counts):
         raise ValueError("Decoder hook count differs from generated tokens")
     return text, dict(answer=torch.stack([answer[i]/tokens for i in range(len(layers))]).cpu(),
