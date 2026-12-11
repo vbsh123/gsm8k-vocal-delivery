@@ -1,4 +1,4 @@
-"""Full held-out spoken Kimi steering at 2,048 tokens with +2x aligned answer L12."""
+"""Full held-out spoken Kimi steering at 1,024 or 2,048 tokens with +2x aligned answer L12."""
 import argparse
 import subprocess
 from contextlib import nullcontext
@@ -6,6 +6,7 @@ from statistics import mean
 
 import kimi_ifeval_aligned_fit as aligned
 import kimi_ifeval_2k_layers_x2 as pilot
+import kimi_ifeval_1k_layers_x2 as short
 from run_queues import kimi_x2_after_qwen as screens
 from run_queues.kimi_spoken_audio import RUNS
 from v2 import examples
@@ -23,29 +24,50 @@ METRICS = dict(ifeval=('strict_prompt', 'loose_prompt'), ifbench=('strict_prompt
                mathif=('correct', 'hard', 'soft'), pbif=('constraints', 'all_seven'))
 
 
-def prepare(task):
-    source, out = RUNS / task, OUT / task
+def output_root(budget):
+    if budget == 2048:
+        return OUT
+    if budget == 1024:
+        return OUT.with_name('kimi-spoken-1k-answer-l12-plus2')
+    raise ValueError(f'Unsupported Kimi budget: {budget}')
+
+
+def prepare(task, budget=2048):
+    source, out = RUNS / task, output_root(budget) / task
     plan = aligned.read(source / 'plan.json')
     if (plan['benchmark'], plan['model'], plan['placement'], plan['budget']) != (task, 'kimi', 'spoken', 2048) or plan.get('kimi_audio_first'):
         raise ValueError(f'Expected original-order spoken Kimi 2k: {source}')
     sha = digest(source / 'plan.json')
     model = aligned.read(source / 'model.json')
+    if model['decoding']['max_new_tokens'] != 2048:
+        raise ValueError(f'Unexpected source decoding settings: {source}')
+    model['decoding']['max_new_tokens'] = budget
     scores_digest = digest(source / 'natural/scores.jsonl')
     frozen_angry = None
     if task == 'ifeval':
         splits = aligned.partition(aligned.read(aligned.SPLIT))
         fit, test = splits['fit'], splits['test']
-        base = aligned.read(pilot.BASE / 'protocol.json')
-        screen = aligned.read(pilot.OUT / 'protocol.json')
-        frozen_angry = digest(pilot.BASE / 'vectors.pt')
-        if (base['splits'] != splits or base['layers'] != list(aligned.ALL_LAYERS)
-                or base['prefix_lengths'] != list(aligned.POSITIONS) or base['source_plan'] != sha
-                or base['model'] != model or base['natural_scores'] != scores_digest
-                or screen['base_protocol'] != digest(pilot.BASE / 'protocol.json')
-                or screen['vectors'] != frozen_angry or screen['dev'] != splits['dev']
-                or screen['target'] != 'angry' or screen['start'] != 'neutral'
-                or screen['budget'] != 2048 or ['aligned', LAYER, 2] not in screen['arms']):
-            raise ValueError('IFEval inputs or vector differ from the completed 2k pilot')
+        if budget == 1024:
+            screen = aligned.read(short.OUT / 'protocol.json')
+            if (screen['fit'] != fit or screen['dev'] != splits['dev'] or screen['source_plan'] != sha
+                    or screen['model'] != model or screen['positions'] != list(aligned.POSITIONS)
+                    or screen['budget'] != budget or screen['layers'] != list(aligned.ALL_LAYERS)
+                    or screen['strength'] != 2 or screen['target'] != 'angry'
+                    or screen['archive'] != digest(short.ARCHIVE) or screen['audio_manifest'] != digest(short.AUDIO_SOURCE)):
+                raise ValueError('IFEval inputs differ from the 1k aligned layer pilot')
+            frozen_angry = digest(short.OUT / 'vectors.pt')
+        else:
+            base = aligned.read(pilot.BASE / 'protocol.json')
+            screen = aligned.read(pilot.OUT / 'protocol.json')
+            frozen_angry = digest(pilot.BASE / 'vectors.pt')
+            if (base['splits'] != splits or base['layers'] != list(aligned.ALL_LAYERS)
+                    or base['prefix_lengths'] != list(aligned.POSITIONS) or base['source_plan'] != sha
+                    or base['model'] != model or base['natural_scores'] != scores_digest
+                    or screen['base_protocol'] != digest(pilot.BASE / 'protocol.json')
+                    or screen['vectors'] != frozen_angry or screen['dev'] != splits['dev']
+                    or screen['target'] != 'angry' or screen['start'] != 'neutral'
+                    or screen['budget'] != 2048 or ['aligned', LAYER, 2] not in screen['arms']):
+                raise ValueError('IFEval inputs or vector differ from the completed 2k pilot')
     else:
         examples.canonical_split(out, plan)
         fit, test = examples.split_ids(out / 'split.json', plan['bank'], task)
@@ -62,7 +84,7 @@ def prepare(task):
     if set(controls) != expected or len(plan['records']) != len(expected):
         raise ValueError(f'Incomplete cohort in {source}')
     spec = dict(task=task, fit=fit, test=test, orders=orders, arms=list(ARMS), group='answer',
-                strength=2, budget=2048, layer=LAYER, positions=list(aligned.POSITIONS),
+                strength=2, budget=budget, layer=LAYER, positions=list(aligned.POSITIONS),
                 start='neutral', model=model, plan=sha, scores=scores_digest, frozen_angry=frozen_angry)
     freeze(out / 'protocol.json', spec)
     return spec, controls
@@ -70,7 +92,7 @@ def prepare(task):
 
 def fit_vectors(model, sampler, task, spec, controls, receipt):
     import torch
-    out = OUT / task
+    out = output_root(spec['budget']) / task
     path = out / 'vectors.pt'
     if path.exists():
         data = torch.load(path, map_location='cpu', weights_only=True)
@@ -80,8 +102,15 @@ def fit_vectors(model, sampler, task, spec, controls, receipt):
     else:
         vectors = {}
         if spec['frozen_angry']:
-            original = torch.load(pilot.BASE / 'vectors.pt', map_location='cpu', weights_only=True)
-            vectors['angry'] = original['aligned'][aligned.ALL_LAYERS.index(LAYER)].clone()
+            short_fit = spec['budget'] == 1024
+            path_to_fit = (short.OUT if short_fit else pilot.BASE) / 'vectors.pt'
+            if digest(path_to_fit) != spec['frozen_angry']:
+                raise ValueError('Frozen IFEval vector file changed')
+            original = torch.load(path_to_fit, map_location='cpu', weights_only=True)
+            all_layers = original if short_fit else original['aligned']
+            if all_layers.shape != (len(aligned.ALL_LAYERS), 3584):
+                raise ValueError('Invalid layer bank in frozen IFEval vector file')
+            vectors['angry'] = all_layers[aligned.ALL_LAYERS.index(LAYER)].clone()
         learn = [s for s in EMOTIONS if s not in vectors]
         sums = {s: torch.zeros(3584, dtype=torch.float64) for s in learn}
         for i, q in enumerate(spec['fit'], 1):
@@ -126,10 +155,10 @@ def answer(out, arm, key, receipt):
     return None
 
 
-def generate(task):
+def generate(task, budget=2048):
     import torch
-    out = OUT / task
-    spec, controls = prepare(task)
+    out = output_root(budget) / task
+    spec, controls = prepare(task, budget)
     receipt = digest(out / 'protocol.json')
     pending = []
     for q in spec['test']:
@@ -142,9 +171,9 @@ def generate(task):
     if not pending:
         return
     with gpu(), torch.inference_mode():
-        model = aligned.Kimi(2048)
+        model = aligned.Kimi(budget)
         if model.settings != spec['model']:
-            raise ValueError('Decoder differs from the archived Kimi 2k controls')
+            raise ValueError('Decoder differs from the frozen Kimi run settings')
         from kimia_infer.utils.sampler import KimiASampler
         vectors = fit_vectors(model, KimiASampler, task, spec, controls, receipt)
         for i, (base, key, missing) in enumerate(pending, 1):
@@ -158,9 +187,9 @@ def generate(task):
             print(f'{task}: test {i}/{len(pending)} · {base["record"]["question_id"]}', flush=True)
 
 
-def score(task):
-    out, source = OUT / task, RUNS / task
-    spec, controls = prepare(task)
+def score(task, budget=2048):
+    out, source = output_root(budget) / task, RUNS / task
+    spec, controls = prepare(task, budget)
     receipt = digest(out / 'protocol.json')
     bank = aligned.read(source / 'plan.json')['bank']
     results = {}
@@ -175,7 +204,7 @@ def score(task):
                 if text is None:
                     raise ValueError(f'Missing {task} {order} {arm} {q}')
                 rows.append(dict(r, response=text))
-            if arm == 'neutral':
+            if budget == 2048 and arm == 'neutral':
                 drift[order] = sum(r['response'] != controls[r['question_id'], order, 'neutral']['response'] for r in rows)
             values[arm] = TASKS[task].score(source / 'release', bank, rows)
             if len(values[arm]) != len(rows):
@@ -184,21 +213,25 @@ def score(task):
             for metric in METRICS[task]:
                 pairs = [(a[metric], b[metric]) for a,b in zip(values['neutral'], values[arm], strict=True)]
                 stats = paired_mean([b-a for a,b in pairs]) if metric in ('constraints', 'soft') else paired(pairs)
+                if budget == 2048:
+                    stats['natural_emotion'] = mean(controls[q,order,arm]['metrics'][metric] for q in spec['test'])
                 results[' '.join(filter(None, (order, arm, metric)))] = dict(
-                    neutral=mean(a for a,b in pairs), edited=mean(b for a,b in pairs),
-                    natural_emotion=mean(controls[q,order,arm]['metrics'][metric] for q in spec['test']), **stats)
-    write_json(out / 'paired.json', dict(protocol=receipt, replay_text_changes=drift, results=results))
+                    neutral=mean(a for a,b in pairs), edited=mean(b for a,b in pairs), **stats)
+    report = dict(protocol=receipt, results=results)
+    if budget == 2048:
+        report['replay_text_changes'] = drift
+    write_json(out / 'paired.json', report)
 
 
-def complete(task):
-    out = OUT / task
+def complete(task, budget=2048):
+    out = output_root(budget) / task
     return ((out / 'paired.json').is_file() and (out / 'protocol.json').is_file()
             and aligned.read(out / 'paired.json')['protocol'] == digest(out / 'protocol.json'))
 
 
-def summary():
+def summary(budget=2048):
     for task in TASKS:
-        out = OUT / task
+        out = output_root(budget) / task
         if not (out / 'protocol.json').exists():
             print(f'{task}: pending')
             continue
@@ -208,17 +241,17 @@ def summary():
         num_pairs = sum(1 for _ in (out / 'pairs').glob('*.pt'))
         print(f'{task}: fit {num_pairs}/{len(spec["fit"])*len(spec["orders"])}; ' +
               ', '.join(f'{s} {k}/{n}' for s,k in counts.items()))
-        if complete(task):
+        if complete(task, budget):
             for name, result in aligned.read(out / 'paired.json')['results'].items():
                 print(f'  {name}: {result["neutral"]:.1%} -> {result["edited"]:.1%} ({result["gain_pp"]:+.2f} pp)')
 
 
-def run_before_qwen():
+def run_tasks(budget=2048):
     """Called while the combined queue owns the Kimi/Qwen handoff lock."""
     from run_queues import kimi_phi_space as space
     import shutil
-    with lock(OUT / 'worker.lock', wait=True):
-        pending = [t for t in TASKS if not complete(t)]
+    with lock(output_root(budget) / 'worker.lock', wait=True):
+        pending = [t for t in TASKS if not complete(t, budget)]
         if not pending:
             return
         needed = space.space_needed(space.HUB.parent, installed=True)
@@ -228,10 +261,10 @@ def run_before_qwen():
                 space.reclaim_weights(MODEL, needed, revision=REVISION)
                 space.wait_for_space(ROOT, needed)
         for task in pending:
-            print(f'Kimi spoken 2k +2 L12: {task}', flush=True)
-            subprocess.run([screens.KIMI_PYTHON, '-u', __file__, 'generate', task], cwd=ROOT, check=True)
-            subprocess.run([screens.SCORER, '-u', __file__, 'score', task], cwd=ROOT, check=True)
-            if not complete(task):
+            print(f'Kimi spoken {budget} tokens +2 L12: {task}', flush=True)
+            subprocess.run([screens.KIMI_PYTHON, '-u', __file__, 'generate', task, '--budget', str(budget)], cwd=ROOT, check=True)
+            subprocess.run([screens.SCORER, '-u', __file__, 'score', task, '--budget', str(budget)], cwd=ROOT, check=True)
+            if not complete(task, budget):
                 raise RuntimeError(f'Missing Kimi scoring receipt: {task}')
 
 
@@ -239,11 +272,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['generate', 'score', 'summary'])
     parser.add_argument('task', nargs='?', choices=TASKS)
+    parser.add_argument('--budget', type=int, choices=(1024, 2048), default=2048)
     args = parser.parse_args()
     if args.action == 'summary':
-        summary()
+        summary(args.budget)
     elif args.task:
-        with lock(OUT / args.task / 'task.lock'):
-            {'generate': generate, 'score': score}[args.action](args.task)
+        with lock(output_root(args.budget) / args.task / 'task.lock'):
+            {'generate': generate, 'score': score}[args.action](args.task, args.budget)
     else:
         parser.error('Specify a benchmark')

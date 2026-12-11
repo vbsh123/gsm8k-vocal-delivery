@@ -198,25 +198,40 @@ def summary():
                 print(f'  {name}: {stats["neutral"]:.1%} -> {stats["edited"]:.1%} ({stats["gain_pp"]:+.2f} pp)')
 
 
-def start():
+def start(kimi_1k_after=False):
     OUT.mkdir(parents=True, exist_ok=True)
     # A worker started before the L12 upgrade can still own the old start lease.
     # The worker lock serializes both versions. Its next generate subprocess reads
     # the priority request below even when its parent already has the old code loaded.
     (OUT / 'kimi-l12-first.requested').touch()
-    with (OUT / 'l12-first-start.lock').open('a') as owner, (OUT / 'run.log').open('a') as log:
+    lease = 'kimi-1k-after.lock' if kimi_1k_after else 'l12-first-start.lock'
+    logfile = 'kimi-1k-after.log' if kimi_1k_after else 'run.log'
+    with (OUT / lease).open('a') as owner, (OUT / logfile).open('a') as log:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print(f'Already queued. Log: {log.name}')
             return
-        child = subprocess.Popen([sys.executable, '-u', __file__, 'run'], cwd=ROOT,
+        cmd = [sys.executable, '-u', __file__, 'run']
+        if kimi_1k_after:
+            cmd.append('--kimi-1k-after')
+        child = subprocess.Popen(cmd, cwd=ROOT,
                                  start_new_session=True, pass_fds=(owner.fileno(),),
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-        print(f'Queued Kimi 1k screen, Kimi 2k L12, then Qwen 1k L19, PID {child.pid}. Log: {log.name}')
+        stages = 'Kimi 1k screen, Kimi 2k L12, Qwen 1k L19'
+        if kimi_1k_after:
+            stages += ', Kimi 1k L12'
+        print(f'Queued {stages}, PID {child.pid}. Log: {log.name}')
 
 
-def worker():
+def qwen_scored(task):
+    folder = OUT / task
+    result = folder / 'paired.json'
+    return (result.is_file() and (folder / 'protocol.json').is_file()
+            and read(result)['protocol'] == digest(folder / 'protocol.json'))
+
+
+def worker(kimi_1k_after=False):
     if ROOT.parent.name != 'workspace':
         raise RuntimeError('Run this queue on Phi')
     os.environ.update(HF_HOME=str(cache.HUB.parent), HF_HUB_CACHE=str(cache.HUB),
@@ -225,13 +240,11 @@ def worker():
     with lock(kimi.OUT / 'queue.lock', wait=True):
         # Join an active worker, or resume its missing work if it has exited.
         kimi.worker()
-        full_kimi.run_before_qwen()
+        full_kimi.run_tasks()
         todo = []
         for task in TASKS:
             spec, records, hashes = prepare(task)
-            folder = OUT / task
-            result = folder / 'paired.json'
-            if result.exists() and read(result)['protocol'] == digest(folder / 'protocol.json'):
+            if qwen_scored(task):
                 continue
             # Check the input recordings before reclaiming a checkpoint.
             for q, order, style in records:
@@ -241,30 +254,34 @@ def worker():
                     if read(path.with_suffix('.json'))['audio_sha256'] != hashes[row_id(r)]:
                         raise ValueError(f'Changed spoken recording: {path}')
             todo.append(task)
-        if not todo:
-            summary()
-            return
-        with gpu():
-            needed = cache.disk_target(cache.HUB, ready=True)
-            cache.release_kimi_weights(needed)
-            wait_for_space(ROOT, needed)
-        for task in todo:
-            subprocess.run(['conda', 'run', '--no-capture-output', '-n', 'qwen-omni', 'python', '-u',
-                            __file__, 'generate', task], cwd=ROOT, check=True)
-            subprocess.run([SCORER, '-u', __file__, 'score', task], cwd=ROOT, check=True)
+        if todo:
+            with gpu():
+                needed = cache.disk_target(cache.HUB, ready=True)
+                cache.release_kimi_weights(needed)
+                wait_for_space(ROOT, needed)
+            for task in todo:
+                subprocess.run(['conda', 'run', '--no-capture-output', '-n', 'qwen-omni', 'python', '-u',
+                                __file__, 'generate', task], cwd=ROOT, check=True)
+                subprocess.run([SCORER, '-u', __file__, 'score', task], cwd=ROOT, check=True)
         summary()
+        if kimi_1k_after:
+            if not all(qwen_scored(t) for t in TASKS):
+                raise RuntimeError('Qwen scoring is incomplete. Holding the Kimi 1k handoff.')
+            print('Qwen finished scoring all four benchmarks. Starting Kimi spoken 1k L12.', flush=True)
+            full_kimi.run_tasks(1024)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('start', 'run', 'generate', 'score', 'summary'))
     parser.add_argument('task', nargs='?', choices=TASKS)
+    parser.add_argument('--kimi-1k-after', action='store_true', help='Follow completed Qwen scoring with Kimi L12 +2 at 1024 tokens')
     args = parser.parse_args()
     if args.action == 'start':
-        start()
+        start(args.kimi_1k_after)
     elif args.action == 'run':
-        with lock(OUT / 'worker.lock'):
-            worker()
+        with lock(OUT / 'worker.lock', wait=args.kimi_1k_after):
+            worker(args.kimi_1k_after)
     elif args.action == 'summary':
         summary()
     elif args.task:
@@ -272,7 +289,7 @@ if __name__ == '__main__':
         # Kimi weights. Restore the normal model handoff before it starts Qwen.
         if (args.action == 'generate' and (OUT / 'kimi-l12-first.requested').exists()
                 and not all(full_kimi.complete(task) for task in TASKS)):
-            full_kimi.run_before_qwen()
+            full_kimi.run_tasks()
             with gpu():
                 needed = cache.disk_target(cache.HUB, ready=True)
                 cache.release_kimi_weights(needed)

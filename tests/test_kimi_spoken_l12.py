@@ -21,7 +21,7 @@ class KimiL12Tests(unittest.TestCase):
             torch.save({'aligned': old}, root/'vectors.pt')
             controls = {('q', order, arm): {'record': dict(question_id='q', order=order, style=arm)}
                         for order in ['a', 'b'] for arm in full.ARMS}
-            spec = dict(fit=['q'], orders=['a', 'b'], frozen_angry=digest(root/'vectors.pt'))
+            spec = dict(budget=2048, fit=['q'], orders=['a', 'b'], frozen_angry=digest(root/'vectors.pt'))
             def trace(model, sampler, inputs, *, layers, forced=None, short=False):
                 self.assertEqual(layers, (12,))
                 if short:
@@ -73,7 +73,7 @@ class KimiL12Tests(unittest.TestCase):
         with (patch.object(qwen, 'ROOT', Path('/workspace/test')),
               patch.object(qwen, 'lock', return_value=nullcontext()),
               patch.object(qwen.kimi, 'worker', side_effect=lambda:calls.append('screens')),
-              patch.object(full, 'run_before_qwen', side_effect=RuntimeError('scoring stopped')),
+              patch.object(full, 'run_tasks', side_effect=RuntimeError('scoring stopped')),
               patch.object(qwen.cache, 'release_kimi_weights') as release,
               patch.object(qwen, 'prepare') as prepare):
             with self.assertRaisesRegex(RuntimeError, 'scoring stopped'):
@@ -81,3 +81,46 @@ class KimiL12Tests(unittest.TestCase):
             self.assertEqual(calls, ['screens'])
             release.assert_not_called()
             prepare.assert_not_called()
+
+    def test_1k_reuses_only_1k_pilot_vector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pilot_root = root / 'pilot1k'
+            pilot_root.mkdir()
+            old = torch.zeros(28, 3584)
+            old[12].fill_(13)
+            torch.save(old, pilot_root / 'vectors.pt')
+            spec = dict(budget=1024, fit=['q'], orders=[''], frozen_angry=digest(pilot_root / 'vectors.pt'))
+            controls = {('q', '', s): {'record': dict(question_id='q', order='', style=s)} for s in full.ARMS}
+            def trace(model, sampler, inputs, *, layers, short=False, forced=None):
+                if not short:
+                    self.assertEqual(forced, [42])
+                return dict(ids=[42], snapshots={(12, 0): torch.full((3584,), 1. if short else 4.)})
+            with (patch.object(full, 'OUT', root / '2k'), patch.object(full.short, 'OUT', pilot_root),
+                  patch.object(full.pilot, 'BASE', root/'absent'), patch.object(full.aligned, 'trace', side_effect=trace),
+                  patch.object(full.aligned, 'checked_input', return_value=None)):
+                vectors = full.fit_vectors(None, None, 'ifeval', spec, controls, 'receipt')
+                self.assertTrue(torch.equal(vectors['angry'], old[12]))
+                self.assertTrue(torch.all(vectors['happy'] == 3.).item())
+                self.assertTrue((full.output_root(1024)/'ifeval/vectors.pt').is_file())
+                self.assertFalse(full.output_root(2048).exists())
+
+    def test_after_qwen_requires_all_four_scoring_receipts(self):
+        from unittest.mock import call
+        for last_receipt in (True, False):
+            with (self.subTest(last_receipt=last_receipt),
+                patch.object(qwen, 'ROOT', Path('/workspace/test')),
+                patch.object(qwen, 'lock', return_value=nullcontext()),
+                patch.object(qwen.kimi, 'worker'),
+                patch.object(qwen.full_kimi, 'run_tasks') as runs,
+                patch.object(qwen, 'prepare', return_value=({}, {}, {})),
+                patch.object(qwen, 'qwen_scored', side_effect=[True]*7+[last_receipt]),
+                patch.object(qwen, 'summary')
+            ):
+                if last_receipt:
+                    qwen.worker(kimi_1k_after=True)
+                    self.assertEqual(runs.call_args_list, [call(), call(1024)])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'Qwen scoring is incomplete'):
+                        qwen.worker(kimi_1k_after=True)
+                    runs.assert_called_once_with()
