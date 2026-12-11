@@ -1,6 +1,7 @@
+import io
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,6 +13,43 @@ from v2.utils import digest, write_json
 
 
 class QwenL19Tests(unittest.TestCase):
+    def test_live_matches_question_ids_without_marking_the_task_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'inputs' / 'ifeval'
+            out = root / 'outputs' / 'ifeval'
+            ids = ['q1', 'q2', 'q3']
+            rows = [dict(question_id=q, order='', style='neutral') for q in ids]
+            write_json(src / 'plan.json', dict(bank={}, records=rows))
+            spec = dict(test=ids, orders=[''], source=digest(src / 'plan.json'))
+            write_json(out / 'protocol.json', spec)
+            receipt = digest(out / 'protocol.json')
+            for row in rows:
+                key = runner.row_id(row)
+                for style in runner.STYLES:
+                    if (row['question_id'], style) in [('q1', 'angry'), ('q3', 'happy')]:
+                        continue
+                    write_json(out / 'answers' / style / (key + '.json'),
+                               dict(protocol=receipt, row=key, arm=style, response=style))
+
+            def evaluate(cache, bank, batch):
+                self.assertEqual([r['question_id'] for r in batch], ['q2'])
+                return [dict(strict_prompt=batch[0]['response'] == 'angry', loose_prompt=True)]
+
+            log = io.StringIO()
+            with (patch.object(runner, 'OUT', out.parent), patch.object(runner, 'RUNS', src.parent),
+                  patch.object(runner.ifeval, 'score', side_effect=evaluate) as scorer,
+                  redirect_stdout(log)):
+                runner.summary()
+                self.assertEqual(scorer.call_count, 5)
+                self.assertIn('1/3 prompts matched', log.getvalue())
+                self.assertIn('angry strict_prompt: 0.0% -> 100.0% (+100.00 pp), 1 rescued / 0 broken', log.getvalue())
+                self.assertFalse(runner.qwen_scored('ifeval'))
+                records = {(r['question_id'], '', 'neutral'): r for r in rows}
+                with self.assertRaisesRegex(ValueError, 'Missing ifeval'):
+                    runner.paired_results('ifeval', spec, records)
+                self.assertFalse((out / 'paired.json').exists())
+
     def test_reuse_and_negative_fit_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

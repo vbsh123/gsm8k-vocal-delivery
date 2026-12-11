@@ -152,28 +152,37 @@ def generate(task):
             print(f'{task}: test {index}/{len(pending)} · {q} {order}', flush=True)
 
 
-def score(task):
-    spec, records, _ = prepare(task)
+def paired_results(task, spec, records, *, live=False):
     folder = OUT / task
     receipt = digest(folder / 'protocol.json')
     src = RUNS / task
+    if digest(src / 'plan.json') != spec['source']:
+        raise ValueError(f'Spoken input plan changed for {task}')
     bank = read(src / 'plan.json')['bank']
     results = {}
     for order in spec['orders']:
-        scores = {}
-        for style in STYLES:
-            rows = []
-            for q in spec['test']:
-                row = records[q, order, 'neutral']
-                text = answer(folder, receipt, row, style)
-                if text is None:
-                    raise ValueError(f'Missing {task} {order} {q} {style}')
-                rows.append(dict(row, response=text))
-            scores[style] = TASKS[task].score(src / 'release', bank, rows)
+        rows = {style: [] for style in STYLES}
+        for q in spec['test']:
+            row = records[q, order, 'neutral']
+            texts = {s: answer(folder, receipt, row, s) for s in STYLES}
+            missing = [s for s, text in texts.items() if text is None]
+            if missing:
+                if live:
+                    continue
+                raise ValueError(f'Missing {task} {order} {q} {missing}')
+            for style, text in texts.items():
+                rows[style].append(dict(row, response=text))
+        n = len(rows['neutral'])
+        if live:
+            print(f'  Live {order or task}: {n}/{len(spec["test"])} prompts matched across all five conditions', flush=True)
+        if not n:
+            continue
+        scores = {style: TASKS[task].score(src / 'release', bank, batch)
+                  for style, batch in rows.items()}
         for style in STYLES[1:]:
             for metric in METRICS[task]:
                 pairs = [(a[metric], b[metric]) for a,b in zip(scores['neutral'], scores[style], strict=True)]
-                if len(pairs) != len(spec['test']):
+                if len(pairs) != n:
                     raise ValueError(f'Scorer missed requests for {task}/{style}')
                 if metric in ('soft', 'constraints'):
                     stats = paired_mean([b-a for a,b in pairs])
@@ -181,7 +190,14 @@ def score(task):
                     stats = paired(pairs)
                 results[' '.join(filter(None, (order, style, metric)))] = dict(
                     neutral=mean(a for a,b in pairs), edited=mean(b for a,b in pairs), **stats)
-    write_json(folder / 'paired.json', dict(protocol=receipt, results=results))
+    return results
+
+
+def score(task):
+    spec, records, _ = prepare(task)
+    folder = OUT / task
+    results = paired_results(task, spec, records)
+    write_json(folder / 'paired.json', dict(protocol=digest(folder / 'protocol.json'), results=results))
 
 
 def summary():
@@ -192,10 +208,21 @@ def summary():
             continue
         spec = read(folder / 'protocol.json')
         n = len(spec['test']) * len(spec['orders'])
-        print(task, ' · '.join(f'{s} {sum(1 for _ in (folder/"answers"/s).glob("*.json"))}/{n}' for s in STYLES))
-        if (folder / 'paired.json').exists():
-            for name, stats in read(folder / 'paired.json')['results'].items():
-                print(f'  {name}: {stats["neutral"]:.1%} -> {stats["edited"]:.1%} ({stats["gain_pp"]:+.2f} pp)')
+        counts = {s: sum(1 for _ in (folder / 'answers' / s).glob('*.json')) for s in STYLES}
+        print(task, ' · '.join(f'{s} {k}/{n}' for s, k in counts.items()), flush=True)
+        if qwen_scored(task):
+            results = read(folder / 'paired.json')['results']
+        elif all(counts.values()):
+            plan = read(RUNS / task / 'plan.json')
+            records = {(r['question_id'], r['order'], r['style']): r for r in plan['records']}
+            results = paired_results(task, spec, records, live=True)
+        else:
+            continue
+        for name, stats in results.items():
+            changes = ''
+            if 'wins' in stats:
+                changes = f", {stats['wins']} rescued / {stats['losses']} broken"
+            print(f'  {name}: {stats["neutral"]:.1%} -> {stats["edited"]:.1%} ({stats["gain_pp"]:+.2f} pp){changes}')
 
 
 def start(kimi_1k_after=False):
