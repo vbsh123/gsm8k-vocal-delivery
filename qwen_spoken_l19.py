@@ -198,6 +198,23 @@ def score(task):
     folder = OUT / task
     results = paired_results(task, spec, records)
     write_json(folder / 'paired.json', dict(protocol=digest(folder / 'protocol.json'), results=results))
+    # A coordinator started before this update still launches a fresh scorer
+    # per benchmark. Keep it blocked in the last scorer until the edit scores.
+    run_half_if_ready()
+
+
+def run_half_if_ready():
+    if not (OUT / 'terrified-half.requested').exists() or not all(qwen_scored(t) for t in TASKS):
+        return
+    with lock(OUT / 'terrified-half.lock', wait=True):
+        if previous.half_complete():
+            return
+        print('All four Qwen benchmarks scored. Running spoken IFEval audio L19 −0.5× away from terrified.', flush=True)
+        subprocess.run(['conda', 'run', '--no-capture-output', '-n', 'qwen-omni', 'python', '-u',
+                        previous.__file__, 'half-run'], cwd=ROOT, check=True)
+        subprocess.run([SCORER, '-u', previous.__file__, 'half-score'], cwd=ROOT, check=True)
+        if not previous.half_complete():
+            raise RuntimeError('Missing Qwen −0.5× scores. Holding the Kimi 1k handoff.')
 
 
 def summary():
@@ -223,14 +240,26 @@ def summary():
             if 'wins' in stats:
                 changes = f", {stats['wins']} rescued / {stats['losses']} broken"
             print(f'  {name}: {stats["neutral"]:.1%} -> {stats["edited"]:.1%} ({stats["gain_pp"]:+.2f} pp){changes}')
+    if (OUT / 'terrified-half.requested').exists():
+        if previous.half_complete():
+            print('Qwen IFEval audio L19 −0.5× scored.')
+        else:
+            pending = [task for task in TASKS if not qwen_scored(task)]
+            if pending:
+                print('Qwen IFEval audio L19 −0.5× requested. Waiting for ' + ', '.join(pending))
+            else:
+                print('Qwen IFEval audio L19 −0.5× requested. Awaiting final scores.')
 
 
-def start(kimi_1k_after=False):
+def start(kimi_1k_after=False, terrified_half=False):
     OUT.mkdir(parents=True, exist_ok=True)
     # A worker started before the L12 upgrade can still own the old start lease.
     # The worker lock serializes both versions. Its next generate subprocess reads
     # the priority request below even when its parent already has the old code loaded.
     (OUT / 'kimi-l12-first.requested').touch()
+    if terrified_half:
+        (OUT / 'terrified-half.requested').touch()
+        print('Requested Qwen IFEval audio L19 −0.5× away from terrified after all four benchmarks.')
     lease = 'kimi-1k-after.lock' if kimi_1k_after else 'l12-first-start.lock'
     logfile = 'kimi-1k-after.log' if kimi_1k_after else 'run.log'
     with (OUT / lease).open('a') as owner, (OUT / logfile).open('a') as log:
@@ -238,6 +267,8 @@ def start(kimi_1k_after=False):
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print(f'Already queued. Log: {log.name}')
+            if terrified_half and all(qwen_scored(t) for t in TASKS) and not previous.half_complete():
+                print('All four already scored. If Kimi has started, rerun this command after it finishes.')
             return
         cmd = [sys.executable, '-u', __file__, 'run']
         if kimi_1k_after:
@@ -246,6 +277,8 @@ def start(kimi_1k_after=False):
                                  start_new_session=True, pass_fds=(owner.fileno(),),
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         stages = 'Kimi 1k screen, Kimi 2k L12, Qwen 1k L19'
+        if (OUT / 'terrified-half.requested').exists():
+            stages += ', Qwen IFEval L19 −0.5×'
         if kimi_1k_after:
             stages += ', Kimi 1k L12'
         print(f'Queued {stages}, PID {child.pid}. Log: {log.name}')
@@ -291,6 +324,8 @@ def worker(kimi_1k_after=False):
                                 __file__, 'generate', task], cwd=ROOT, check=True)
                 subprocess.run([SCORER, '-u', __file__, 'score', task], cwd=ROOT, check=True)
         summary()
+        # Also handle restarts when the four benchmark receipts already exist.
+        run_half_if_ready()
         if kimi_1k_after:
             if not all(qwen_scored(t) for t in TASKS):
                 raise RuntimeError('Qwen scoring is incomplete. Holding the Kimi 1k handoff.')
@@ -303,9 +338,12 @@ if __name__ == '__main__':
     parser.add_argument('action', choices=('start', 'run', 'generate', 'score', 'summary'))
     parser.add_argument('task', nargs='?', choices=TASKS)
     parser.add_argument('--kimi-1k-after', action='store_true', help='Follow completed Qwen scoring with Kimi L12 +2 at 1024 tokens')
+    parser.add_argument('--terrified-half', action='store_true', help='Insert spoken IFEval audio L19 −0.5× before Kimi 1k')
     args = parser.parse_args()
+    if args.terrified_half and args.action != 'start':
+        parser.error('--terrified-half is a start option')
     if args.action == 'start':
-        start(args.kimi_1k_after)
+        start(args.kimi_1k_after, args.terrified_half)
     elif args.action == 'run':
         with lock(OUT / 'worker.lock', wait=args.kimi_1k_after):
             worker(args.kimi_1k_after)

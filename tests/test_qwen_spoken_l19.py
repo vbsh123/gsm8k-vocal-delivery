@@ -13,6 +13,87 @@ from v2.utils import digest, write_json
 
 
 class QwenL19Tests(unittest.TestCase):
+    def test_half_request_joins_running_queue_and_blocks_last_scorer(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(runner, 'OUT', Path(tmp)):
+            root = Path(tmp)
+            with (runner.lock(root / 'kimi-1k-after.lock'), patch.object(runner.subprocess, 'Popen') as launch):
+                runner.start(kimi_1k_after=True, terrified_half=True)
+                launch.assert_not_called()
+            self.assertTrue((root / 'terrified-half.requested').is_file())
+            with (patch.object(runner, 'prepare', return_value=({}, {}, {})),
+                  patch.object(runner, 'paired_results', return_value={}),
+                  patch.object(runner.previous, 'half_complete', side_effect=[False, True, True]),
+                  patch.object(runner.subprocess, 'run') as run):
+                for task in runner.TASKS:
+                    write_json(root / task / 'protocol.json', dict(task=task))
+                    run.assert_not_called()
+                    runner.score(task)
+                runner.run_half_if_ready()
+                self.assertEqual([c.args[0][-1] for c in run.call_args_list], ['half-run', 'half-score'])
+                self.assertTrue(all(c.kwargs['check'] for c in run.call_args_list))
+
+    def test_half_failure_prevents_kimi_handoff_on_restart(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(runner, 'OUT', Path(tmp)),
+              patch.object(runner, 'ROOT', Path('/workspace/test')),
+              patch.object(runner.kimi, 'OUT', Path(tmp)), patch.object(runner.kimi, 'worker'),
+              patch.object(runner.full_kimi, 'run_tasks') as kimi,
+              patch.object(runner, 'prepare', return_value=({}, {}, {})),
+              patch.object(runner, 'qwen_scored', return_value=True),
+              patch.object(runner.previous, 'half_complete', return_value=False),
+              patch.object(runner.subprocess, 'run'), patch.object(runner, 'summary')):
+            (Path(tmp) / 'terrified-half.requested').touch()
+            with self.assertRaisesRegex(RuntimeError, 'Holding the Kimi'):
+                runner.worker(kimi_1k_after=True)
+            kimi.assert_called_once_with()
+
+    def test_half_only_edits_neutral_once_and_scores_against_archived_controls(self):
+        selected = runner.previous
+        with tempfile.TemporaryDirectory() as tmp, patch.object(selected, 'OUT', Path(tmp)):
+            root = Path(tmp)
+            write_json(root / 'protocol.json', dict(test=['a', 'b']))
+            receipt = digest(root / 'protocol.json')
+            for q in ('a', 'b'):
+                for arm in ('neutral', 'audio-L19-x-1', 'audio-L19-x-1.5'):
+                    write_json(selected.answer_path(arm, q), dict(q=q, arm=arm, protocol=receipt, response=arm))
+            model = Mock()
+            model.thinker.model.layers = list(range(28))
+            data = ({}, ['fit'], ['a','b'], {('a','neutral'): 'clip-a', ('b','neutral'): 'clip-b'})
+            with (patch.object(selected, 'prepare', return_value=data),
+                  patch.object(selected, 'gpu', return_value=nullcontext()),
+                  patch.object(selected.cache, 'disk_target'), patch.object(selected.cache, 'release_kimi_weights'),
+                  patch.object(selected, 'wait_for_space'),
+                  patch.object(selected.qwen, 'load_model', return_value=(model, Mock())) as load,
+                  patch.object(selected.qwen, 'prepare_inputs'),
+                  patch.object(selected, 'fit_vectors', return_value={('audio',19): 'v'}) as fit,
+                  patch.object(selected.sweep, 'audio_mask', return_value='mask'),
+                  patch.object(selected.sweep, 'edit', return_value=nullcontext()) as edit,
+                  patch.object(selected.qwen, 'generate_prepared', return_value=('edited', 10)) as gen):
+                selected.run(half=True)
+                selected.run(half=True)
+                load.assert_called_once()
+                self.assertEqual(fit.call_args.args[-1], receipt)
+                self.assertEqual(gen.call_count, 2)
+                self.assertEqual(gen.call_args.args[-1], 1024)
+                edit.assert_called_with(19, 'audio', 'v', 'mask', strength=-0.5)
+            self.assertEqual(digest(root / 'protocol.json'), receipt)
+
+            def evaluate(cache, bank, batch):
+                return [dict(strict_prompt=r['response']=='edited', loose_prompt=True) for r in batch]
+
+            with patch.object(runner.ifeval, 'score', side_effect=evaluate), redirect_stdout(io.StringIO()):
+                path = selected.answer_path(selected.HALF, 'b')
+                path.rename(root / 'pending')
+                selected.half_summary()
+                with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                    selected.half_summary(finalize=True)
+                self.assertFalse(selected.half_complete())
+                (root / 'pending').rename(path)
+                selected.half_summary(finalize=True)
+            self.assertTrue(selected.half_complete())
+            results = runner.read(root / 'half/paired.json')['results']
+            self.assertEqual(len(results), 6)
+            self.assertEqual(results['strict_prompt vs neutral']['wins'], 2)
+
     def test_live_matches_question_ids_without_marking_the_task_complete(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

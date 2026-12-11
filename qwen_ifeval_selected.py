@@ -22,6 +22,21 @@ from v2.utils import ROOT, digest, freeze, gpu, lock, read_rows, write_json
 OUT = ROOT / 'outputs/qwen-spoken-ifeval-508-away-terrified'
 SELECTED = [('answer', 4), ('audio', 19), ('audio', 18), ('audio', 9), ('audio', 15)]
 ARMS = {f'{g}-L{i:02}-x{s}': (g, i, s) for g, i in SELECTED for s in (-1, -1.5)}
+HALF = 'audio-L19-x-0.5'
+
+
+def half_protocol():
+    # Keep the selected-layer protocol immutable. Its digest also identifies
+    # the archived fit pairs, split, neutral answers and comparison arms.
+    return dict(selected=digest(OUT / 'protocol.json'), arm=HALF,
+                group='audio', layer=19, strength=-0.5, budget=1024)
+
+
+def half_complete():
+    folder = OUT / 'half'
+    return ((folder / 'paired.json').is_file() and (folder / 'protocol.json').is_file()
+            and sweep.read(folder / 'protocol.json') == half_protocol()
+            and sweep.read(folder / 'paired.json')['protocol'] == digest(folder / 'protocol.json'))
 
 
 def split(ids, pilot):
@@ -116,7 +131,8 @@ def fit_vectors(model, processor, layers, inputs, pilot, ids, receipt):
 
 
 def answer_path(arm, qid):
-    return OUT / 'answers' / arm / f'{qid}.json'
+    folder = OUT / 'half' if arm == HALF else OUT
+    return folder / 'answers' / arm / f'{qid}.json'
 
 
 def saved(arm, qid, receipt):
@@ -128,11 +144,20 @@ def saved(arm, qid, receipt):
         return a
 
 
-def run():
+def run(half=False):
     import torch
     pilot, fit, test, clips = prepare()
-    receipt = digest(OUT / 'protocol.json')
-    arms = ['neutral', *ARMS]
+    fit_receipt = receipt = digest(OUT / 'protocol.json')
+    edits = ARMS
+    arms = ['neutral', *edits]
+    if half:
+        spec = half_protocol()
+        if natural.BUDGET != spec['budget']:
+            raise ValueError('The half-strength run requires 1024 tokens')
+        freeze(OUT / 'half/protocol.json', spec)
+        receipt = digest(OUT / 'half/protocol.json')
+        edits = {HALF: (spec['group'], spec['layer'], spec['strength'])}
+        arms = [HALF]
     pending = {q: [a for a in arms if saved(a, q, receipt) is None] for q in test}
     if not any(pending.values()):
         return
@@ -148,7 +173,7 @@ def run():
         def inputs(qid, style):
             return qwen.prepare_inputs(model, processor, clips[qid, style], prompt)
 
-        vectors = fit_vectors(model, processor, layers, inputs, pilot, fit, receipt)
+        vectors = fit_vectors(model, processor, layers, inputs, pilot, fit, fit_receipt)
         for n, qid in enumerate(test, 1):
             if not pending[qid]:
                 continue
@@ -157,13 +182,60 @@ def run():
             for arm in pending[qid]:
                 hook = nullcontext()
                 if arm != 'neutral':
-                    group, i, strength = ARMS[arm]
+                    group, i, strength = edits[arm]
                     hook = sweep.edit(layers[i], group, vectors[group, i], mask, strength=strength)
                 with hook:
                     response, tokens = qwen.generate_prepared(model, processor, x, natural.BUDGET)
                 write_json(answer_path(arm, qid), dict(protocol=receipt, arm=arm, q=qid,
                                                        response=response, tokens=tokens))
             print(f'Test {n}/{len(test)} · {qid}', flush=True)
+
+
+def half_summary(*, finalize=False):
+    folder = OUT / 'half'
+    protocol = folder / 'protocol.json'
+    if not protocol.exists() and not finalize:
+        print('Waiting for the Qwen spoken IFEval audio L19 −0.5× run.')
+        return
+    spec = half_protocol()
+    if sweep.read(protocol) != spec:
+        raise ValueError('Half-strength run differs from the selected Qwen fit')
+    test = sweep.read(OUT / 'protocol.json')['test']
+    receipt = digest(protocol)
+    comparisons = ('neutral', 'audio-L19-x-1', 'audio-L19-x-1.5')
+    rows = {a: [] for a in (*comparisons, HALF)}
+    for q in test:
+        edited = saved(HALF, q, receipt)
+        if edited is None:
+            continue
+        rows[HALF].append(dict(question_id=q, response=edited['response']))
+        for arm in comparisons:
+            ref = saved(arm, q, spec['selected'])
+            if ref is None:
+                raise ValueError(f'Missing archived {arm} answer for {q}')
+            rows[arm].append(dict(question_id=q, response=ref['response']))
+    n = len(rows[HALF])
+    print(f'{HALF}: {n}/{len(test)} matched prompts', flush=True)
+    if finalize and (not n or n != len(test)):
+        raise ValueError('Incomplete Qwen half-strength answers')
+    if not n:
+        return
+    with gzip.open(natural.REFERENCE, 'rt') as f:
+        bank = json.load(f)['ifeval']['bank']
+    scores = {a: ifeval.score(sweep.SOURCE / 'release', bank, batch) for a, batch in rows.items()}
+    results = {}
+    for metric in ('strict_prompt', 'loose_prompt'):
+        for arm in comparisons:
+            pairs = [(a[metric], b[metric]) for a, b in zip(scores[arm], scores[HALF], strict=True)]
+            if len(pairs) != n:
+                raise ValueError('Scorer missed Qwen answers')
+            p = results[f'{metric} vs {arm}'] = paired(pairs)
+            print(f"  {metric} vs {arm}: {p['baseline_correct']} -> {p['steered_correct']}, "
+                  f"{p['wins']}/{p['losses']} rescued/broken, {p['gain_pp']:+.2f} pp, "
+                  f"95% CI [{p['ci95_gain_pp'][0]:+.2f}, {p['ci95_gain_pp'][1]:+.2f}], "
+                  f"exact p={p['mcnemar_exact_p']:.4g}")
+    if finalize:
+        write_json(folder / 'paired.json', dict(protocol=receipt, results=results))
 
 
 def summary():
@@ -236,10 +308,12 @@ def start():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['start', 'worker', 'run', 'summary'])
+    parser.add_argument('action', choices=['start', 'worker', 'run', 'summary', 'half-run', 'half-score', 'half-summary'])
     action = parser.parse_args().action
-    if action == 'run':
+    if action in ('run', 'half-run'):
         with lock(OUT / 'worker.lock'):
-            run()
+            run(half=action == 'half-run')
+    elif action in ('half-score', 'half-summary'):
+        half_summary(finalize=action == 'half-score')
     else:
         {'start': start, 'worker': worker, 'summary': summary}[action]()
