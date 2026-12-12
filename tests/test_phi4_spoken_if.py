@@ -1,4 +1,7 @@
 import gzip
+from contextlib import redirect_stdout
+from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -7,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 from unittest.mock import Mock, patch
 
 import torch
@@ -61,6 +65,55 @@ class PhiSpokenTests(unittest.TestCase):
             run.write_json(src/'plan.json', plan)
             with self.assertRaisesRegex(ValueError, 'Invalid input'):
                 run.prepare(task)
+
+    def test_flipped_prompts_carriers_splits_and_summary(self):
+        run.MANIFEST.write_bytes((run.ROOT/'data/kimi-spoken-if-source.json.gz').read_bytes())
+        wavs = {}
+        for i, style in enumerate(run.NATURAL):
+            buf = io.BytesIO()
+            with wave.open(buf, 'wb') as f:
+                f.setparams((1, 2, 24000, 0, 'NONE', ''))
+                f.writeframes(bytes([i,0])*20)
+            wavs[style] = buf.getvalue()
+        hashes = {s:sha256(data).hexdigest() for s,data in wavs.items()}
+        with (patch.object(run, 'FLIPPED', True),
+              patch.object(run.flipped_budget, 'WAV_HASHES', hashes),
+              patch.object(run.flipped_budget, 'carrier', side_effect=lambda style,paths:wavs[style])):
+            for task, size in dict(ifeval=541, mathif=420, ifbench=300, pbif=198).items():
+                spec, records, receipt = run.prepare(task)
+                self.assertEqual((len(spec['fit']),len(spec['test'])), (size//2,size-size//2))
+                self.assertEqual(len(records), 2*size*len(spec['orders']))
+                self.assertEqual(len(spec['hashes']), 2)
+                self.assertEqual(spec['carrier'], 'Complete the task provided in the text.')
+                plan = run.read(run.OUT/task/'plan.json')
+                for order in spec['orders']:
+                    q = spec['test'][0]
+                    for style in run.NATURAL:
+                        r = run.audio(task,spec,records[q,order,style])
+                        self.assertEqual(r['prompt'],run.TASKS[task].prompts(plan['bank'][q])[order])
+                        self.assertNotEqual(r['prompt'],run.INSTRUCTION)
+                        self.assertEqual(r['audio_sha256'], hashes[style])
+                self.assertEqual(run.prepare(task)[2],receipt)
+            with redirect_stdout(io.StringIO()) as buf:
+                run.summary('ifeval')
+            self.assertIn('neutral 0/541, angry 0/541, L11 0/271, L0+L11 0/271',buf.getvalue())
+            next((run.OUT/'ifeval/audio').glob('*.wav')).write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError,'Audio differs'):
+                run.check('ifeval')
+
+    def test_flipped_waits_for_spoken_and_propagates_mode(self):
+        with (patch.multiple(run, FLIPPED=True, SPOKEN_OUT=self.root/'spoken', FOLLOWUP=self.root/'follow',
+                             HANDOFF=self.root/'shared'), patch.object(run, 'lock') as acquire,
+              patch.object(run, 'stop_exact') as stop, patch.object(run, 'check') as check,
+              patch.object(run, 'run_pending') as launch):
+            for stage in ('worker', 'generate', 'score'):
+                self.assertIn('--flipped',run.command('python',stage,'ifeval'))
+            run.worker(['ifeval'],False,{})
+            self.assertEqual(acquire.call_args_list[0].args, (run.SPOKEN_OUT/'worker.lock',))
+            self.assertEqual(acquire.call_args_list[0].kwargs, {'wait':True})
+            stop.assert_not_called()
+            check.assert_called_once_with('ifeval')
+            launch.assert_called_once_with(['ifeval'],{})
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux /proc')
     def test_only_stop_the_exact_1k_worker(self):

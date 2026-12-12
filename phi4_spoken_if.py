@@ -1,7 +1,9 @@
-"""Spoken Phi-4, 1024 tokens. Optional DIFFA wording is isolated from native results."""
+"""Phi-4, 1024 tokens. Spoken and flipped placements have independent protocols and scores."""
 import argparse
+from contextlib import redirect_stdout
 import fcntl
 import gzip
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,14 +13,15 @@ import signal
 from statistics import mean
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 
 from bbh_candidate_adapters import MODELS
 import qwen_omni_text as qwen
-from run_queues import kimi_phi_space as space
+from run_queues import flipped_budget, if_overnight, kimi_phi_space as space
 from run_queues.kimi_spoken_audio import RUNS
 from run_queues.kimi_x2_after_qwen import KIMI_PYTHON, OUT as HANDOFF, SCORER
-from v2 import examples
+from v2 import examples, recordings
 from v2.benchmarks import ifeval, ifbench, mathif, pbif
 from v2.experiment import row_id, save_tensor
 from v2.recordings import clip_path
@@ -26,7 +29,13 @@ from v2.scoring import paired, paired_mean
 from v2.utils import ROOT, digest, freeze, gpu, lock, write_json
 
 DIFFA_WORDING = '--diffa-wording' in sys.argv[1:]
-OUT = ROOT / 'outputs' / ('phi4-spoken-diffa-prompt-1024' if DIFFA_WORDING else 'phi4-spoken-native-1024')
+FLIPPED = '--flipped' in sys.argv[1:]
+SPOKEN_OUT = ROOT / 'outputs/phi4-spoken-native-1024'
+OUT = SPOKEN_OUT
+if FLIPPED:
+    OUT = ROOT / 'outputs/phi4-flipped-native-1024'
+elif DIFFA_WORDING:
+    OUT = ROOT / 'outputs/phi4-spoken-diffa-prompt-1024'
 PHI = ROOT / '.venv-bbh-phi4/bin/python'
 FOLLOWUP = ROOT / 'outputs/kimi-spoken-ifeval-1k-angry-l02-l12'
 MODEL = MODELS['phi4']
@@ -60,19 +69,60 @@ class AlignedProcessor:
         return self.processor(text=ALIGNED, **kwargs)
 
 
+def flipped_plan(task, out, bank):
+    """Verify the full written DIFFA cohort, then keep only neutral and angry."""
+    ref = if_overnight.reference()
+    if task == 'ifeval':
+        bank.update(ref['ifeval_extra'])
+    with TemporaryDirectory() as directory:
+        tmp = Path(directory)
+        write_json(tmp/'bank.json', bank)
+        args = argparse.Namespace(run=tmp, bank=tmp/'bank.json', ids=None, limit=None, model='phi4',
+                                  placement='flipped', styles=list(if_overnight.STYLES), budget=1024,
+                                  voice='en-US-JennyNeural', intensity=1.5, instruction=None, carrier=examples.CARRIER)
+        # This intermediate plan includes three extra styles only to validate the reference hash.
+        with redirect_stdout(None):
+            examples.prepare(TASKS[task], task, args)
+        plan = read(tmp/'plan.json')
+        ordered = sorted(plan['records'], key=row_id)
+        if sha256(json.dumps(ordered, sort_keys=True).encode()).hexdigest() != ref['tasks'][task]['records_sha256']:
+            raise ValueError(f'{task}: flipped prompts differ from DIFFA')
+        plan['styles'] = list(NATURAL)
+        plan['records'] = [r for r in plan['records'] if r['style'] in NATURAL]
+        plan['requests'] = {k:v for k,v in plan['requests'].items() if v['style'] in NATURAL}
+        freeze(out/'plan.json', plan)
+        if not all((out/'audio'/f'{key}.json').is_file() for key in plan['requests']):
+            manifest = tmp/'manifest.jsonl'
+            rows = []
+            for key, req in plan['requests'].items():
+                style = req['style']
+                roots = [if_overnight.RUNS['kimi'], flipped_budget.RUNS, OUT]
+                paths = [root/t/'audio'/f'{key}.wav' for root in roots for t in TASKS]
+                paths.append(ROOT/'outputs/diffa-terrified-spoken-to-flipped/carriers'/f'{style}.wav')
+                wav = tmp/f'{style}.wav'
+                wav.write_bytes(flipped_budget.carrier(style, paths))
+                rows.append(dict(provider='azure', request=req['ssml'], audio_path=wav.name))
+            manifest.write_text(''.join(json.dumps(r)+'\n' for r in rows))
+            recordings.audio(out, plan, manifest)
+    return plan
+
+
 def prepare(task):
-    src, out = RUNS / task, OUT / task
-    plan = read(src / 'plan.json')
-    sha = digest(src / 'plan.json')
+    out = OUT / task
+    src = out if FLIPPED else RUNS / task
     with gzip.open(MANIFEST, 'rt') as stream:
         reference = json.load(stream)[task]
-    if (plan['benchmark'] != task or plan['placement'] != 'spoken' or plan['voice'] != 'en-US-JennyNeural'
-            or len(plan['bank']) != SIZES[task] or plan['bank'] != reference['bank']):
-        raise ValueError(f'Unexpected spoken input bank in {src}')
+    plan = flipped_plan(task, out, reference['bank']) if FLIPPED else read(src/'plan.json')
+    sha = digest(src/'plan.json')
+    size = 541 if FLIPPED and task == 'ifeval' else SIZES[task]
+    placement = 'flipped' if FLIPPED else 'spoken'
+    if (plan['benchmark'] != task or plan['placement'] != placement or plan['voice'] != 'en-US-JennyNeural'
+            or len(plan['bank']) != size or plan['bank'] != reference['bank']):
+        raise ValueError(f'Unexpected {placement} input bank in {src}')
     if not (out / 'split.json').exists():
         examples.canonical_split(out, plan)
     fit, test = examples.split_ids(out / 'split.json', plan['bank'], task)
-    if len(fit) != len(test) or len(fit) + len(test) != SIZES[task]:
+    if len(fit) != size//2 or len(fit) + len(test) != size:
         raise ValueError('Expected the complete half/half split')
     orders = list(pbif.ORDERS) if task == 'pbif' else ['']
     records = {}
@@ -80,37 +130,41 @@ def prepare(task):
         if r['style'] not in NATURAL:
             continue
         key = r['question_id'], r['order'], r['style']
-        if key in records or r['prompt'] != INSTRUCTION or plan['requests'][r['clip']]['style'] != r['style']:
+        if key in records or (not FLIPPED and r['prompt'] != INSTRUCTION) or plan['requests'][r['clip']]['style'] != r['style']:
             raise ValueError(f'Invalid input {key}')
         records[key] = r
     if set(records) != {(q, o, s) for q in fit + test for o in orders for s in NATURAL}:
-        raise ValueError(f'Incomplete spoken {task} plan')
+        raise ValueError(f'Incomplete {placement} {task} plan')
     # Only share input recordings. All natural controls come from Phi.
     expected = {(q,o,s): h for q,o,s,h,_ in reference['clips'] if s in NATURAL}
-    hashes = {r['clip']: expected[key] for key,r in records.items()}
-    if len(hashes) != len(records) or not all(hashes.values()):
+    hashes = {r['clip']: flipped_budget.WAV_HASHES[r['style']] if FLIPPED else expected[key]
+              for key,r in records.items()}
+    if len(hashes) != (len(NATURAL) if FLIPPED else len(records)) or not all(hashes.values()):
         raise ValueError(f'Missing {task} recording hashes')
     spec = dict(task=task, source=sha, hashes=hashes, model=MODEL, seed=42, prompt=CHAT,
                 budget=1024, fit=fit, test=test, orders=orders, edits=EDITS,
                 direction='angry-minus-neutral', strength=-1, groups=['answer', 'audio'])
+    if FLIPPED:
+        spec.update(placement=placement, carrier=examples.CARRIER, prompt=NATIVE.replace(INSTRUCTION, '{task}'))
     freeze(out / 'protocol.json', spec)
     return spec, records, digest(out / 'protocol.json')
 
 
 def audio(task, spec, record):
     clip = record['clip']
-    path = clip_path(RUNS / task, clip)
+    path = clip_path((OUT if FLIPPED else RUNS) / task, clip)
     expected = spec['hashes'][clip]
     if read(path.with_suffix('.json'))['audio_sha256'] != expected:
         raise ValueError(f'Changed input: {path}')
-    return dict(audio_file=str(path), audio_sha256=expected)
+    return dict(audio_file=str(path), audio_sha256=expected, prompt=record['prompt'])
 
 
 def check(task):
     spec, records, _ = prepare(task)
-    for r in records.values():
+    clips = {r['clip']:r for r in records.values()}
+    for r in clips.values():
         audio(task, spec, r)
-    print(f'{task}: {len(records)} verified WAVs, {len(spec["fit"])} fit / {len(spec["test"])} test, '
+    print(f'{task}: {len(clips)} verified WAVs, {len(spec["fit"])} fit / {len(spec["test"])} test, '
           f'{len(records) + 2*len(spec["test"])*len(spec["orders"])} generations.', flush=True)
 
 
@@ -198,7 +252,7 @@ def generate(task):
         native = hooks.engine.NativePhi(11)
         if DIFFA_WORDING:
             native.processor = AlignedProcessor(native.processor)
-        generate_task(task, lambda r, **kw: hooks.generate(native, r, INSTRUCTION, max_new_tokens=1024, **kw))
+        generate_task(task, lambda r, **kw: hooks.generate(native, r, r['prompt'], max_new_tokens=1024, **kw))
 
 def complete(task):
     out = OUT / task
@@ -209,7 +263,7 @@ def complete(task):
 def score(task, live=False):
     spec, records, receipt = prepare(task)
     out, src = OUT / task, RUNS / task
-    bank = read(src / 'plan.json')['bank']
+    bank = read((out if FLIPPED else src) / 'plan.json')['bank']
     results = {}
     for order in spec['orders']:
         batches = {a: [] for a in ARMS}
@@ -260,7 +314,8 @@ def summary(task):
     progress = []
     for arm in ARMS:
         done = len(list((out / 'answers' / arm).glob('*.json')))
-        progress.append(f'{arm} {done}/{2*n if arm in NATURAL else n}')
+        total = n + len(spec['orders'])*len(spec['fit']) if arm in NATURAL else n
+        progress.append(f'{arm} {done}/{total}')
     final = complete(task)
     print(f'{task} {"scored" if final else "live"}: ' + ', '.join(progress), flush=True)
     results = read(out / 'paired.json')['results'] if final else score(task, live=True)
@@ -284,6 +339,8 @@ def space_needed():
 
 def command(python, action, *tasks):
     args = [python, '-u', __file__, action, *tasks]
+    if FLIPPED:
+        args.append('--flipped')
     if DIFFA_WORDING:
         args.append('--diffa-wording')
     return args
@@ -374,6 +431,10 @@ def worker(tasks, replace, release):
     if not pending:
         print('All requested tasks already scored.')
         return
+    if FLIPPED:
+        print('Waiting for the native spoken Phi worker to finish.', flush=True)
+        with lock(SPOKEN_OUT/'worker.lock', wait=True):
+            print('Spoken worker lock released.', flush=True)
     if replace or release:
         if ROOT.parent != Path('/workspace') or not SCORER.is_file():
             raise RuntimeError('Run the Kimi handoff on Phi.')
@@ -437,6 +498,10 @@ def start(tasks, replace=False, release=False, release_qwen=False):
         if all(complete(t) for t in tasks):
             print('All requested tasks already scored.')
             return
+        if FLIPPED:
+            for task in tasks:
+                if not complete(task):
+                    check(task)
         if replace or release or release_qwen:
             disk_check(release_candidates(release, release_qwen))
         cmd = command(sys.executable, 'worker', *tasks)
@@ -456,6 +521,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['check', 'start', 'worker', 'generate', 'score', 'summary'])
     parser.add_argument('tasks', nargs='*')
+    parser.add_argument('--flipped', action='store_true',
+                        help='Queue written tasks with spoken carriers after the native spoken Phi run')
     parser.add_argument('--diffa-wording', action='store_true',
                         help='Add the DIFFA wrapper text in a separate run directory')
     parser.add_argument('--replace-kimi-1k', action='store_true',
@@ -466,11 +533,13 @@ def main():
                         help='If still short of disk, allow eviction of verified Qwen Omni weights')
     args = parser.parse_args()
     release = release_candidates(args.release_kimi_weights, args.release_qwen_weights)
+    if FLIPPED and (DIFFA_WORDING or args.replace_kimi_1k or release):
+        parser.error('Flipped runs use native Phi wording and wait without stopping workers or deleting weights.')
     if args.replace_kimi_1k and args.action not in ('start', 'worker'):
         parser.error('Replacement requires start or worker')
     if release and args.action not in ('start', 'worker', 'check'):
         parser.error('Cache options require start, worker or check')
-    tasks = args.tasks or (list(TASKS) if DIFFA_WORDING or (args.action == 'summary' and (OUT/'ifeval').exists())
+    tasks = args.tasks or (list(TASKS) if FLIPPED or DIFFA_WORDING or (args.action == 'summary' and (OUT/'ifeval').exists())
                            else ['ifbench', 'mathif', 'pbif'])
     if not set(tasks) <= TASKS.keys() or len(tasks) != len(set(tasks)):
         parser.error('Use distinct tasks from ' + ', '.join(TASKS))
