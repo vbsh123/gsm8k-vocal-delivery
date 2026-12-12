@@ -1,6 +1,7 @@
+import io
 import tempfile
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -13,6 +14,45 @@ from v2.utils import digest, write_json
 
 
 class KimiL12Tests(unittest.TestCase):
+    def test_live_1k_summary_matches_ids_without_releasing_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / 'ifeval'
+            spec = dict(fit=['fit'], test=['a', 'b', 'c'], orders=[''])
+            write_json(out / 'protocol.json', spec)
+            write_json(out / 'plan.json', dict(bank={}))
+            receipt = digest(out / 'protocol.json')
+            controls = {}
+            for q in spec['test']:
+                r = dict(question_id=q, order='', style='neutral')
+                controls[q, '', 'neutral'] = dict(record=r, response='unrelated archive')
+                key = row_id(r)
+                for arm in full.ARMS:
+                    if (q, arm) in [('a', 'sad'), ('c', 'happy')]:
+                        continue
+                    write_json(out / 'answers' / arm / (key+'.json'),
+                               dict(protocol=receipt, key=key, arm=arm, response=arm))
+
+            def scores(cache, bank, rows):
+                self.assertEqual([r['question_id'] for r in rows], ['b'])
+                return [dict(strict_prompt=rows[0]['response']=='angry', loose_prompt=True)]
+
+            log = io.StringIO()
+            with (patch.object(full, 'output_root', return_value=root), patch.object(full, 'RUNS', root),
+                  patch.object(full, 'prepare', return_value=(spec, controls)),
+                  patch.object(full.ifeval, 'score', side_effect=scores) as scorer, redirect_stdout(log)):
+                full.summary(2048)
+                scorer.assert_not_called()
+                full.summary(1024)
+                self.assertEqual(scorer.call_count, 5)
+                self.assertIn('answers 86.7%', log.getvalue())
+                self.assertIn('1/3 prompts matched', log.getvalue())
+                self.assertIn('angry strict_prompt: 0.0% -> 100.0% (+100.00 pp), 1 rescued / 0 broken', log.getvalue())
+                self.assertFalse(full.complete('ifeval', 1024))
+                with self.assertRaisesRegex(ValueError, 'Missing ifeval'):
+                    full.score('ifeval', 1024)
+                self.assertFalse((out / 'paired.json').exists())
+
     def test_frozen_angry_and_paired_donor_fit_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -187,7 +187,7 @@ def generate(task, budget=2048):
             print(f'{task}: test {i}/{len(pending)} · {base["record"]["question_id"]}', flush=True)
 
 
-def score(task, budget=2048):
+def score(task, budget=2048, *, live=False):
     out, source = output_root(budget) / task, RUNS / task
     spec, controls = prepare(task, budget)
     receipt = digest(out / 'protocol.json')
@@ -195,15 +195,25 @@ def score(task, budget=2048):
     results = {}
     drift = {}
     for order in spec['orders']:
+        batches = {arm: [] for arm in ARMS}
+        for q in spec['test']:
+            r = controls[q, order, 'neutral']['record']
+            key = row_id(r)
+            texts = {arm: answer(out, arm, key, receipt) for arm in ARMS}
+            if None in texts.values():
+                if live:
+                    continue
+                missing = [arm for arm, text in texts.items() if text is None]
+                raise ValueError(f'Missing {task} {order} {missing} {q}')
+            for arm, text in texts.items():
+                batches[arm].append(dict(r, response=text))
+        if live:
+            matched = len(batches['neutral'])
+            print(f'  Live {order or task}: {matched}/{len(spec["test"])} prompts matched across all five conditions', flush=True)
+            if not matched:
+                continue
         values = {}
-        for arm in ARMS:
-            rows = []
-            for q in spec['test']:
-                r = controls[q, order, 'neutral']['record']
-                text = answer(out, arm, row_id(r), receipt)
-                if text is None:
-                    raise ValueError(f'Missing {task} {order} {arm} {q}')
-                rows.append(dict(r, response=text))
+        for arm, rows in batches.items():
             if budget == 2048 and arm == 'neutral':
                 drift[order] = sum(r['response'] != controls[r['question_id'], order, 'neutral']['response'] for r in rows)
             values[arm] = TASKS[task].score(source / 'release', bank, rows)
@@ -212,11 +222,19 @@ def score(task, budget=2048):
         for arm in EMOTIONS:
             for metric in METRICS[task]:
                 pairs = [(a[metric], b[metric]) for a,b in zip(values['neutral'], values[arm], strict=True)]
-                stats = paired_mean([b-a for a,b in pairs]) if metric in ('constraints', 'soft') else paired(pairs)
-                if budget == 2048:
+                if live:
+                    stats = dict(gain_pp=100 * mean(b-a for a,b in pairs))
+                    if metric not in ('constraints', 'soft'):
+                        stats.update(wins=sum(b and not a for a,b in pairs),
+                                     losses=sum(a and not b for a,b in pairs))
+                else:
+                    stats = paired_mean([b-a for a,b in pairs]) if metric in ('constraints', 'soft') else paired(pairs)
+                if budget == 2048 and not live:
                     stats['natural_emotion'] = mean(controls[q,order,arm]['metrics'][metric] for q in spec['test'])
                 results[' '.join(filter(None, (order, arm, metric)))] = dict(
                     neutral=mean(a for a,b in pairs), edited=mean(b for a,b in pairs), **stats)
+    if live:
+        return results  # Only final scoring may release the queue.
     report = dict(protocol=receipt, results=results)
     if budget == 2048:
         report['replay_text_changes'] = drift
@@ -239,11 +257,20 @@ def summary(budget=2048):
         n = len(spec['orders']) * len(spec['test'])
         counts = {arm: sum(1 for _ in (out / 'answers' / arm).glob('*.json')) for arm in ARMS}
         num_pairs = sum(1 for _ in (out / 'pairs').glob('*.pt'))
-        print(f'{task}: fit {num_pairs}/{len(spec["fit"])*len(spec["orders"])}; ' +
-              ', '.join(f'{s} {k}/{n}' for s,k in counts.items()))
+        progress = f'answers {sum(counts.values()) / (len(ARMS)*n):.1%} · ' if budget == 1024 else ''
+        print(f'{task}: fit {num_pairs}/{len(spec["fit"])*len(spec["orders"])}; ' + progress +
+              ', '.join(f'{s} {k}/{n}' for s,k in counts.items()), flush=True)
         if complete(task, budget):
-            for name, result in aligned.read(out / 'paired.json')['results'].items():
-                print(f'  {name}: {result["neutral"]:.1%} -> {result["edited"]:.1%} ({result["gain_pp"]:+.2f} pp)')
+            results = aligned.read(out / 'paired.json')['results']
+        elif budget == 1024 and all(counts.values()):
+            results = score(task, budget, live=True)
+        else:
+            continue
+        for name, result in results.items():
+            changes = ''
+            if budget == 1024 and 'wins' in result:
+                changes = f", {result['wins']} rescued / {result['losses']} broken"
+            print(f'  {name}: {result["neutral"]:.1%} -> {result["edited"]:.1%} ({result["gain_pp"]:+.2f} pp){changes}')
 
 
 def run_tasks(budget=2048):
