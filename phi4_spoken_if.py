@@ -1,0 +1,366 @@
+"""Spoken Phi-4, 1024 tokens. Optional DIFFA wording is isolated from native results."""
+import argparse
+import fcntl
+import gzip
+import json
+import os
+from pathlib import Path
+import shutil
+from statistics import mean
+import subprocess
+import sys
+
+from bbh_candidate_adapters import MODELS
+from run_queues import kimi_phi_space as space
+from run_queues.kimi_spoken_audio import RUNS
+from run_queues.kimi_x2_after_qwen import OUT as HANDOFF, SCORER
+from v2 import examples
+from v2.benchmarks import ifeval, ifbench, mathif, pbif
+from v2.experiment import row_id, save_tensor
+from v2.recordings import clip_path
+from v2.scoring import paired, paired_mean
+from v2.utils import ROOT, digest, freeze, gpu, lock, write_json
+
+DIFFA_WORDING = '--diffa-wording' in sys.argv[1:]
+OUT = ROOT / 'outputs' / ('phi4-spoken-diffa-prompt-1024' if DIFFA_WORDING else 'phi4-spoken-native-1024')
+PHI = ROOT / '.venv-bbh-phi4/bin/python'
+FOLLOWUP = ROOT / 'outputs/kimi-spoken-ifeval-1k-angry-l02-l12'
+MODEL = MODELS['phi4']
+MANIFEST = ROOT / 'data/kimi-spoken-if-source.json.gz'
+TASKS = {'ifeval': ifeval, 'ifbench': ifbench, 'mathif': mathif, 'pbif': pbif}
+SIZES = dict(ifeval=508, ifbench=300, mathif=420, pbif=198)
+METRICS = dict(ifeval=('strict_prompt', 'loose_prompt'), ifbench=('strict_prompt', 'loose_prompt'),
+               mathif=('correct', 'hard', 'soft'), pbif=('constraints', 'all_seven'))
+INSTRUCTION = 'Follow the instructions in the audio.'
+NATIVE = '<|user|><|audio_1|>' + INSTRUCTION + '<|end|><|assistant|>'
+ALIGNED = '<|user|>This is the audio: <|audio_1|>. ' + INSTRUCTION + '<|end|><|assistant|>'
+CHAT = ALIGNED if DIFFA_WORDING else NATIVE
+NATURAL = ('neutral', 'angry')
+EDITS = {'L11': [[11, 'answer']], 'L0+L11': [[0, 'audio'], [11, 'answer']]}
+ARMS = (*NATURAL, *EDITS)
+
+
+def read(path):
+    return json.loads(path.read_text())
+
+
+class AlignedProcessor:
+    """Adapt the legacy generator locally without changing other Phi experiments."""
+    def __init__(self, processor):
+        self.processor = processor
+        self.batch_decode = processor.batch_decode
+
+    def __call__(self, *, text, **kwargs):
+        if text != NATIVE:
+            raise ValueError('Unexpected Phi user template')
+        return self.processor(text=ALIGNED, **kwargs)
+
+
+def prepare(task):
+    src, out = RUNS / task, OUT / task
+    plan = read(src / 'plan.json')
+    sha = digest(src / 'plan.json')
+    with gzip.open(MANIFEST, 'rt') as stream:
+        reference = json.load(stream)[task]
+    if (plan['benchmark'] != task or plan['placement'] != 'spoken' or plan['voice'] != 'en-US-JennyNeural'
+            or len(plan['bank']) != SIZES[task] or plan['bank'] != reference['bank']):
+        raise ValueError(f'Unexpected spoken input bank in {src}')
+    if not (out / 'split.json').exists():
+        examples.canonical_split(out, plan)
+    fit, test = examples.split_ids(out / 'split.json', plan['bank'], task)
+    if len(fit) != len(test) or len(fit) + len(test) != SIZES[task]:
+        raise ValueError('Expected the complete half/half split')
+    orders = list(pbif.ORDERS) if task == 'pbif' else ['']
+    records = {}
+    for r in plan['records']:
+        if r['style'] not in NATURAL:
+            continue
+        key = r['question_id'], r['order'], r['style']
+        if key in records or r['prompt'] != INSTRUCTION or plan['requests'][r['clip']]['style'] != r['style']:
+            raise ValueError(f'Invalid input {key}')
+        records[key] = r
+    if set(records) != {(q, o, s) for q in fit + test for o in orders for s in NATURAL}:
+        raise ValueError(f'Incomplete spoken {task} plan')
+    # Only share input recordings. All natural controls come from Phi.
+    expected = {(q,o,s): h for q,o,s,h,_ in reference['clips'] if s in NATURAL}
+    hashes = {r['clip']: expected[key] for key,r in records.items()}
+    if len(hashes) != len(records) or not all(hashes.values()):
+        raise ValueError(f'Missing {task} recording hashes')
+    spec = dict(task=task, source=sha, hashes=hashes, model=MODEL, seed=42, prompt=CHAT,
+                budget=1024, fit=fit, test=test, orders=orders, edits=EDITS,
+                direction='angry-minus-neutral', strength=-1, groups=['answer', 'audio'])
+    freeze(out / 'protocol.json', spec)
+    return spec, records, digest(out / 'protocol.json')
+
+
+def audio(task, spec, record):
+    clip = record['clip']
+    path = clip_path(RUNS / task, clip)
+    expected = spec['hashes'][clip]
+    if read(path.with_suffix('.json'))['audio_sha256'] != expected:
+        raise ValueError(f'Changed input: {path}')
+    return dict(audio_file=str(path), audio_sha256=expected)
+
+
+def check(task):
+    spec, records, _ = prepare(task)
+    for r in records.values():
+        audio(task, spec, r)
+    print(f'{task}: {len(records)} verified WAVs, {len(spec["fit"])} fit / {len(spec["test"])} test, '
+          f'{len(records) + 2*len(spec["test"])*len(spec["orders"])} generations.', flush=True)
+
+
+def answer(out, key, arm, protocol):
+    path = out / 'answers' / arm / (key + '.json')
+    if not path.exists():
+        return None
+    a = read(path)
+    if (a.get('protocol'), a.get('key'), a.get('arm')) != (protocol, key, arm) or not isinstance(a.get('response'), str):
+        raise ValueError(f'Incompatible answer {path}')
+    return a['response']
+
+
+def save(out, key, arm, protocol, trace):
+    write_json(out / 'answers' / arm / (key + '.json'),
+               dict(protocol=protocol, key=key, arm=arm, response=trace['response'],
+                    response_tokens=trace['response_tokens']))
+
+
+def fit_vectors(task, spec, records, receipt, generate):
+    import torch
+    out = OUT / task
+    deltas = []
+    for i, q in enumerate(spec['fit'], 1):
+        for order in spec['orders']:
+            key = row_id(records[q, order, 'neutral'])
+            path = out / 'pairs' / (key + '.pt')
+            if not path.exists():
+                traces = {}
+                for style in NATURAL:
+                    r = records[q, order, style]
+                    trace = generate(audio(task, spec, r), collect=True, capture_layers=[0, 11])
+                    traces[style] = {k: trace[k] for k in ('means', 'response', 'response_tokens')}
+                save_tensor(path, dict(protocol=receipt, key=key, traces=traces))
+            pair = torch.load(path, map_location='cpu', weights_only=True)
+            if (pair['protocol'], pair['key']) != (receipt, key):
+                raise ValueError(f'Incompatible fit pair {path}')
+            if set(pair['traces']) != set(NATURAL):
+                raise ValueError(f'Incomplete fit pair {path}')
+            for style, trace in pair['traces'].items():
+                v = trace['means']
+                if v.shape != (2, 2, 3072) or not v.isfinite().all():
+                    raise ValueError(f'Invalid activation shape or values in {path}')
+                previous = answer(out, key, style, receipt)
+                if previous is None:
+                    save(out, key, style, receipt, trace)
+                elif previous != trace['response']:
+                    raise ValueError(f'Fit answer changed: {key}')
+            deltas.append(pair['traces']['angry']['means'] - pair['traces']['neutral']['means'])
+        print(f'{task}: fit {i}/{len(spec["fit"])}', flush=True)
+    values = torch.stack(deltas).mean(0)
+    path = out / 'vectors.pt'
+    if path.exists():
+        old = torch.load(path, map_location='cpu', weights_only=True)
+        if old['protocol'] != receipt or not torch.equal(old['means'], values):
+            raise ValueError(f'Changed directions in {path}')
+    else:
+        save_tensor(path, dict(protocol=receipt, means=values))
+    return {(0, 'audio'): values[0, 1], (11, 'answer'): values[1, 0]}
+
+
+def generate_task(task, generate):
+    spec, records, receipt = prepare(task)
+    out = OUT / task
+    vectors = fit_vectors(task, spec, records, receipt, generate)
+    for i, q in enumerate(spec['test'], 1):
+        for order in spec['orders']:
+            key = row_id(records[q, order, 'neutral'])
+            for arm in ARMS:
+                if answer(out, key, arm, receipt) is not None:
+                    continue
+                style = 'angry' if arm == 'angry' else 'neutral'
+                edits = [dict(layer=l, group=g, strength=spec['strength'], direction=vectors[l, g])
+                         for l, g in EDITS.get(arm, [])]
+                trace = generate(audio(task, spec, records[q, order, style]), interventions=edits or None)
+                save(out, key, arm, receipt, trace)
+        print(f'{task}: test {i}/{len(spec["test"])}', flush=True)
+
+
+def generate(task):
+    import phi4_all_layer_diagnostic as hooks
+    if hooks.GROUPS != ('answer', 'audio'):
+        raise ValueError('Unexpected activation group order')
+    with gpu():
+        native = hooks.engine.NativePhi(11)
+        if DIFFA_WORDING:
+            native.processor = AlignedProcessor(native.processor)
+        generate_task(task, lambda r, **kw: hooks.generate(native, r, INSTRUCTION, max_new_tokens=1024, **kw))
+
+def complete(task):
+    out = OUT / task
+    return ((out / 'paired.json').is_file() and (out / 'protocol.json').is_file()
+            and read(out / 'paired.json')['protocol'] == digest(out / 'protocol.json'))
+
+
+def score(task, live=False):
+    spec, records, receipt = prepare(task)
+    out, src = OUT / task, RUNS / task
+    bank = read(src / 'plan.json')['bank']
+    results = {}
+    for order in spec['orders']:
+        batches = {a: [] for a in ARMS}
+        ids = {a: [] for a in ARMS}
+        test = set(spec['test'])
+        for q in spec['fit'] + spec['test']:
+            r = records[q, order, 'neutral']
+            arms = ARMS if q in test else NATURAL
+            texts = {a: answer(out, row_id(r), a, receipt) for a in arms}
+            if not live and None in texts.values():
+                raise ValueError(f'Missing answer for {task} {order} {q}')
+            for arm, text in texts.items():
+                if text is not None:
+                    ids[arm].append(q)
+                    batches[arm].append(dict(r, response=text))
+        values = {}
+        for arm, rows in batches.items():
+            scores = TASKS[task].score(src / 'release', bank, rows) if rows else []
+            values[arm] = dict(zip(ids[arm], scores, strict=True))
+        for label, cohort, arms in [('natural', spec['fit'] + spec['test'], NATURAL),
+                                     ('test', spec['test'], ARMS)]:
+            common = [q for q in cohort if all(q in values[a] for a in arms)]
+            if not common:
+                continue
+            for metric in METRICS[task]:
+                for ref, arm in [('neutral', a) for a in arms[1:]] + ([('L11', 'L0+L11')] if label == 'test' else []):
+                    pairs = [(values[ref][q][metric], values[arm][q][metric]) for q in common]
+                    delta = [b-a for a,b in pairs]
+                    stats = {}
+                    if not live:
+                        stats = paired_mean(delta) if metric in ('soft','constraints') else paired(pairs)
+                    stats.update(n=len(common), baseline=mean(a for a,b in pairs),
+                                 rate=mean(b for a,b in pairs), gain_pp=100*mean(delta))
+                    name = ' '.join(filter(None, (order, label, metric, arm, 'vs', ref)))
+                    results[name] = stats
+    if not live:
+        write_json(out / 'paired.json', dict(protocol=receipt, results=results))
+    return results
+
+
+def summary(task):
+    out = OUT / task
+    if not (out / 'protocol.json').exists():
+        print(f'{task}: pending')
+        return
+    spec = read(out / 'protocol.json')
+    n = len(spec['orders']) * len(spec['test'])
+    progress = []
+    for arm in ARMS:
+        done = len(list((out / 'answers' / arm).glob('*.json')))
+        progress.append(f'{arm} {done}/{2*n if arm in NATURAL else n}')
+    final = complete(task)
+    print(f'{task} {"scored" if final else "live"}: ' + ', '.join(progress), flush=True)
+    results = read(out / 'paired.json')['results'] if final else score(task, live=True)
+    for name, r in results.items():
+        detail = ''
+        if final:
+            ci = r.get('ci95_gain_pp', r.get('ci95_pp'))
+            p = r.get('mcnemar_exact_p', r.get('p'))
+            if 'wins' in r:
+                detail += f", {r['wins']} rescued / {r['losses']} broken"
+            if ci is not None:
+                detail += f', 95% CI [{ci[0]:+.2f}, {ci[1]:+.2f}] pp, p={p:.4g}'
+        print(f"  {name} N={r['n']}: {r['baseline']:.1%} -> {r['rate']:.1%} ({r['gain_pp']:+.2f} pp){detail}")
+
+
+def space_needed():
+    folder = space.HUB / ('models--' + MODEL['model'].replace('/', '--')) / 'snapshots' / MODEL['revision']
+    cached = sum(p.stat().st_size for p in folder.rglob('*.safetensors') if p.is_file())
+    return max(0, int(MODEL['weights_gib'] * space.GIB) - cached) + (4 if PHI.is_file() else 15) * space.GIB
+
+
+def command(python, action, *tasks):
+    args = [python, '-u', __file__, action, *tasks]
+    if DIFFA_WORDING:
+        args.append('--diffa-wording')
+    return args
+
+
+def worker(tasks):
+    print('Waiting for the Kimi follow-up and shared queue lock.', flush=True)
+    with lock(FOLLOWUP / 'worker.lock', wait=True), lock(HANDOFF / 'queue.lock', wait=True):
+        pending = [t for t in tasks if not complete(t)]
+        if not pending:
+            print('All requested tasks already scored.')
+            return
+        for task in pending:
+            check(task)
+        os.environ.update(HF_HOME=str(space.HUB.parent), HF_HUB_CACHE=str(space.HUB),
+                          HUGGINGFACE_HUB_CACHE=str(space.HUB), HF_HUB_DISABLE_XET='1',
+                          HF_HUB_OFFLINE='0', TRANSFORMERS_OFFLINE='0')
+        os.environ.pop('TRANSFORMERS_CACHE', None)
+        needed = space_needed()
+        free = shutil.disk_usage(ROOT).free
+        if free < needed:
+            raise RuntimeError(f'Phi needs about {needed/space.GIB:.1f} GiB, {free/space.GIB:.1f} free. '
+                               'No files deleted. Free space and run start again.')
+        verify = [PHI, '-c', 'import torch, transformers, peft, phi4_all_layer_diagnostic; '
+                  'assert transformers.__version__=="4.48.2" and torch.__version__.split("+")[0]=="2.6.0"']
+        if not PHI.is_file() or subprocess.run(verify, cwd=ROOT).returncode:
+            subprocess.run(['bash', 'setup_bbh_candidate.sh', 'phi4'], cwd=ROOT, check=True)
+            subprocess.run(verify, cwd=ROOT, check=True)
+        for task in pending:
+            for python, action in [(PHI, 'generate'), (SCORER, 'score')]:
+                subprocess.run(command(python, action, task), cwd=ROOT, check=True)
+            if not complete(task):
+                raise RuntimeError(f'No verified scores for {task}')
+
+
+def start(tasks):
+    if ROOT.parent != Path('/workspace') or not SCORER.is_file():
+        raise RuntimeError('Run on Phi with the existing .venv-diffa scoring environment.')
+    OUT.mkdir(parents=True, exist_ok=True)
+    with (OUT / 'worker.lock').open('a') as lease, (OUT / 'run.log').open('a') as log:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f'Already queued. Log: {log.name}')
+            return
+        child = subprocess.Popen(command(sys.executable, 'worker', *tasks), cwd=ROOT,
+                                 pass_fds=(lease.fileno(),), start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+        print(f'Queued {", ".join(tasks)} on Phi, PID {child.pid}. Log: {log.name}')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['check', 'start', 'worker', 'generate', 'score', 'summary'])
+    parser.add_argument('tasks', nargs='*')
+    parser.add_argument('--diffa-wording', action='store_true',
+                        help='Add the DIFFA wrapper text in a separate run directory')
+    args = parser.parse_args()
+    tasks = args.tasks or (list(TASKS) if DIFFA_WORDING or (args.action == 'summary' and (OUT/'ifeval').exists())
+                           else ['ifbench', 'mathif', 'pbif'])
+    if not set(tasks) <= TASKS.keys() or len(tasks) != len(set(tasks)):
+        parser.error('Use distinct tasks from ' + ', '.join(TASKS))
+    if args.action == 'start':
+        start(tasks)
+    elif args.action == 'worker':
+        worker(tasks)
+    elif args.action == 'check':
+        for t in tasks:
+            check(t)
+        print(f'Disk: {shutil.disk_usage(ROOT).free/space.GIB:.1f} GiB free, about {space_needed()/space.GIB:.1f} GiB needed.')
+    elif args.action == 'summary':
+        for t in tasks:
+            summary(t)
+    elif len(tasks) != 1:
+        parser.error('Supply one task for generation or scoring')
+    elif args.action == 'generate':
+        generate(tasks[0])
+    else:
+        score(tasks[0])
+        summary(tasks[0])
+
+
+if __name__ == '__main__':
+    main()
