@@ -5,15 +5,18 @@ import gzip
 import json
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 from statistics import mean
 import subprocess
 import sys
+import time
 
 from bbh_candidate_adapters import MODELS
 from run_queues import kimi_phi_space as space
 from run_queues.kimi_spoken_audio import RUNS
-from run_queues.kimi_x2_after_qwen import OUT as HANDOFF, SCORER
+from run_queues.kimi_x2_after_qwen import KIMI_PYTHON, OUT as HANDOFF, SCORER
 from v2 import examples
 from v2.benchmarks import ifeval, ifbench, mathif, pbif
 from v2.experiment import row_id, save_tensor
@@ -285,37 +288,123 @@ def command(python, action, *tasks):
     return args
 
 
-def worker(tasks):
-    print('Waiting for the Kimi follow-up and shared queue lock.', flush=True)
-    with lock(FOLLOWUP / 'worker.lock', wait=True), lock(HANDOFF / 'queue.lock', wait=True):
-        pending = [t for t in tasks if not complete(t)]
-        if not pending:
-            print('All requested tasks already scored.')
-            return
-        for task in pending:
-            check(task)
-        os.environ.update(HF_HOME=str(space.HUB.parent), HF_HUB_CACHE=str(space.HUB),
-                          HUGGINGFACE_HUB_CACHE=str(space.HUB), HF_HUB_DISABLE_XET='1',
-                          HF_HUB_OFFLINE='0', TRANSFORMERS_OFFLINE='0')
-        os.environ.pop('TRANSFORMERS_CACHE', None)
-        needed = space_needed()
-        free = shutil.disk_usage(ROOT).free
-        if free < needed:
-            raise RuntimeError(f'Phi needs about {needed/space.GIB:.1f} GiB, {free/space.GIB:.1f} free. '
-                               'No files deleted. Free space and run start again.')
-        verify = [PHI, '-c', 'import torch, transformers, peft, phi4_all_layer_diagnostic; '
-                  'assert transformers.__version__=="4.48.2" and torch.__version__.split("+")[0]=="2.6.0"']
-        if not PHI.is_file() or subprocess.run(verify, cwd=ROOT).returncode:
-            subprocess.run(['bash', 'setup_bbh_candidate.sh', 'phi4'], cwd=ROOT, check=True)
-            subprocess.run(verify, cwd=ROOT, check=True)
-        for task in pending:
-            for python, action in [(PHI, 'generate'), (SCORER, 'score')]:
-                subprocess.run(command(python, action, task), cwd=ROOT, check=True)
-            if not complete(task):
-                raise RuntimeError(f'No verified scores for {task}')
+def stop_exact(python, script, *args):
+    """Match the queue's exact Python child in this checkout."""
+    expected = b'\0'.join(map(os.fsencode, [python, '-u', ROOT / script, *args])) + b'\0'
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if (proc/'cmdline').read_bytes() != expected or (proc/'cwd').readlink() != ROOT:
+                continue
+            pid = int(proc.name)
+            print(f'Stopping PID {pid}: {script} {" ".join(args)}', flush=True)
+            if not (hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal')):
+                # Some conda builds lack pidfds. Recheck via the same open /proc directory
+                # so a recycled PID cannot match a new process during the wait.
+                with (proc/'cmdline').open('rb', buffering=0) as cmd:
+                    if cmd.read() != expected:
+                        continue
+                    os.kill(pid, signal.SIGTERM)
+                    deadline = time.monotonic() + 30
+                    while os.pread(cmd.fileno(), 1, 0):
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f'PID {pid} has not exited. No forced kill attempted.')
+                        time.sleep(0.2)
+                continue
+            fd = os.pidfd_open(pid)
+            try:
+                if (proc/'cmdline').read_bytes() != expected:
+                    continue
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                poll = select.poll()
+                poll.register(fd, select.POLLIN)
+                if not poll.poll(30000):
+                    raise TimeoutError(f'PID {proc.name} has not exited. No forced kill attempted.')
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, ProcessLookupError):
+            continue
 
 
-def start(tasks):
+def preflight(tasks, release):
+    for task in tasks:
+        check(task)
+    if not PHI.is_file() and (not shutil.which('conda') or not (ROOT/'setup_bbh_candidate.sh').is_file()):
+        raise RuntimeError('Need conda and setup_bbh_candidate.sh to install Phi.')
+    needed = space_needed()
+    free = shutil.disk_usage(ROOT).free
+    available = free
+    if free < needed and release:
+        blobs = set()
+        for repo, revision in space.KIMI.items():
+            folder = space.HUB / ('models--' + repo)
+            for p in (folder/'snapshots'/revision).rglob('*'):
+                if p.suffix in ('.safetensors', '.bin', '.pt', '.pth') and p.is_symlink() and p.is_file():
+                    blob = p.resolve()
+                    if blob.parent == folder/'blobs' and blob.stat().st_nlink == 1:
+                        blobs.add(blob)
+        available += sum(p.stat().st_blocks * 512 for p in blobs)
+    print(f'Phi disk: {free/space.GIB:.1f} GiB free, about {needed/space.GIB:.1f} needed, '
+          f'{(available-free)/space.GIB:.1f} potentially reclaimable.', flush=True)
+    if available < needed:
+        raise RuntimeError('Insufficient disk for Phi. Kimi left untouched.')
+
+
+def worker(tasks, replace=False, release=False):
+    pending = [t for t in tasks if not complete(t)]
+    if not pending:
+        print('All requested tasks already scored.')
+        return
+    if replace or release:
+        if ROOT.parent != Path('/workspace') or not SCORER.is_file():
+            raise RuntimeError('Run the Kimi handoff on Phi.')
+        preflight(pending, release)
+    if replace:
+        # The conditional worker can take queue.lock the moment the main worker exits.
+        stop_exact(SCORER, 'kimi_ifeval_l02_l12.py', 'worker')
+        stop_exact(KIMI_PYTHON, 'kimi_ifeval_l02_l12.py', 'generate')
+    with lock(FOLLOWUP / 'worker.lock', wait=True):
+        if replace:
+            # The parent uses check=True, so termination ends the queue before the next task.
+            for task in TASKS:
+                for python, action in [(KIMI_PYTHON, 'generate'), (SCORER, 'score')]:
+                    stop_exact(python, 'kimi_spoken_l12.py', action, task, '--budget', '1024')
+        print('Waiting for the shared queue lock.', flush=True)
+        with lock(HANDOFF / 'queue.lock', wait=True):
+            if not (replace or release):
+                for task in pending:
+                    check(task)
+            run_pending(pending, release)
+
+
+def run_pending(pending, release):
+    os.environ.update(HF_HOME=str(space.HUB.parent), HF_HUB_CACHE=str(space.HUB),
+                      HUGGINGFACE_HUB_CACHE=str(space.HUB), HF_HUB_DISABLE_XET='1',
+                      HF_HUB_OFFLINE='0', TRANSFORMERS_OFFLINE='0')
+    os.environ.pop('TRANSFORMERS_CACHE', None)
+    needed = space_needed()
+    if release and shutil.disk_usage(ROOT).free < needed:
+        with gpu():
+            for repo, revision in space.KIMI.items():
+                if shutil.disk_usage(ROOT).free >= needed:
+                    break
+                space.reclaim_weights(repo.replace('--', '/', 1), needed, revision=revision)
+    free = shutil.disk_usage(ROOT).free
+    if free < needed:
+        raise RuntimeError(f'Phi needs about {needed/space.GIB:.1f} GiB, {free/space.GIB:.1f} free. '
+                           'Free space and run start again.')
+    verify = [PHI, '-c', 'import torch, transformers, peft, phi4_all_layer_diagnostic; '
+              'assert transformers.__version__=="4.48.2" and torch.__version__.split("+")[0]=="2.6.0"']
+    if not PHI.is_file() or subprocess.run(verify, cwd=ROOT).returncode:
+        subprocess.run(['bash', 'setup_bbh_candidate.sh', 'phi4'], cwd=ROOT, check=True)
+        subprocess.run(verify, cwd=ROOT, check=True)
+    for task in pending:
+        for python, action in [(PHI, 'generate'), (SCORER, 'score')]:
+            subprocess.run(command(python, action, task), cwd=ROOT, check=True)
+        if not complete(task):
+            raise RuntimeError(f'No verified scores for {task}')
+
+
+def start(tasks, replace=False, release=False):
     if ROOT.parent != Path('/workspace') or not SCORER.is_file():
         raise RuntimeError('Run on Phi with the existing .venv-diffa scoring environment.')
     OUT.mkdir(parents=True, exist_ok=True)
@@ -325,7 +414,12 @@ def start(tasks):
         except BlockingIOError:
             print(f'Already queued. Log: {log.name}')
             return
-        child = subprocess.Popen(command(sys.executable, 'worker', *tasks), cwd=ROOT,
+        cmd = command(sys.executable, 'worker', *tasks)
+        if replace:
+            cmd.append('--replace-kimi-1k')
+        if release:
+            cmd.append('--release-kimi-weights')
+        child = subprocess.Popen(cmd, cwd=ROOT,
                                  pass_fds=(lease.fileno(),), start_new_session=True,
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         print(f'Queued {", ".join(tasks)} on Phi, PID {child.pid}. Log: {log.name}')
@@ -337,15 +431,21 @@ def main():
     parser.add_argument('tasks', nargs='*')
     parser.add_argument('--diffa-wording', action='store_true',
                         help='Add the DIFFA wrapper text in a separate run directory')
+    parser.add_argument('--replace-kimi-1k', action='store_true',
+                        help='After preflight stop spoken Kimi L12 1k and its optional L02/L12 follow-up')
+    parser.add_argument('--release-kimi-weights', action='store_true',
+                        help='If short of disk, evict verified Kimi checkpoint files after acquiring the GPU')
     args = parser.parse_args()
+    if (args.replace_kimi_1k or args.release_kimi_weights) and args.action not in ('start', 'worker'):
+        parser.error('Handoff options require start or worker')
     tasks = args.tasks or (list(TASKS) if DIFFA_WORDING or (args.action == 'summary' and (OUT/'ifeval').exists())
                            else ['ifbench', 'mathif', 'pbif'])
     if not set(tasks) <= TASKS.keys() or len(tasks) != len(set(tasks)):
         parser.error('Use distinct tasks from ' + ', '.join(TASKS))
     if args.action == 'start':
-        start(tasks)
+        start(tasks, args.replace_kimi_1k, args.release_kimi_weights)
     elif args.action == 'worker':
-        worker(tasks)
+        worker(tasks, args.replace_kimi_1k, args.release_kimi_weights)
     elif args.action == 'check':
         for t in tasks:
             check(t)
