@@ -89,16 +89,51 @@ class PhiSpokenTests(unittest.TestCase):
               patch.object(run, 'preflight', side_effect=ValueError('bad audio')) as check,
               patch.object(run, 'stop_exact') as stop, patch.object(run, 'run_pending') as launch):
             with self.assertRaisesRegex(ValueError, 'bad audio'):
-                run.worker(['mathif'], True, True)
+                run.worker(['mathif'], True, run.space.KIMI)
             stop.assert_not_called()
             launch.assert_not_called()
             check.side_effect = None
-            run.worker(['mathif'], True, True)
+            run.worker(['mathif'], True, run.space.KIMI)
             calls = [c.args for c in stop.call_args_list]
             self.assertEqual([c[2] for c in calls[:2]], ['worker', 'generate'])
             self.assertTrue(all(c[1]=='kimi_ifeval_l02_l12.py' for c in calls[:2]))
             self.assertTrue(all(c[1]=='kimi_spoken_l12.py' and c[-1]=='1024' for c in calls[2:]))
-            launch.assert_called_once_with(['mathif'], True)
+            launch.assert_called_once_with(['mathif'], run.space.KIMI)
+
+    def test_cache_estimate_only_counts_pinned_private_blobs_once(self):
+        folder = self.root / 'models--Qwen--Qwen2.5-Omni-7B'
+        snap = folder / 'snapshots' / run.qwen.REVISION
+        snap.mkdir(parents=True)
+        blob = folder / 'blobs' / ('a'*64)
+        blob.parent.mkdir()
+        blob.write_bytes(b'x'*65536)
+        (snap/'model.safetensors').symlink_to(blob)
+        (snap/'duplicate.bin').symlink_to(blob)
+        (snap/'missing.bin').symlink_to(folder/'blobs'/'missing')
+        (snap/'real.bin').write_bytes(b'x'*65536)
+        size = blob.stat().st_blocks * 512
+        with (patch.object(run.space, 'HUB', self.root),
+              patch.object(run, 'space_needed', return_value=size),
+              patch.object(run.shutil, 'disk_usage', return_value=Mock(free=0)),
+              patch.object(run.space, 'reclaim_weights') as evict):
+            with self.assertRaisesRegex(RuntimeError, 'Kimi left untouched'):
+                run.disk_check(run.release_candidates(True, False))
+            selected = run.release_candidates(True, True)
+            run.disk_check(selected)
+            self.assertEqual(run.reclaimable('Qwen--Qwen2.5-Omni-7B',run.qwen.REVISION), size)
+            os.link(blob, self.root/'shared')
+            with self.assertRaises(RuntimeError):
+                run.disk_check(selected)
+            evict.assert_not_called()
+
+    def test_no_background_start_when_space_is_short(self):
+        with (patch.multiple(run, ROOT=Path('/workspace/repo'), SCORER=Path(sys.executable)),
+              patch.object(run, 'disk_check', side_effect=RuntimeError('Short by 1 GiB')) as check,
+              patch.object(run.subprocess, 'Popen') as launch):
+            with self.assertRaisesRegex(RuntimeError, 'Short by'):
+                run.start(['mathif'], True, True, True)
+            check.assert_called_once_with(run.release_candidates(True, True))
+            launch.assert_not_called()
 
     def test_release_only_when_needed_and_opted_in(self):
         with (patch.dict(os.environ), patch.object(run, 'space_needed', return_value=100),
@@ -106,17 +141,24 @@ class PhiSpokenTests(unittest.TestCase):
               patch.object(run, 'gpu') as gpu, patch.object(run.space, 'reclaim_weights') as release,
               patch.object(run.subprocess, 'run', return_value=Mock(returncode=0))):
             with self.assertRaisesRegex(RuntimeError, 'Free space'):
-                run.run_pending([], False)
+                run.run_pending([], {})
             release.assert_not_called()
             disk.return_value.free = 200
-            run.run_pending([], True)
+            run.run_pending([], run.space.KIMI)
             release.assert_not_called()
             disk.return_value.free = 10
             release.side_effect = lambda *a, **kw: setattr(disk.return_value, 'free', 200)
-            run.run_pending([], True)
+            run.run_pending([], run.release_candidates(True, True))
             gpu.assert_called_once()
             repo, rev = next(iter(run.space.KIMI.items()))
             release.assert_called_once_with(repo.replace('--','/',1),100,revision=rev)
+            release.reset_mock()
+            release.side_effect = None
+            disk.return_value.free = 10
+            with self.assertRaisesRegex(RuntimeError, 'Free space'):
+                run.run_pending([], run.release_candidates(True, True))
+            self.assertEqual(release.call_count, len(run.space.KIMI)+1)
+            release.assert_called_with(run.qwen.MODEL,100,revision=run.qwen.REVISION)
 
     def test_native_capture_edits_resume_and_paired_summary(self):
         task = 'ifbench'

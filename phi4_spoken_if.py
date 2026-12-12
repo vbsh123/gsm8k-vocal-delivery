@@ -14,6 +14,7 @@ import sys
 import time
 
 from bbh_candidate_adapters import MODELS
+import qwen_omni_text as qwen
 from run_queues import kimi_phi_space as space
 from run_queues.kimi_spoken_audio import RUNS
 from run_queues.kimi_x2_after_qwen import KIMI_PYTHON, OUT as HANDOFF, SCORER
@@ -325,31 +326,50 @@ def stop_exact(python, script, *args):
             continue
 
 
+def release_candidates(kimi, omni):
+    candidates = {}
+    if kimi:
+        candidates.update(space.KIMI)
+    if omni:
+        candidates[qwen.MODEL.replace('/', '--')] = qwen.REVISION
+    return candidates
+
+
+def reclaimable(repo, revision):
+    folder = space.HUB / ('models--' + repo)
+    blobs = set()
+    for p in (folder/'snapshots'/revision).rglob('*'):
+        if p.suffix in ('.safetensors', '.bin', '.pt', '.pth') and p.is_symlink() and p.is_file():
+            blob = p.resolve()
+            if blob.parent == folder/'blobs' and blob.stat().st_nlink == 1:
+                blobs.add(blob)
+    return sum(p.stat().st_blocks * 512 for p in blobs)
+
+
+def disk_check(release):
+    needed = space_needed()
+    free = shutil.disk_usage(ROOT).free
+    available = free
+    for repo, revision in release.items():
+        size = reclaimable(repo, revision)
+        print(f'{repo}: {size/space.GIB:.2f} GiB potentially reclaimable.', flush=True)
+        available += size
+    gap = max(0, needed - available)
+    print(f'Phi disk: {free/space.GIB:.2f} GiB free, about {needed/space.GIB:.2f} needed, '
+          f'{gap/space.GIB:.2f} GiB projected shortfall.', flush=True)
+    if gap:
+        raise RuntimeError(f'Insufficient disk for Phi. Short by {gap/space.GIB:.2f} GiB. Kimi left untouched.')
+
+
 def preflight(tasks, release):
     for task in tasks:
         check(task)
     if not PHI.is_file() and (not shutil.which('conda') or not (ROOT/'setup_bbh_candidate.sh').is_file()):
         raise RuntimeError('Need conda and setup_bbh_candidate.sh to install Phi.')
-    needed = space_needed()
-    free = shutil.disk_usage(ROOT).free
-    available = free
-    if free < needed and release:
-        blobs = set()
-        for repo, revision in space.KIMI.items():
-            folder = space.HUB / ('models--' + repo)
-            for p in (folder/'snapshots'/revision).rglob('*'):
-                if p.suffix in ('.safetensors', '.bin', '.pt', '.pth') and p.is_symlink() and p.is_file():
-                    blob = p.resolve()
-                    if blob.parent == folder/'blobs' and blob.stat().st_nlink == 1:
-                        blobs.add(blob)
-        available += sum(p.stat().st_blocks * 512 for p in blobs)
-    print(f'Phi disk: {free/space.GIB:.1f} GiB free, about {needed/space.GIB:.1f} needed, '
-          f'{(available-free)/space.GIB:.1f} potentially reclaimable.', flush=True)
-    if available < needed:
-        raise RuntimeError('Insufficient disk for Phi. Kimi left untouched.')
+    disk_check(release)
 
 
-def worker(tasks, replace=False, release=False):
+def worker(tasks, replace, release):
     pending = [t for t in tasks if not complete(t)]
     if not pending:
         print('All requested tasks already scored.')
@@ -384,7 +404,7 @@ def run_pending(pending, release):
     needed = space_needed()
     if release and shutil.disk_usage(ROOT).free < needed:
         with gpu():
-            for repo, revision in space.KIMI.items():
+            for repo, revision in release.items():
                 if shutil.disk_usage(ROOT).free >= needed:
                     break
                 space.reclaim_weights(repo.replace('--', '/', 1), needed, revision=revision)
@@ -404,7 +424,7 @@ def run_pending(pending, release):
             raise RuntimeError(f'No verified scores for {task}')
 
 
-def start(tasks, replace=False, release=False):
+def start(tasks, replace=False, release=False, release_qwen=False):
     if ROOT.parent != Path('/workspace') or not SCORER.is_file():
         raise RuntimeError('Run on Phi with the existing .venv-diffa scoring environment.')
     OUT.mkdir(parents=True, exist_ok=True)
@@ -414,11 +434,18 @@ def start(tasks, replace=False, release=False):
         except BlockingIOError:
             print(f'Already queued. Log: {log.name}')
             return
+        if all(complete(t) for t in tasks):
+            print('All requested tasks already scored.')
+            return
+        if replace or release or release_qwen:
+            disk_check(release_candidates(release, release_qwen))
         cmd = command(sys.executable, 'worker', *tasks)
         if replace:
             cmd.append('--replace-kimi-1k')
         if release:
             cmd.append('--release-kimi-weights')
+        if release_qwen:
+            cmd.append('--release-qwen-weights')
         child = subprocess.Popen(cmd, cwd=ROOT,
                                  pass_fds=(lease.fileno(),), start_new_session=True,
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -435,21 +462,26 @@ def main():
                         help='After preflight stop spoken Kimi L12 1k and its optional L02/L12 follow-up')
     parser.add_argument('--release-kimi-weights', action='store_true',
                         help='If short of disk, evict verified Kimi checkpoint files after acquiring the GPU')
+    parser.add_argument('--release-qwen-weights', action='store_true',
+                        help='If still short of disk, allow eviction of verified Qwen Omni weights')
     args = parser.parse_args()
-    if (args.replace_kimi_1k or args.release_kimi_weights) and args.action not in ('start', 'worker'):
-        parser.error('Handoff options require start or worker')
+    release = release_candidates(args.release_kimi_weights, args.release_qwen_weights)
+    if args.replace_kimi_1k and args.action not in ('start', 'worker'):
+        parser.error('Replacement requires start or worker')
+    if release and args.action not in ('start', 'worker', 'check'):
+        parser.error('Cache options require start, worker or check')
     tasks = args.tasks or (list(TASKS) if DIFFA_WORDING or (args.action == 'summary' and (OUT/'ifeval').exists())
                            else ['ifbench', 'mathif', 'pbif'])
     if not set(tasks) <= TASKS.keys() or len(tasks) != len(set(tasks)):
         parser.error('Use distinct tasks from ' + ', '.join(TASKS))
     if args.action == 'start':
-        start(tasks, args.replace_kimi_1k, args.release_kimi_weights)
+        start(tasks, args.replace_kimi_1k, args.release_kimi_weights, args.release_qwen_weights)
     elif args.action == 'worker':
-        worker(tasks, args.replace_kimi_1k, args.release_kimi_weights)
+        worker(tasks, args.replace_kimi_1k, release)
     elif args.action == 'check':
         for t in tasks:
             check(t)
-        print(f'Disk: {shutil.disk_usage(ROOT).free/space.GIB:.1f} GiB free, about {space_needed()/space.GIB:.1f} GiB needed.')
+        disk_check(release)
     elif args.action == 'summary':
         for t in tasks:
             summary(t)
