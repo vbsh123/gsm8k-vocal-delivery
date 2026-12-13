@@ -1,11 +1,10 @@
 """Priority diagnostic for DIFFA flipped IFBench 1k. Resume the main sweep explicitly after review."""
 import argparse
 from collections import Counter
-from contextlib import nullcontext
 from hashlib import sha256
 import json
 import os
-from statistics import mean
+from statistics import mean, median
 
 import torch
 
@@ -53,6 +52,8 @@ def inputs():
             or len(records) != 150 or {r['question_id'] for r in records.values()} != test
             or queue.read(RUN/'split.json') != ref['split']):
         raise ValueError('Expected the original DIFFA 1k flipped IFBench split and checkpoint')
+    if any(type(ref['scores'].get(k, {}).get(m)) is not bool for k in records for m in METRICS):
+        raise ValueError('Missing archived neutral IFBench scores')
     clip, = {r['clip'] for r in records.values()}
     wav = queue.clip_path(RUN, clip)
     if digest(wav) != queue.overnight.natural.WAV_HASHES['neutral']:
@@ -89,21 +90,32 @@ def report_signs(bank, original):
             lo, hi = s['ci95_gain_pp']
             print(f"{emotion} {metric} −2 vs +2: {s['wins']} gained / {s['losses']} lost, "
                   f"{s['gain_pp']:+.2f} pp [{lo:+.2f}, {hi:+.2f}], exact p={s['mcnemar_exact_p']:.4g}")
-        counts, totals = Counter(), Counter()
+        counts, totals, word_rules = Counter(), Counter(), Counter()
+        gains = []
         for k, row in neg.items():
-            tags = {x.split(':')[0] for x in bank[row['record']['question_id']]['instruction_id_list']}
+            rules = bank[row['record']['question_id']]['instruction_id_list']
+            tags = {x.split(':')[0] for x in rules}
             family = '+'.join(sorted(tags))
             totals[family] += 1
             delta = int(row['metrics']['strict_prompt']) - int(pos[k]['metrics']['strict_prompt'])
             counts[family] += delta
+            if family == 'words':
+                word_rules['+'.join(sorted(set(rules)))] += delta
+            if delta == 1:
+                gains.append((len(row['response'].split()), len(pos[k]['response'].split())))
         print('  Net strict passes / prompts by family: ' +
               ', '.join(f'{k} {v:+d}/{totals[k]}' for k,v in sorted(counts.items())))
         print('  Mean words (−2 / +2): ' + ' / '.join(
             f"{mean(len(row['response'].split()) for row in rows.values()):.1f}" for rows in (neg, pos)))
+        if gains:
+            print(f'  Strict gains: {sum(a < b for a,b in gains)}/{len(gains)} shorter at −2, '
+                  f'{sum(a <= 5 for a,b in gains)} with ≤5 words. Median words (−2 / +2): '
+                  f'{median(a for a,b in gains):g} / {median(b for a,b in gains):g}')
+        print('  Words rules, net strict passes: ' + (', '.join(
+            f'{k} {v:+d}' for k,v in sorted(word_rules.items()) if v) or 'no net change'))
 
 
 def jobs(v):
-    yield 'replay', None
     for seed in SEEDS:
         yield f'random-{seed}', random_vector(v, seed)
 
@@ -133,13 +145,12 @@ def run_job(folder, records, bank, receipt, generate):
 
 
 def job_spec(spec, vec):
-    return dict(spec, applied_strength=0 if vec is None else -2,
-                random_sha256=None if vec is None else sha256(vec.numpy().tobytes()).hexdigest())
+    return dict(spec, applied_strength=-2, random_sha256=sha256(vec.numpy().tobytes()).hexdigest())
 
 
 def evaluate(data):
     from v2.diffa import Diffa
-    spec, bank, records, wav, v, original, archive = data
+    spec, bank, records, wav, v, _, _ = data
     with gpu(), torch.inference_mode():
         model = Diffa(1024, 'answer')
         if model.settings != spec['model']:
@@ -147,33 +158,30 @@ def evaluate(data):
         for label, vec in jobs(v):
             folder = OUT/label
             freeze(folder/'protocol.json', job_spec(spec, vec))
-            with (nullcontext() if vec is None else model.steer(31, vec, -2)):
+            with model.steer(31, vec, -2):
                 rows = run_job(folder, records, bank, digest(folder/'protocol.json'),
                                lambda r: model.generate(wav, r['prompt']))
             print(label, sum(r['metrics']['strict_prompt'] for r in rows.values()), 'strict passes', flush=True)
-            if vec is None:
-                drift = sum(rows[k]['metrics']['strict_prompt'] != archive[k]['strict_prompt'] for k in rows)
-                print(f'Neutral replay vs archived neutral: {drift} strict outcomes changed.', flush=True)
     summary(data)
 
 
-def case_report(bank, original, results):
+def case_report(bank, original, results, archive):
     """Keep the actual changed answers for manual checks of verifier-only improvements."""
-    replay = results['replay']
     cases = []
-    for k, base in replay.items():
-        neg, pos = original['happy', -2][k], original['happy', 2][k]
-        if len({r['metrics']['strict_prompt'] for r in (base, neg, pos)}) == 1:
+    for k, neg in original['happy', -2].items():
+        pos = original['happy', 2][k]
+        base = archive[k]['strict_prompt']
+        if base == neg['metrics']['strict_prompt'] == pos['metrics']['strict_prompt']:
             continue
-        q = base['record']['question_id']
+        q = neg['record']['question_id']
         cases.append(dict(question=q, instructions=bank[q]['instruction_id_list'],
-                          prompt=base['record']['prompt'],
+                          prompt=neg['record']['prompt'], neutral=dict(strict=base),
                           random_strict_passes=sum(rows[k]['metrics']['strict_prompt']
-                                                   for label,rows in results.items() if label != 'replay'),
-                          random_count=len(results)-1,
+                                                   for rows in results.values()),
+                          random_count=len(results),
                           **{name:dict(strict=row['metrics']['strict_prompt'],
                                        words=len(row['response'].split()), response=row['response'])
-                             for name,row in [('neutral',base),('minus2',neg),('plus2',pos)]}))
+                             for name,row in [('minus2',neg),('plus2',pos)]}))
     write_json(OUT/'changed-prompts.json', cases)
 
 
@@ -192,20 +200,17 @@ def summary(data):
             print(f"{label}: {len(list((folder/'answers').glob('*.json')))}/{len(records)} saved")
             continue
         results[label] = checked(read_rows(folder/'scores.jsonl'), records, digest(cfg))
-    print(f"Scored {len(results)}/{len(SEEDS)+1} control runs, including neutral replay.")
-    if 'replay' not in results:
-        return
-    case_report(bank, original, results)
-    happy, replay = original['happy', -2], results['replay']
+    print(f"Scored {len(results)}/{len(SEEDS)} random controls. Using archived neutral scores.")
+    case_report(bank, original, results, archive)
+    happy = original['happy', -2]
     for metric in METRICS:
-        base = [replay[k]['metrics'][metric] for k in records]
+        base = [archive[k][metric] for k in records]
         target = [happy[k]['metrics'][metric] for k in records]
-        drift = sum(replay[k]['metrics'][metric] != archive[k][metric] for k in records)
         stats = queue.paired(list(zip(base, target)))
-        print(f"{metric}: {drift} replay outcomes differ from archive. Replay {sum(base)}, "
+        print(f"{metric}: archived neutral {sum(base)}, "
               f"happy −2 {sum(target)} of {len(base)}, {stats['wins']} gained / {stats['losses']} lost.")
         random_counts = [sum(rows[k]['metrics'][metric] for k in records)
-                         for name, rows in results.items() if name != 'replay']
+                         for rows in results.values()]
         if random_counts:
             print(f'  Random passes {random_counts}, mean {mean(random_counts):.1f}. '
                   f'Happy −2 minus random mean {100*(sum(target)-mean(random_counts))/len(base):+.2f} pp. '
@@ -231,7 +236,11 @@ def main():
     from diffa_multiarith_angry_gap import start
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['start', 'run', 'summary', 'resume'])
+    parser.add_argument('--replace-replay', action='store_true',
+                        help='Stop the previous controls launcher if still replaying neutral')
     args = parser.parse_args()
+    if args.replace_replay and args.action != 'start':
+        parser.error('--replace-replay requires start')
     os.chdir(ROOT)
     if (ROOT.parent/'.hf_home/hub').is_dir():
         os.environ.setdefault('HF_HOME', str(ROOT.parent/'.hf_home'))
@@ -248,7 +257,11 @@ def main():
         if all((OUT/label/'scores.jsonl').exists() for label, _ in jobs(data[4])):
             print('Controls already scored. No jobs stopped.')
             return
-        start(OUT, __file__, 'IFBench replay and norm-matched controls')
+        if (args.replace_replay and not (OUT/'replay'/'scores.jsonl').exists()
+                and not any((OUT/label/'protocol.json').exists() for label, _ in jobs(data[4]))):
+            from diffa_ifeval_active_2k import stop_session
+            stop_session(OUT, ['-u', str(ROOT/'diffa_ifbench_controls.py'), 'run'])
+        start(OUT, __file__, 'IFBench norm-matched controls')
 
 
 if __name__ == '__main__':
