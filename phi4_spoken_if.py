@@ -457,7 +457,7 @@ def worker(tasks, replace, release):
             run_pending(pending, release)
 
 
-def run_pending(pending, release):
+def ensure_environment(release):
     os.environ.update(HF_HOME=str(space.HUB.parent), HF_HUB_CACHE=str(space.HUB),
                       HUGGINGFACE_HUB_CACHE=str(space.HUB), HF_HUB_DISABLE_XET='1',
                       HF_HUB_OFFLINE='0', TRANSFORMERS_OFFLINE='0')
@@ -478,6 +478,10 @@ def run_pending(pending, release):
     if not PHI.is_file() or subprocess.run(verify, cwd=ROOT).returncode:
         subprocess.run(['bash', 'setup_bbh_candidate.sh', 'phi4'], cwd=ROOT, check=True)
         subprocess.run(verify, cwd=ROOT, check=True)
+
+
+def run_pending(pending, release):
+    ensure_environment(release)
     for task in pending:
         for python, action in [(PHI, 'generate'), (SCORER, 'score')]:
             subprocess.run(command(python, action, task), cwd=ROOT, check=True)
