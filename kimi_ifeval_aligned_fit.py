@@ -75,7 +75,7 @@ def checked_input(source, row):
     return path, r["prompt"]
 
 
-def trace(model, sampler, inputs, *, forced=None, short=False, layers=(), margin=None):
+def trace(model, sampler, inputs, *, forced=None, short=False, layers=(), margin=None, positions=POSITIONS):
     """Capture states before sampling. Replay the supplied native token IDs, including EOS."""
     import torch
     emitted, preferred, margins = [], [], []
@@ -90,7 +90,7 @@ def trace(model, sampler, inputs, *, forced=None, short=False, layers=(), margin
             if layer not in sums:
                 sums[layer] = torch.zeros_like(h)
             sums[layer].add_(h)
-            if index in POSITIONS:
+            if index in positions:
                 snapshots[layer, index] = h.clone()
         return hook
 
@@ -102,13 +102,13 @@ def trace(model, sampler, inputs, *, forced=None, short=False, layers=(), margin
             margins.append((scores[donor] - scores[native]).item())
         result = original(instance, logits, *args, **kwargs)
         native = int(result.item())
-        if i <= POSITIONS[-1]:
+        if i <= positions[-1]:
             preferred.append(native)
         value = native if forced is None else forced[i]
         emitted.append(value)
         return result if value == native else result.new_full(result.shape, value)
 
-    budget = len(forced) if forced is not None else POSITIONS[-1] + 1 if short else model.budget
+    budget = len(forced) if forced is not None else positions[-1] + 1 if short else model.budget
     with ExitStack() as stack:
         for layer in layers:
             handle = model.layers[layer].register_forward_hook(capture(layer))
