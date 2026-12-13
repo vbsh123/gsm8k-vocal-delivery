@@ -185,6 +185,28 @@ def case_report(bank, original, results, archive):
     write_json(OUT/'changed-prompts.json', cases)
 
 
+def partial_counts(folder, records, bank, archive, happy):
+    """Read a snapshot without finalising or mixing it into the completed seeds."""
+    receipt = digest(folder/'protocol.json')
+    saved = {}
+    for path in sorted((folder/'answers').glob('*.json')):
+        k = path.stem
+        ans = queue.read(path)
+        if (k not in records or ans['record'] != records[k] or ans['protocol'] != receipt
+                or not isinstance(ans['response'], str)):
+            raise ValueError(f'Invalid saved response {path}')
+        saved[k] = dict(ans['record'], response=ans['response'])
+    if saved:
+        metrics = ifbench.score(RUN/'release', bank, list(saved.values()))
+        neutral = sum(archive[k]['strict_prompt'] for k in saved)
+        target = sum(happy[k]['metrics']['strict_prompt'] for k in saved)
+        wins = sum(m['strict_prompt'] for m in metrics)
+        print(f"{folder.name} live strict on {len(saved)} matched: neutral {neutral}, "
+              f"happy −2 {target}, random {wins}. Excluded from completed mean.")
+    else:
+        print(f"{folder.name}: 0/{len(records)} saved")
+
+
 def summary(data):
     spec, bank, records, wav, v, original, archive = data
     report_signs(bank, original)
@@ -197,7 +219,7 @@ def summary(data):
         if queue.read(cfg) != job_spec(spec, vec):
             raise ValueError(f'Changed settings in {folder}')
         if not (folder/'scores.jsonl').exists():
-            print(f"{label}: {len(list((folder/'answers').glob('*.json')))}/{len(records)} saved")
+            partial_counts(folder, records, bank, archive, original['happy', -2])
             continue
         results[label] = checked(read_rows(folder/'scores.jsonl'), records, digest(cfg))
     print(f"Scored {len(results)}/{len(SEEDS)} random controls. Using archived neutral scores.")
