@@ -6,25 +6,20 @@ import os
 import subprocess
 
 import kimi_ifeval_aligned_fit as fit
-import kimi_ifeval_first as first
+from run_queues.kimi_phi_space import HUB
 import kimi_ifeval_overnight as overnight
 from kimi_ifeval_1k_layers_x2 import archived, AUDIO_SOURCE
 from v2.kimi import steer_layer
 from v2.utils import ROOT, digest, freeze, gpu, lock, write_json
 
-OUT = ROOT / 'outputs/kimi-spoken-ifeval-1024-fresh-sweep'
+OUT = ROOT / 'outputs/kimi-spoken-ifeval-1024-divergence-sweep'
 BUDGET = 1024
 L12 = 12
 LAYERS = fit.ALL_LAYERS
 STYLES = ('neutral', 'angry')
-# Fit, prediction schedule. "five" is the original sparse matched-prefix schedule.
-METHODS = [('divergence', 'all'), ('aligned', 'all'), ('first', 'all'), ('whole', 'all'),
-           ('divergence', 'first'), ('aligned', 'first'), ('first', 'first'),
-           ('positions', '1to5'), ('aligned', 'five'), ('whole', 'five')]
 STRENGTHS = (0.5, 1, 1.5, 2)
-DEV = {f'{mode}-{schedule}-x{s}': [mode, schedule, L12, s]
-       for mode, schedule in METHODS for s in STRENGTHS}
-DEV['aligned-five-x-1'] = ['aligned', 'five', L12, -1]
+DEV = {f'divergence-{schedule}-x{s}': [schedule, L12, s]
+       for schedule in ('first', 'all') for s in STRENGTHS}
 
 
 def prepare():
@@ -54,138 +49,75 @@ def prepare():
     spec = dict(version=1, budget=BUDGET, model=settings, splits=splits,
                 input_plan=digest(source / 'plan.json'), audio_manifest=digest(AUDIO_SOURCE),
                 group='answer', target='angry', start='neutral', dev=DEV,
-                layers=list(LAYERS), positions=list(fit.POSITIONS),
-                selection='strict, loose, smaller absolute strength, positive, declared method order')
+                layers=list(LAYERS), fit='first differing native prediction',
+                selection='strict, loose, smaller strength, first only')
     freeze(OUT / 'protocol.json', spec)
     return spec, inputs, digest(OUT / 'protocol.json')
 
 
 def collect(model, sampler, inputs):
-    """Free 1k generations for whole and divergence. Replay neutral history for aligned fits."""
+    """Find a fresh first difference including EOS, then capture all layers at that prediction."""
     import torch
     if model.budget != BUDGET:
         raise ValueError('Expected fresh 1024-token fitting traces')
-    n, a = [fit.trace(model, sampler, x, layers=(L12,), positions=range(BUDGET)) for x in inputs]
+    n, a = [fit.trace(model, sampler, x, positions=range(BUDGET)) for x in inputs]
     idx = next((i for i, (x, y) in enumerate(zip(n['ids'], a['ids'])) if x != y), None)
-    if idx is None and n['ids'] != a['ids']:
-        raise ValueError('Different stream lengths without a differing prediction including EOS')
-    replay = fit.trace(model, sampler, inputs[1], forced=n['ids'][:max(fit.POSITIONS)+1],
-                       layers=(L12,), positions=range(max(fit.POSITIONS)+1))
-    shared = min(len(replay['ids']), idx + 1 if idx is not None else BUDGET)
-    if replay['ids'][:shared] != a['ids'][:shared]:
-        raise ValueError('Angry predictions differ at the shared prefix')
-    aligned, _ = fit.aligned_difference(n, replay, (L12,))
-    early = torch.stack([replay['snapshots'][L12, i] - n['snapshots'][L12, i]
-                         for i in range(min(5, len(n['ids'])))])
-    values = dict(aligned=aligned.cpu(), positions=early.cpu(), first=early[:1].cpu(),
-                  whole=(a['means'][L12] - n['means'][L12])[None].cpu())
-    if idx is not None:
-        values['divergence'] = (a['snapshots'][L12, idx] - n['snapshots'][L12, idx])[None].cpu()
-    return dict(values=values, prediction=None if idx is None else idx+1,
-                ids=[n['ids'], a['ids']], responses=[n['answer'], a['answer']])
+    row = dict(neutral=n['answer'], angry=a['answer'], prediction=None)
+    if idx is None:
+        if n['ids'] != a['ids']:
+            raise ValueError('Different stream lengths without a differing prediction including EOS')
+        return row, None
+    row.update(prediction=idx+1, tokens=[n['ids'][idx], a['ids'][idx]])
+    # The native histories are identical before this prediction. Neither token has been consumed.
+    traces = [fit.trace(model, sampler, x, short=True, layers=LAYERS, positions=(idx,))
+              for x in inputs]
+    for original, replay in zip((n, a), traces):
+        if replay['ids'] != original['ids'][:idx+1]:
+            raise ValueError('Different predictions during first-disagreement replay')
+    neutral, angry = [r['snapshots'] for r in traces]
+    delta = torch.stack([angry[l, idx] - neutral[l, idx] for l in LAYERS]).cpu()
+    if not delta.isfinite().all():
+        raise ValueError('Invalid divergence delta')
+    return row, delta
 
 
-def read_pair(q, receipt):
-    row = overnight.tensor(OUT / 'pairs' / f'{q}.pt')
-    if (row['q'], row['protocol']) != (q, receipt):
-        raise ValueError(f'Incompatible fit for {q}')
-    return row
-
-
-def refit(model, sampler, inputs, row, mode):
-    """Capture just the winning representation at every layer on the same fit prompts."""
+def directions(model, sampler, ids, records, receipt):
+    """Keep one running sum on disk. Only pairs with a disagreement contribute to the mean."""
     import torch
-    if mode == 'divergence' and row['prediction'] is None:
-        return None
-    cap = {'aligned': max(fit.POSITIONS)+1, 'positions': 5, 'first': 1, 'divergence': row['prediction'],
-           'whole': BUDGET}[mode]
-    positions = (cap-1,) if mode in ('divergence', 'whole') else range(cap)
-    n = fit.trace(model, sampler, inputs[0], layers=LAYERS, positions=positions, short=True)
-    if n['ids'] != row['ids'][0][:cap]:
-        raise ValueError('Neutral fit replay changed')
-    forced = mode in ('aligned', 'positions')
-    a = fit.trace(model, sampler, inputs[1], layers=LAYERS, positions=positions,
-                  short=True, forced=n['ids'] if forced else None)
-    if not forced and a['ids'] != row['ids'][1][:cap]:
-        raise ValueError('Angry fit replay changed')
-    if mode == 'aligned':
-        delta = fit.aligned_difference(n, a, LAYERS)[0][:, None, :]
-    elif mode == 'whole':
-        delta = torch.stack([a['means'][l] - n['means'][l] for l in LAYERS])[:, None, :]
-    else:
-        delta = torch.stack([torch.stack([a['snapshots'][l, i] - n['snapshots'][l, i]
-                                         for i in positions if i < len(n['ids'])]) for l in LAYERS])
-    if not torch.equal(delta[L12].cpu(), row['values'][mode]):
-        raise ValueError(f"L12 {mode} fit changed for {row['q']}")
-    return delta.cpu()
-
-
-def directions(model, sampler, ids, records, receipt, mode=None):
-    """Average paired deltas with separate denominators for missing positions and disagreements."""
-    import torch
-    folder = OUT / ('pilot' if mode is None else 'layers')
-    path = folder / 'vectors.pt'
+    path = OUT / 'vectors.pt'
+    checkpoint = OUT / 'partial.pt'
     if path.exists():
-        data = overnight.tensor(path)
-        if (data['protocol'], data['mode']) != (receipt, mode):
-            raise ValueError(f'Wrong vector bank in {folder}')
-        return data['vectors']
-    sums, counts = {}, {}
-    checkpoint = folder / 'partial.pt'
-    start = 0
-    if mode and checkpoint.exists():
+        saved = overnight.tensor(path)
+        if (saved['protocol'], saved['ids']) != (receipt, ids):
+            raise ValueError('Wrong vector bank')
+        return saved['vectors']
+    total, count, start = None, 0, 0
+    if checkpoint.exists():
         state = overnight.tensor(checkpoint)
-        if (state['protocol'], state['mode']) != (receipt, mode):
-            raise ValueError('Wrong refit checkpoint')
-        start, sums, counts = state['done'], state['sums'], state['counts']
+        start = len(state['ids'])
+        if (state['protocol'], state['ids']) != (receipt, ids[:start]):
+            raise ValueError('Wrong fitting checkpoint')
+        total, count = state['total'], state['count']
     for j, q in enumerate(ids[start:], start+1):
-        pair = OUT / 'pairs' / f'{q}.pt'
-        if not pair.exists():
-            if mode:
-                raise ValueError(f'Missing L12 pair {q}')
-            item = collect(model, sampler, [records[q, s] for s in STYLES])
-            fit.save_tensor(pair, dict(protocol=receipt, q=q, **item))
-        row = read_pair(q, receipt)
-        if mode:
-            values = {mode: refit(model, sampler, [records[q, s] for s in STYLES], row, mode)}
-        else:
-            write_json(OUT / 'fit' / f'{q}.json', dict(protocol=receipt, q=q, prediction=row['prediction'],
-                       neutral=row['responses'][0], angry=row['responses'][1]))
-            values = {k: v[None] for k, v in row['values'].items()}
-        for key, value in values.items():
-            if value is None:
-                continue
-            columns = 5 if key == 'positions' else 1
-            if key not in sums:
-                sums[key] = torch.zeros(value.shape[0], columns, value.shape[-1], dtype=torch.float64)
-                counts[key] = torch.zeros(columns, dtype=torch.long)
-            sums[key][:, :value.shape[1]] += value.double()
-            counts[key][:value.shape[1]] += 1
-        if mode and j % 10 == 0:
-            fit.save_tensor(checkpoint, dict(protocol=receipt, mode=mode, done=j, sums=sums, counts=counts))
-        print(f'{mode or "L12"} fit {j}/{len(ids)} {q}', flush=True)
-    if set(sums) != ({mode} if mode else {m for m, _ in METHODS}) or any(not c.all() for c in counts.values()):
-        raise ValueError('Insufficient fit pairs')
-    vectors = {k: (v / counts[k][:, None]).float() for k, v in sums.items()}
-    if any(not v.isfinite().all() or not v.norm(dim=-1).all() for v in vectors.values()):
+        row, delta = collect(model, sampler, [records[q, s] for s in STYLES])
+        if delta is not None:
+            total = delta.double() if total is None else total + delta.double()
+            count += 1
+        write_json(OUT / 'fit' / f'{q}.json', dict(protocol=receipt, q=q, **row))
+        fit.save_tensor(checkpoint, dict(protocol=receipt, ids=ids[:j], total=total, count=count))
+        print(f'Fit {j}/{len(ids)} pairs · {count} disagreements · {q}', flush=True)
+    if not count:
+        raise ValueError('No divergence within 1024 tokens')
+    vectors = (total / count).float()
+    if not vectors.isfinite().all() or not vectors.norm(dim=-1).all():
         raise ValueError('Invalid fitted direction')
-    if mode:
-        original = overnight.tensor(OUT / 'pilot/vectors.pt')['vectors'][mode][0]
-        if not torch.equal(original, vectors[mode][L12]):
-            raise ValueError('L12 direction changed in the layer sweep')
-    fit.save_tensor(path, dict(protocol=receipt, mode=mode, vectors=vectors, counts=counts))
-    write_json(folder / 'counts.json', {k: v.tolist() for k, v in counts.items()})
+    fit.save_tensor(path, dict(protocol=receipt, ids=ids, count=count, vectors=vectors))
     return vectors
 
 
 def intervention(model, setting, vector):
-    mode, schedule, layer, strength = setting
-    block = model.layers[layer]
-    if schedule == '1to5':
-        return first.edit(block, vector, strength)
-    if schedule == 'five':
-        return fit.edit(model, layer, vector[0], strength)
-    return steer_layer(block, vector[0], strength, group='answer', schedule=schedule)
+    schedule, layer, strength = setting
+    return steer_layer(model.layers[layer], vector, strength, group='answer', schedule=schedule)
 
 
 def choose(results, n):
@@ -196,22 +128,22 @@ def choose(results, n):
     def rank(name):
         strength = DEV[name][-1]
         return (*(results[name][m]['steered_correct'] for m in overnight.METRICS),
-                -abs(strength), strength)
+                -strength)
     return max(DEV, key=rank)
 
 
 def layer_plan(winner):
-    mode, schedule, _, strength = DEV[winner]
+    schedule, _, strength = DEV[winner]
     order = [L12, 9] + [l for l in LAYERS if l not in (L12, 9)]
-    return {f'{mode}-{schedule}-L{l:02d}-x{strength}': [mode, schedule, l, strength] for l in order}
+    return {f'divergence-{schedule}-L{l:02d}-x{strength}': [schedule, l, strength] for l in order}
 
 
 def evaluate(model, records, split, ids, receipt, arms, vectors):
     folder = OUT / split
     edits = {}
-    for name, (mode, _, layer, _) in arms.items():
+    for name, (_, layer, _) in arms.items():
         block = model.layers[layer]
-        edits[name] = vectors[mode][0 if split == 'dev' else layer].to(next(block.parameters()).device)
+        edits[name] = vectors[layer].to(next(block.parameters()).device)
     for j, q in enumerate(ids, 1):
         for name in (*STYLES, *arms):
             path = folder / name / f'{q}.json'
@@ -270,7 +202,7 @@ def selection(spec, receipt, *, final=False):
         return results, None
     winner = choose(results, len(spec['splits']['dev']))
     decision = dict(protocol=receipt, dev=digest(folder / 'paired.json'), winner=winner,
-                    vectors=digest(OUT / 'pilot/vectors.pt'), arms=layer_plan(winner))
+                    vectors=digest(OUT / 'vectors.pt'), arms=layer_plan(winner))
     if final:
         freeze(OUT / 'selection.json', decision)
     elif fit.read(OUT / 'selection.json') != decision:
@@ -291,10 +223,10 @@ def summary(action='summary'):
         print('No 1k sweep yet.')
         return
     spec, _, receipt = prepare()
-    print(f"1k spoken IFEval · {len(list((OUT / 'pairs').glob('*.pt')))}/190 fresh L12 pairs.")
-    counts = OUT / 'pilot/counts.json'
-    if counts.exists():
-        print('Divergent pairs:', fit.read(counts)['divergence'][0])
+    rows = [fit.read(p) for p in (OUT / 'fit').glob('*.json')]
+    diff = [r['prediction'] for r in rows if r['prediction'] is not None]
+    print(f"1k spoken IFEval · {len(rows)}/190 pairs. First difference at token 1: {diff.count(1)}, "
+          f"by token 5: {sum(i <= 5 for i in diff)}, anywhere: {len(diff)}.")
     print('Matched 1k controls. Exploratory comparisons with unadjusted p-values.')
     dev, decision = selection(spec, receipt, final=action == 'select')
     if not decision or action in ('select', 'dev'):
@@ -321,21 +253,19 @@ def generate():
         if model.settings != spec['model'] or len(model.layers) != len(LAYERS):
             raise ValueError('Kimi model or decoder mismatch')
         vectors = directions(model, KimiASampler, ids['fit'], records, receipt)
-        pilot = digest(OUT / 'pilot/vectors.pt')
+        pilot = digest(OUT / 'vectors.pt')
         evaluate(model, records, 'dev', ids['dev'], receipt, DEV, vectors)
         subprocess.run([overnight.SCORER, '-u', __file__, 'select'], cwd=ROOT, check=True)
         decision = fit.read(OUT / 'selection.json')
         if (decision['protocol'], decision['vectors']) != (receipt, pilot):
             raise ValueError('The frozen pilot changed during selection')
-        mode = DEV[decision['winner']][0]
-        vectors = directions(model, KimiASampler, ids['fit'], records, receipt, mode)
         evaluate(model, records, 'test', ids['test'], digest(OUT / 'selection.json'), decision['arms'], vectors)
 
 
 def worker():
     print('Waiting for existing Kimi jobs and the GPU.', flush=True)
     with lock(overnight.HANDOFF / 'queue.lock', wait=True):
-        env = dict(os.environ, HF_HOME=str(first.space.HUB.parent), HF_HUB_DISABLE_XET='1')
+        env = dict(os.environ, HF_HOME=str(HUB.parent), HF_HUB_DISABLE_XET='1')
         env.pop('TRANSFORMERS_CACHE', None)
         subprocess.run([overnight.KIMI_PYTHON, '-u', __file__, 'generate'], cwd=ROOT, env=env, check=True)
         summary('finish')
