@@ -32,8 +32,9 @@ def output_root(budget):
     raise ValueError(f'Unsupported Kimi budget: {budget}')
 
 
-def prepare(task, budget=2048):
-    source, out = RUNS / task, output_root(budget) / task
+def spoken_cohort(task, out, budget):
+    """Load the original spoken controls and benchmark splits for answer steering."""
+    source = RUNS / task
     plan = aligned.read(source / 'plan.json')
     if (plan['benchmark'], plan['model'], plan['placement'], plan['budget']) != (task, 'kimi', 'spoken', 2048) or plan.get('kimi_audio_first'):
         raise ValueError(f'Expected original-order spoken Kimi 2k: {source}')
@@ -43,10 +44,33 @@ def prepare(task, budget=2048):
         raise ValueError(f'Unexpected source decoding settings: {source}')
     model['decoding']['max_new_tokens'] = budget
     scores_digest = digest(source / 'natural/scores.jsonl')
-    frozen_angry = None
     if task == 'ifeval':
         splits = aligned.partition(aligned.read(aligned.SPLIT))
         fit, test = splits['fit'], splits['test']
+    else:
+        examples.canonical_split(out, plan)
+        fit, test = examples.split_ids(out / 'split.json', plan['bank'], task)
+    orders = list(pbif.ORDERS) if task == 'pbif' else ['']
+    expected = {(q,o,s) for q in plan['bank'] for o in orders for s in ARMS}
+    controls = {}
+    records = {(r['question_id'], r['order'], r['style']): r for r in plan['records']}
+    for a in read_rows(source / 'natural/scores.jsonl'):
+        r = a['record']
+        key = (r['question_id'], r['order'], r['style'])
+        if a['plan_sha256'] != sha or records.get(key) != r or key in controls:
+            raise ValueError(f'Incompatible natural reference {key}')
+        controls[key] = a
+    if set(controls) != expected or len(plan['records']) != len(expected):
+        raise ValueError(f'Incomplete cohort in {source}')
+    return fit, test, orders, model, sha, scores_digest, controls
+
+
+def prepare(task, budget=2048):
+    out = output_root(budget) / task
+    fit, test, orders, model, sha, scores_digest, controls = spoken_cohort(task, out, budget)
+    frozen_angry = None
+    if task == 'ifeval':
+        splits = aligned.partition(aligned.read(aligned.SPLIT))
         if budget == 1024:
             screen = aligned.read(short.OUT / 'protocol.json')
             if (screen['fit'] != fit or screen['dev'] != splits['dev'] or screen['source_plan'] != sha
@@ -68,21 +92,6 @@ def prepare(task, budget=2048):
                     or screen['target'] != 'angry' or screen['start'] != 'neutral'
                     or screen['budget'] != 2048 or ['aligned', LAYER, 2] not in screen['arms']):
                 raise ValueError('IFEval inputs or vector differ from the completed 2k pilot')
-    else:
-        examples.canonical_split(out, plan)
-        fit, test = examples.split_ids(out / 'split.json', plan['bank'], task)
-    orders = list(pbif.ORDERS) if task == 'pbif' else ['']
-    expected = {(q,o,s) for q in plan['bank'] for o in orders for s in ARMS}
-    controls = {}
-    records = {(r['question_id'], r['order'], r['style']): r for r in plan['records']}
-    for a in read_rows(source / 'natural/scores.jsonl'):
-        r = a['record']
-        key = (r['question_id'], r['order'], r['style'])
-        if a['plan_sha256'] != sha or records.get(key) != r or key in controls:
-            raise ValueError(f'Incompatible natural reference {key}')
-        controls[key] = a
-    if set(controls) != expected or len(plan['records']) != len(expected):
-        raise ValueError(f'Incomplete cohort in {source}')
     spec = dict(task=task, fit=fit, test=test, orders=orders, arms=list(ARMS), group='answer',
                 strength=2, budget=budget, layer=LAYER, positions=list(aligned.POSITIONS),
                 start='neutral', model=model, plan=sha, scores=scores_digest, frozen_angry=frozen_angry)
