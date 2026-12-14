@@ -308,7 +308,7 @@ def run_jobs(phase, task, run, jobs, ref, vectors, control_hash, *, import_previ
             write_json(marker, dict(protocol=receipt, answers=len(answers), results=stats))
 
 
-def execute(after=None):
+def execute(after=None, *, resume_2k=True):
     from diffa_ifeval_active_2k import stop_session
     flag = OUT / 'priority.requested'
     with lock(OUT / 'worker.lock'):
@@ -316,8 +316,9 @@ def execute(after=None):
         if complete and after is None:
             if flag.exists():
                 flag.unlink()
-            overnight.start('diffa', 'active', 2)
-            print('1k work already completed. 2k resume requested.', flush=True)
+            if resume_2k:
+                overnight.start('diffa', 'active', 2)
+            print('1k work already completed.', flush=True)
             return
         prepare()
         with lock(GATE, wait=True):
@@ -335,8 +336,11 @@ def execute(after=None):
             if after is not None:
                 after()
             flag.unlink()
-            overnight.start('diffa', 'active', 2)
-            print('All 1k stages scored. Resumed the 2k active-block ×2 queue.', flush=True)
+            if resume_2k:
+                overnight.start('diffa', 'active', 2)
+                print('All 1k stages scored. Resumed the 2k active-block ×2 queue.', flush=True)
+            else:
+                print('All 1k stages scored. 2k remains paused.', flush=True)
 
 
 def summary():

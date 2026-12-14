@@ -1,4 +1,4 @@
-"""Resume original flipped DIFFA 1k, append LiveBench steering, then hand back to 2k."""
+"""Resume original flipped DIFFA 1k, run LiveBench ×1 for four emotions, then stop."""
 import argparse
 import os
 import subprocess
@@ -13,31 +13,11 @@ from v2.utils import ROOT, digest, freeze, lock, read_rows, write_json
 
 OUT = queue.OUT / 'livebench'
 LB = 'livebench'
-PHASES = ('x1', *queue.PHASES)
 read = queue.read
 
 
-def jobs(phase, target):
-    if phase == 'cross-task':
-        sources = queue.TASKS if target == LB else (LB,)
-        for emotion in queue.EMOTIONS:
-            for source in sources:
-                yield queue.Arm(source, target, emotion, 'neutral', 1)
-    elif target != LB:
-        raise ValueError('Additional within-task work is restricted to LiveBench')
-    elif phase == 'x1':
-        for emotion in queue.EMOTIONS:
-            yield queue.Arm(LB, LB, emotion, 'neutral', 1)
-    else:
-        yield from queue.arms(phase, LB)
-
-
-def stages():
-    for phase in PHASES:
-        yield phase, LB
-        if phase == 'cross-task':
-            for target in queue.TASKS:
-                yield phase, target
+def jobs():
+    return [queue.Arm(LB, LB, emotion, 'neutral', 1) for emotion in queue.EMOTIONS]
 
 
 def reference():
@@ -96,38 +76,25 @@ def vector(emotion, ref):
     return obj, digest(path)
 
 
-def target_run(phase, target):
+def target_run():
     ref = reference()
-    refs = queue.reference()
-    refs[LB] = ref
-    batch = list(jobs(phase, target))
-    vectors = {}
-    for a in batch:
-        key = a.source, a.emotion
-        if key not in vectors:
-            if refs[a.source]['checkpoint'] != refs[target]['checkpoint']:
-                raise ValueError('Transfer checkpoint mismatch')
-            vectors[key] = (vector(a.emotion, ref) if a.source == LB else
-                            queue.direction(a.source, a.emotion, refs[a.source]))
-    run = natural.RUN if target == LB else queue.OUT / target
-    controls = OUT / 'protocol.json' if target == LB else queue.DATA / 'reference.json.gz'
-    queue.run_jobs(phase, target, run, batch, refs[target], vectors, digest(controls), import_previous=False)
+    batch = jobs()
+    vectors = {(LB, a.emotion): vector(a.emotion, ref) for a in batch}
+    queue.run_jobs('x1', LB, natural.RUN, batch, ref, vectors,
+                   digest(OUT / 'protocol.json'), import_previous=False)
 
 
 def followup():
-    for phase, target in stages():
-        print(f'LiveBench {phase} on {target}', flush=True)
-        # Isolate the different official scorers, which share module names.
-        subprocess.run([sys.executable, '-u', __file__, 'target', phase, target], cwd=ROOT, check=True)
-    write_json(OUT / 'completed.json', dict(protocol=digest(OUT / 'protocol.json'),
-               arms=sum(1 for p, t in stages() for _ in jobs(p, t))))
+    print('LiveBench ×1 on neutral, all four emotions.', flush=True)
+    subprocess.run([sys.executable, '-u', __file__, 'target'], cwd=ROOT, check=True)
+    write_json(OUT / 'completed.json', dict(protocol=digest(OUT / 'protocol.json'), arms=len(jobs())))
 
 
 def worker():
     print('Waiting for any active 1k worker. Resuming saved strengths and transfers before LiveBench.', flush=True)
     with lock(OUT / 'worker.lock'), lock(queue.OUT / 'start.lock', wait=True):
         reference()
-        queue.execute(after=followup)
+        queue.execute(after=followup, resume_2k=False)
 
 
 def summary():
@@ -140,9 +107,7 @@ def summary():
     for s in queue.EMOTIONS:
         folder = natural.RUN / 'vectors' / f'{s}-L31-answer'
         print(f"LiveBench {s} fit {len(list((folder/'pairs').glob('*.pt')))}/100")
-    for phase, task in stages():
-        size = 100 if task == LB else len(refs[task]['split']['test_ids']) * (2 if task == 'pbif' else 1)
-        progress('LiveBench ' + phase, task, list(jobs(phase, task)), size, show=True)
+    progress('LiveBench x1', LB, jobs(), 100, show=True)
 
 
 def progress(phase, task, batch, size, show=False):
@@ -162,28 +127,36 @@ def progress(phase, task, batch, size, show=False):
                   f"{r['steered']:.1%} ({r['gain_pp']:+.2f} pp), {ci}, {detail}")
 
 
+def launch(replace=False):
+    from diffa_multiarith_angry_gap import start
+    reference()
+    if ((OUT / 'completed.json').is_file() and (queue.OUT / 'completed.json').is_file()
+            and read(OUT / 'completed.json')['protocol'] == digest(OUT / 'protocol.json')):
+        print('Original 1k and LiveBench steering already scored.')
+        return
+    if replace:
+        # A previous launcher has the longer schedule and automatic 2k handoff in memory.
+        from diffa_ifeval_active_2k import stop_session
+        stop_session(OUT, ['-u', str(ROOT / 'diffa_livebench_steering.py'), 'run'])
+    start(OUT, __file__, 'DIFFA original 1k then LiveBench ×1 only')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('start', 'run', 'summary', 'target'))
-    parser.add_argument('phase', nargs='?', choices=PHASES)
-    parser.add_argument('task', nargs='?', choices=(LB, *queue.TASKS))
+    parser.add_argument('--replace', action='store_true',
+                        help='Restart the previous combined launcher using saved progress')
     args = parser.parse_args()
+    if args.replace and args.action != 'start':
+        parser.error('--replace requires start')
     os.chdir(ROOT)
     if (ROOT.parent / '.hf_home/hub').is_dir():
         os.environ.setdefault('HF_HOME', str(ROOT.parent / '.hf_home'))
     if args.action == 'summary':
         summary()
     elif args.action == 'start':
-        from diffa_multiarith_angry_gap import start
-        reference()
-        if ((OUT / 'completed.json').is_file() and (queue.OUT / 'completed.json').is_file()
-                and read(OUT / 'completed.json')['protocol'] == digest(OUT / 'protocol.json')):
-            print('Original 1k and LiveBench steering already scored.')
-        else:
-            start(OUT, __file__, 'DIFFA original 1k queue then LiveBench')
+        launch(args.replace)
     elif args.action == 'run':
         worker()
-    elif (args.phase, args.task) in stages():
-        target_run(args.phase, args.task)
     else:
-        parser.error('target requires a LiveBench phase and target')
+        target_run()

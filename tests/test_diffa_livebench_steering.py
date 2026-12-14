@@ -26,18 +26,35 @@ class LiveSteeringTests(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_grid(self):
-        stages = list(run.stages())
-        self.assertEqual(stages[0], ('x1', 'livebench'))
-        jobs = [a for phase, target in stages for a in run.jobs(phase, target)]
-        self.assertEqual(len(jobs), 76)
-        self.assertEqual(len({a.folder for a in jobs}), 76)
-        self.assertEqual({a.emotion for a in jobs[:4]}, set(run.queue.EMOTIONS))
-        self.assertTrue(all(a.strength == 1 and a.style == 'neutral' for a in jobs[:4]))
-        self.assertEqual({a.strength for a in jobs}, {-2, -1.5, -1, -.5, .5, 1, 1.5, 2})
-        for t in run.queue.TASKS:
-            self.assertEqual(sum(a.source == t and a.target == 'livebench' for a in jobs), 4)
-            self.assertEqual(sum(a.target == t and a.source == 'livebench' for a in jobs), 4)
-        self.assertEqual(sum(a.style != 'neutral' for a in jobs), 12)
+        jobs = run.jobs()
+        self.assertEqual(len(jobs), 4)
+        self.assertEqual({a.emotion for a in jobs}, set(run.queue.EMOTIONS))
+        self.assertTrue(all(a.source == a.target == 'livebench' and a.strength == 1
+                            and a.style == 'neutral' for a in jobs))
+
+    def test_only_one_stage_and_no_transfer_in_summary(self):
+        write_json(run.OUT / 'protocol.json', {})
+        with patch.object(run.subprocess, 'run') as child, redirect_stdout(io.StringIO()) as log:
+            run.followup()
+            run.summary()
+        child.assert_called_once()
+        self.assertEqual(child.call_args.args[0][-1], 'target')
+        self.assertEqual(run.read(run.OUT / 'completed.json')['arms'], 4)
+        lines = [line for line in log.getvalue().splitlines() if 'answers,' in line]
+        self.assertEqual(len(lines), 17)
+        self.assertEqual(lines[-1], 'LiveBench x1 livebench: 0/400 answers, 0/4 scored')
+
+    def test_replace_targets_only_the_previous_combined_launcher_after_preflight(self):
+        with (patch.object(run, 'reference', side_effect=[ValueError('controls'), {}, {}]),
+              patch('diffa_ifeval_active_2k.stop_session') as stop,
+              patch('diffa_multiarith_angry_gap.start') as start):
+            with self.assertRaises(ValueError):
+                run.launch(replace=True)
+            run.launch()
+            stop.assert_not_called()
+            run.launch(replace=True)
+            stop.assert_called_once_with(run.OUT, ['-u', str(run.ROOT / 'diffa_livebench_steering.py'), 'run'])
+            self.assertEqual(start.call_count, 2)
 
     def test_existing_controls_and_split(self):
         styles = list(run.natural.STYLES)
@@ -84,7 +101,7 @@ class LiveSteeringTests(unittest.TestCase):
             model.return_value.settings = dict(budget=1024)
             model.return_value.generate.return_value = dict(response='answer')
             for _ in range(2):
-                run.target_run('x1', 'livebench')
+                run.target_run()
             self.assertEqual(model.return_value.generate.call_count, len(styles)-1)
             self.assertEqual(score.call_count, 4)
             self.assertEqual({call.args[1] for call in model.return_value.generate.call_args_list}, {'t'})
@@ -111,4 +128,4 @@ class LiveSteeringTests(unittest.TestCase):
             self.assertEqual(order, ['original']*16 + ['live'])
             run.worker()
             self.assertFalse(flag.exists())
-            self.assertEqual(order, ['original']*16 + ['live', 'live', '2k'])
+            self.assertEqual(order, ['original']*16 + ['live', 'live'])
