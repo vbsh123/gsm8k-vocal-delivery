@@ -53,6 +53,27 @@ def examples(cache, date=NOVEMBER):
     return cohort(read_table(path).to_pylist(), date)
 
 
+def split(bank):
+    groups = [sorted(q for q, r in bank.items() if r['task'] == t) for t in TASKS]
+    if len(bank) != 200 or any(len(g) != 50 for g in groups):
+        raise ValueError('Expected 50 questions in each of the four tasks')
+    articles = {}
+    for q, r in bank.items():
+        parts = r['prompt'].split('-------')
+        if len(parts) != 3 or not parts[1].strip():
+            raise ValueError(f'Cannot identify source article for {q}')
+        articles[q] = ' '.join(parts[1].split())
+    rng = random.Random(42)
+    for _ in range(100):
+        for group in groups:
+            rng.shuffle(group)
+        ids = [q for batch in zip(*groups, strict=True) for q in batch]
+        fit, test = ids[:100], ids[100:]
+        if {articles[q] for q in fit}.isdisjoint(articles[q] for q in test):
+            return dict(fit=fit, test=test)
+    raise ValueError('Could not separate source articles across the two halves')
+
+
 def prompts(item):
     return {"": item["prompt"]}
 

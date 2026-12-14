@@ -1,0 +1,114 @@
+from contextlib import nullcontext, redirect_stdout
+import io
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import torch
+
+import diffa_livebench_steering as run
+from v2.utils import digest, lock, write_json
+
+
+class LiveSteeringTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.live = self.root / 'november'
+        self.queue = self.root / 'followup'
+        for module, key, value in [(run, 'OUT', self.queue/'livebench'), (run.natural, 'RUN', self.live),
+                                   (run.queue, 'OUT', self.queue), (run.queue, 'GATE', self.root/'gate')]:
+            p = patch.object(module, key, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_grid(self):
+        stages = list(run.stages())
+        self.assertEqual(stages[0], ('x1', 'livebench'))
+        jobs = [a for phase, target in stages for a in run.jobs(phase, target)]
+        self.assertEqual(len(jobs), 76)
+        self.assertEqual(len({a.folder for a in jobs}), 76)
+        self.assertEqual({a.emotion for a in jobs[:4]}, set(run.queue.EMOTIONS))
+        self.assertTrue(all(a.strength == 1 and a.style == 'neutral' for a in jobs[:4]))
+        self.assertEqual({a.strength for a in jobs}, {-2, -1.5, -1, -.5, .5, 1, 1.5, 2})
+        for t in run.queue.TASKS:
+            self.assertEqual(sum(a.source == t and a.target == 'livebench' for a in jobs), 4)
+            self.assertEqual(sum(a.target == t and a.source == 'livebench' for a in jobs), 4)
+        self.assertEqual(sum(a.style != 'neutral' for a in jobs), 12)
+
+    def test_existing_controls_and_split(self):
+        styles = list(run.natural.STYLES)
+        bank = {f'{t}-{i}': dict(task=t, prompt=f'p-------{t}-{i}-------q', date=run.livebench.NOVEMBER)
+                for t in run.livebench.TASKS for i in range(50)}
+        records = [dict(question_id=q, order='', style=s) for q in bank for s in styles]
+        write_json(self.live/'plan.json', dict(benchmark='livebench', model='diffa', placement='flipped',
+                   budget=1024, styles=styles, requests={}, bank=bank, records=records))
+        for folder in [self.live, self.queue/'ifbench']:
+            write_json(folder/'model.json', dict(checkpoint='model', budget=1024))
+        sha = digest(self.live/'plan.json')
+        scores = self.live/'natural/scores.jsonl'
+        scores.parent.mkdir()
+        rows = [json.dumps(dict(record=r, metrics=dict(strict_prompt=True, strict_instructions=[True],
+                           livebench=1.), plan_sha256=sha,
+                           audio_sha256=run.natural.flipped_budget.WAV_HASHES[r['style']])) for r in records]
+        scores.write_text('\n'.join(rows))
+        ref = run.reference()
+        self.assertEqual(len(ref['scores']), 1000)
+        self.assertEqual(len(ref['split']['test_ids']), 100)
+        self.assertEqual(ref['split']['test_ids'], run.livebench.split(bank)['test'])
+        scores.write_text('\n'.join(rows[:-1]))
+        with self.assertRaisesRegex(ValueError, 'Complete LiveBench'):
+            run.reference()
+
+    def test_x1_reuses_completed_edits(self):
+        styles = list(run.natural.STYLES)
+        recs = [dict(question_id=q, style='neutral', order='', clip='clip', prompt=q) for q in ('f', 't')]
+        write_json(self.live/'plan.json', dict(records=recs, bank={}, budget=1024,
+                   requests={'clip': dict(style='neutral')}))
+        write_json(self.live/'model.json', dict(budget=1024))
+        write_json(run.OUT/'protocol.json', {})
+        ref = dict(split={'test_ids':['t']}, checkpoint='model',
+                   scores={run.experiment.row_id(recs[1]):dict(livebench=0., strict_prompt=False,
+                                                              strict_instructions=[False])})
+        metrics = [dict(livebench=1., strict_prompt=True, strict_instructions=[True])]
+        with (patch.object(run, 'reference', return_value=ref), patch.object(run.queue, 'reference', return_value={}),
+              patch.object(run, 'vector', return_value=({'direction':torch.ones(2)},'sha')),
+              patch.object(run.queue, 'gpu', return_value=nullcontext()),
+              patch.object(run.queue, 'clip_path', return_value=self.live/'plan.json'),
+              patch.dict(run.natural.flipped_budget.WAV_HASHES, neutral=digest(self.live/'plan.json')),
+              patch.object(run.livebench, 'score', return_value=metrics) as score,
+              patch('v2.diffa.Diffa') as model, redirect_stdout(io.StringIO())):
+            model.return_value.settings = dict(budget=1024)
+            model.return_value.generate.return_value = dict(response='answer')
+            for _ in range(2):
+                run.target_run('x1', 'livebench')
+            self.assertEqual(model.return_value.generate.call_count, len(styles)-1)
+            self.assertEqual(score.call_count, 4)
+            self.assertEqual({call.args[1] for call in model.return_value.generate.call_args_list}, {'t'})
+
+    def test_handoff_interrupt_and_resume(self):
+        order = []
+        flag = self.queue / 'priority.requested'
+        def check():
+            self.assertTrue(flag.exists())
+            with self.assertRaises(BlockingIOError), lock(run.queue.GATE):
+                pass
+            order.append('live')
+            if order.count('live') == 1:
+                raise RuntimeError('simulated interruption')
+
+        with (patch.object(run, 'reference'), patch.object(run, 'followup', side_effect=check),
+              patch.object(run.queue, 'prepare'), patch('diffa_ifeval_active_2k.stop_session'),
+              patch.object(run.subprocess, 'run', side_effect=lambda *a, **k: order.append('original')),
+              patch.object(run.queue.overnight, 'start', side_effect=lambda *a: order.append('2k')),
+              redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(RuntimeError, 'interruption'):
+                run.worker()
+            self.assertTrue(flag.exists())
+            self.assertEqual(order, ['original']*16 + ['live'])
+            run.worker()
+            self.assertFalse(flag.exists())
+            self.assertEqual(order, ['original']*16 + ['live', 'live', '2k'])

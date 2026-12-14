@@ -245,18 +245,21 @@ def compare(metrics, reference_rows, answers):
 
 
 def target_run(phase, task):
+    refs = reference()
+    jobs = list(arms(phase, task))
+    # Collect any absent direction before acquiring the generation GPU lease.
+    vectors = {(s, e): direction(s, e, refs[s]) for s, e in dict.fromkeys((a.source, a.emotion) for a in jobs)}
+    run_jobs(phase, task, OUT / task, jobs, refs[task], vectors, digest(DATA / 'reference.json.gz'))
+
+
+def run_jobs(phase, task, run, jobs, ref, vectors, control_hash, *, import_previous=True):
     import torch
     from v2.diffa import Diffa
-    run = OUT / task
-    refs = reference()
     plan = read(run / 'plan.json')
     settings = read(run / 'model.json')
     if plan['budget'] != 1024 or settings['budget'] != 1024:
         raise ValueError('Expected 1024 generation and fit tokens')
-    test = set(refs[task]['split']['test_ids'])
-    jobs = list(arms(phase, task))
-    # Collect any absent direction before acquiring the generation GPU lease.
-    vectors = {(s, e): direction(s, e, refs[s]) for s, e in dict.fromkeys((a.source, a.emotion) for a in jobs)}
+    test = set(ref['split']['test_ids'])
     paths = {key: clip_path(run, key) for key in plan['requests']}
     for key, path in paths.items():
         if digest(path) != overnight.natural.WAV_HASHES[plan['requests'][key]['style']]:
@@ -268,10 +271,11 @@ def target_run(phase, task):
             obj, vector_hash = vectors[a.source, a.emotion]
             records = {experiment.row_id(r): r for r in plan['records'] if r['question_id'] in test and r['style'] == a.style}
             freeze(a.folder / 'intervention.json', dict(**vars(a), plan=source_plan, budget=1024, group='answer',
-                   layer=31, schedule='all', vector=vector_hash, control=digest(DATA / 'reference.json.gz')))
+                   layer=31, schedule='all', vector=vector_hash, control=control_hash))
             receipt = digest(a.folder / 'intervention.json')
-            import_old(a, obj, refs[task], records, receipt)
-            import_v2(a, obj, records, receipt)
+            if import_previous:
+                import_old(a, obj, ref, records, receipt)
+                import_v2(a, obj, records, receipt)
             answers = []
             print(f'{phase} {task} {a.folder.name}: {sum((a.folder/"answers"/(k+".json")).is_file() for k in records)}/{len(records)} saved', flush=True)
             for k, r in records.items():
@@ -298,17 +302,18 @@ def target_run(phase, task):
                 continue
             benchmark = import_module('v2.benchmarks.' + task)
             metrics = benchmark.score(run / 'release', plan['bank'], [dict(r['record'], response=r['response']) for r in answers])
-            stats = compare(metrics, refs[task]['scores'], answers)
+            stats = compare(metrics, ref['scores'], answers)
             atomic_bytes(a.folder / 'scores.jsonl', ''.join(json.dumps(dict(r, metrics=m))+'\n'
                          for r, m in zip(answers, metrics, strict=True)).encode())
             write_json(marker, dict(protocol=receipt, answers=len(answers), results=stats))
 
 
-def execute():
+def execute(after=None):
     from diffa_ifeval_active_2k import stop_session
     flag = OUT / 'priority.requested'
     with lock(OUT / 'worker.lock'):
-        if (OUT / 'completed.json').exists():
+        complete = (OUT / 'completed.json').exists()
+        if complete and after is None:
             if flag.exists():
                 flag.unlink()
             overnight.start('diffa', 'active', 2)
@@ -320,12 +325,15 @@ def execute():
             stop_session(overnight.queue_folder('diffa', 'active', 2),
                          ['-u', '-m', 'run_queues.if_overnight', 'diffa', 'run', '--active-block', '--strength', '2'],
                          optional_suffix=('--finish-1k-first',))
-            for phase in PHASES:
-                for task in TASKS:
-                    print(f'Running {phase} on {task}.', flush=True)
-                    subprocess.run([sys.executable, '-u', __file__, 'target', phase, task], cwd=ROOT, check=True)
-            write_json(OUT / 'completed.json', dict(budget=1024, phases=list(PHASES),
-                       arms=sum(1 for phase in PHASES for task in TASKS for _ in arms(phase, task))))
+            if not complete:
+                for phase in PHASES:
+                    for task in TASKS:
+                        print(f'Running {phase} on {task}.', flush=True)
+                        subprocess.run([sys.executable, '-u', __file__, 'target', phase, task], cwd=ROOT, check=True)
+                write_json(OUT / 'completed.json', dict(budget=1024, phases=list(PHASES),
+                           arms=sum(1 for phase in PHASES for task in TASKS for _ in arms(phase, task))))
+            if after is not None:
+                after()
             flag.unlink()
             overnight.start('diffa', 'active', 2)
             print('All 1k stages scored. Resumed the 2k active-block ×2 queue.', flush=True)

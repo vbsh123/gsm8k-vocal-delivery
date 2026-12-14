@@ -2,7 +2,6 @@
 import argparse
 import fcntl
 import os
-import random
 import shutil
 from statistics import mean
 import subprocess
@@ -10,6 +9,7 @@ import subprocess
 import phi4_spoken_if as phi
 from v2 import examples, recordings
 from v2.benchmarks import livebench
+from v2.benchmarks.livebench import split
 from v2.experiment import save_tensor
 from v2.scoring import paired, paired_mean
 from v2.utils import ROOT, digest, freeze, gpu, lock, write_json
@@ -18,27 +18,6 @@ OUT = ROOT / 'outputs/phi4-spoken-livebench-1024'
 STYLES = ('neutral', 'angry', 'happy', 'sad', 'terrified')
 EDITS = {f'L11-{s}-x-1': s for s in STYLES[1:]}
 ARMS = (*STYLES, *EDITS)
-
-
-def split(bank):
-    groups = [sorted(q for q, r in bank.items() if r['task'] == t) for t in livebench.TASKS]
-    if len(bank) != 200 or any(len(g) != 50 for g in groups):
-        raise ValueError('Expected 50 questions in each of the four tasks')
-    articles = {}
-    for q, r in bank.items():
-        parts = r['prompt'].split('-------')
-        if len(parts) != 3 or not parts[1].strip():
-            raise ValueError(f'Cannot identify source article for {q}')
-        articles[q] = ' '.join(parts[1].split())
-    rng = random.Random(42)
-    for _ in range(100):
-        for group in groups:
-            rng.shuffle(group)
-        ids = [q for batch in zip(*groups, strict=True) for q in batch]
-        fit, test = ids[:100], ids[100:]
-        if {articles[q] for q in fit}.isdisjoint(articles[q] for q in test):
-            return dict(fit=fit, test=test)
-    raise ValueError('Could not separate source articles across the two halves')
 
 
 def prepare():
