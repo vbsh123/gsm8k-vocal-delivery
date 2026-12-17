@@ -24,7 +24,9 @@ JOBS = [(task, emotion) for emotion in queue.EMOTIONS for task in SIZES]
 PILOT = ('ifeval', 'angry')
 
 
-def folder(task, emotion):
+def folder(task, emotion, strength=1):
+    if strength != 1:
+        return OUT / 'strengths' / task / emotion / f'x{strength:g}'
     return pilot.OUT if (task, emotion) == PILOT else OUT / task / emotion
 
 
@@ -121,17 +123,34 @@ def collect(model, decoder, data, emotion, receipt):
     return pilot.save_fit(root, receipt, events, deltas)
 
 
-def generate(model, decoder, data, emotion):
-    root = folder(data.task, emotion)
+def arm_receipt(data, emotion, strength):
     receipt = data.protocol(emotion)
-    if (data.task, emotion) == PILOT:
+    if strength == 1:
+        return receipt
+    path = folder(data.task, emotion, strength) / 'protocol.json'
+    freeze(path, dict(source_protocol=receipt, strength=strength, layer=pilot.LAYER,
+                      vector=digest(folder(data.task, emotion) / 'direction.pt')))
+    return digest(path)
+
+
+def generate(model, decoder, data, emotion, strength=1):
+    root = folder(data.task, emotion, strength)
+    receipt = arm_receipt(data, emotion, strength)
+    source = folder(data.task, emotion) / 'direction.pt'
+    if strength != 1:
+        saved = torch.load(source, map_location='cpu', weights_only=True)
+        direction = saved['direction']
+        if (saved['protocol'] != data.protocol(emotion) or direction.shape != (4096,)
+                or not direction.isfinite().all() or not direction.any()):
+            raise ValueError(f'Invalid saved divergence direction {source}')
+    elif (data.task, emotion) == PILOT:
         _, _, ref, paths, records, _ = pilot.prepare()
         direction = pilot.collect(model, decoder, paths, records, ref['split']['collection_ids'], receipt)
     else:
         direction = collect(model, decoder, data, emotion, receipt)
-    vector = digest(root / 'direction.pt')
+    vector = digest(source)
     test = data.rows('test_ids')
-    with model.steer(pilot.LAYER, direction, 1.0):
+    with model.steer(pilot.LAYER, direction, strength):
         for i, r in enumerate(test, 1):
             path = root / 'answers' / (row_id(r) + '.json')
             if not path.exists():
@@ -166,10 +185,10 @@ def original(data, emotion):
     return rows if rows.keys() == expected.keys() else {}
 
 
-def score(data, emotion, final=False):
-    root = folder(data.task, emotion)
-    receipt = data.protocol(emotion)
-    vector = digest(root / 'direction.pt')
+def score(data, emotion, final=False, strength=1):
+    root = folder(data.task, emotion, strength)
+    receipt = arm_receipt(data, emotion, strength)
+    vector = digest(folder(data.task, emotion) / 'direction.pt')
     answers = []
     test = data.rows('test_ids')
     for r in test:
@@ -185,7 +204,7 @@ def score(data, emotion, final=False):
         raise ValueError(f'Incomplete {data.task} {emotion} answer set')
     benchmark = import_module('v2.benchmarks.' + data.task)
     rows = [dict(a['record'], response=a['response']) for a in answers]
-    old = original(data, emotion)
+    old = original(data, emotion) if strength == 1 else {}
     if old:
         rows.extend(dict(a['record'], response=old[row_id(a['record'])]) for a in answers)
     metrics = benchmark.score(data.run / 'release', data.plan['bank'], rows)
@@ -206,15 +225,15 @@ def score(data, emotion, final=False):
     return result
 
 
-def complete(data, emotion):
-    root = folder(data.task, emotion)
+def complete(data, emotion, strength=1):
+    root = folder(data.task, emotion, strength)
     marker = root / 'paired-summary.json'
     if not marker.exists() or not (root / 'scores.jsonl').exists():
         return False
     result = read(marker)
     test = data.rows('test_ids')
-    return (result['answers'] == len(test) and result['protocol'] == data.protocol(emotion)
-            and result['vector'] == digest(root / 'direction.pt')
+    return (result['answers'] == len(test) and result['protocol'] == arm_receipt(data, emotion, strength)
+            and result['vector'] == digest(folder(data.task, emotion) / 'direction.pt')
             and all((root / 'answers' / (row_id(r) + '.json')).is_file() for r in test))
 
 

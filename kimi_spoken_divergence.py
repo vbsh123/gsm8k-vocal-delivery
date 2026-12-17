@@ -24,7 +24,7 @@ from v2.utils import ROOT, digest, freeze, gpu, lock, write_json
 SCRIPT = Path(__file__).resolve()
 OUT = ROOT / 'outputs/kimi-spoken-1k-divergence-all'
 TASKS = ('ifeval', 'mathif', 'pbif')
-# Angry IFEval belongs exclusively to the layer sweeps, even for custom strengths.
+# The original queue leaves angry IFEval to the layer sweeps.
 JOBS = tuple((task, style) for style in spoken.EMOTIONS for task in TASKS
              if (task, style) != ('ifeval', 'angry'))
 
@@ -161,20 +161,47 @@ def directions(model, sampler, spec, inputs, receipt, style):
     return vectors
 
 
+def vector_file(task, style):
+    if (task, style) == ('ifeval', 'angry'):
+        return sweep.OUT / 'vectors.pt'
+    return OUT / task / style / 'vectors.pt'
+
+
+def sweep_vectors(spec, inputs, receipt, style):
+    """Reuse only the frozen 1k fit. Angry IFEval was fitted in the layer sweep."""
+    path = vector_file(spec['task'], style)
+    if not path.is_file():
+        raise ValueError(f'Missing 1k fit {path}')
+    if (spec['task'], style) != ('ifeval', 'angry'):
+        return directions(None, None, spec, inputs, receipt, style)
+    original_sweep(spec)
+    selection = read(sweep.OUT / 'selection.json')
+    saved = sweep.overnight.tensor(path)
+    vectors = saved['vectors']
+    if (selection['vectors'] != digest(path) or saved['protocol'] != selection['protocol']
+            or saved['ids'] != spec['fit'] or vectors.shape != (len(sweep.LAYERS), sweep.overnight.WIDTH)
+            or not vectors.isfinite().all() or not vectors.norm(dim=-1).all()):
+        raise ValueError(f'Wrong angry IFEval direction bank {path}')
+    return vectors
+
+
 def arm_protocol(task, style, layer, strength, receipt):
     root = folder(layer, strength) / task / style
     path = root / 'protocol.json'
     freeze(path, dict(task_protocol=receipt, style=style, layer=layer, strength=strength,
-                      vectors=digest(OUT / task / style / 'vectors.pt')))
+                      vectors=digest(vector_file(task, style))))
     return root, digest(path)
 
 
-def generate_arm(model, sampler, task, style, layer, strength, cohort):
+def generate_arm(model, sampler, task, style, layer, strength, cohort, *, reuse=False):
     spec, inputs, receipt = cohort
-    if (task, style) not in JOBS or model.settings != spec['model'] or len(model.layers) != len(sweep.LAYERS):
+    extra = reuse and (task, style) == ('ifeval', 'angry') and strength not in (1, 2)
+    if (((task, style) not in JOBS and not extra) or model.settings != spec['model']
+            or len(model.layers) != len(sweep.LAYERS)):
         raise ValueError('Unexpected arm or decoder')
     lookup, source = neutral_source(spec)
-    vectors = directions(model, sampler, spec, inputs, receipt, style)
+    vectors = (sweep_vectors(spec, inputs, receipt, style) if reuse else
+               directions(model, sampler, spec, inputs, receipt, style))
     vector = vectors[layer].to(next(model.layers[layer].parameters()).device)
     root, token = arm_protocol(task, style, layer, strength, receipt)
     total = len(spec['test']) * len(spec['orders'])
@@ -183,6 +210,8 @@ def generate_arm(model, sampler, task, style, layer, strength, cohort):
         for arm, dest, stamp in [('neutral', OUT / task, receipt), (style, root, token)]:
             if spoken.answer(dest, arm, key, stamp) is not None:
                 continue
+            if reuse and arm == 'neutral':
+                raise ValueError(f'Missing 1k neutral baseline {task} {key}')
             text = lookup(q, key) if arm == 'neutral' else None
             if text is not None:
                 result = dict(response=text, source_protocol=source)
