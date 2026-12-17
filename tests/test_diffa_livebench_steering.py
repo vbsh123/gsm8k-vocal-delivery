@@ -129,3 +129,59 @@ class LiveSteeringTests(unittest.TestCase):
             run.worker()
             self.assertFalse(flag.exists())
             self.assertEqual(order, ['original']*16 + ['live', 'live'])
+
+    def test_skip_ifbench_excludes_both_transfer_directions_and_preserves_answers(self):
+        q = run.queue
+        saved = next(q.arms('halves', 'ifbench')).folder / 'answers/example.json'
+        write_json(saved, dict(response='keep'))
+        expected = set(q.TASKS) - {'ifbench'}
+        with (patch.object(run, 'reference'), patch('diffa_multiarith_angry_gap.start'),
+              patch('diffa_ifeval_active_2k.stop_session') as stop, patch.object(q, 'prepare'),
+              patch.object(q.overnight, 'start') as two_k, patch.object(run, 'followup') as live,
+              patch.object(run.subprocess, 'run') as child, redirect_stdout(io.StringIO()) as log):
+            run.launch(replace=True, skip_ifbench=True)
+            stop.assert_called_once_with(run.OUT, ['-u', str(run.ROOT / 'diffa_livebench_steering.py'), 'run'])
+            run.worker()
+            children = [c.args[0] for c in child.call_args_list]
+            self.assertEqual(len(children), 12)
+            self.assertEqual({cmd[-2] for cmd in children}, expected)
+            self.assertTrue(all(cmd[-1] == '--skip-ifbench' for cmd in children))
+            self.assertEqual(q.read(q.completion(True))['arms'], 144)
+            self.assertFalse(q.completion(False).exists())
+            self.assertEqual(q.read(saved), dict(response='keep'))
+            live.assert_called_once()
+            two_k.assert_not_called()
+            run.summary()
+            self.assertIn('cross-task ifeval: 0/2168 answers, 0/8 scored', log.getvalue())
+            self.assertNotIn('halves ifbench:', log.getvalue())
+            self.assertIn('LiveBench x1 livebench: 0/400', log.getvalue())
+            run.launch()
+            run.worker()
+            self.assertEqual(child.call_count, 12)
+            run.launch(skip_ifbench=False)
+            self.assertFalse((run.OUT / 'skip-ifbench').exists())
+            run.worker()
+            self.assertEqual(child.call_count, 28)
+            self.assertEqual(q.read(q.completion(False))['arms'], 208)
+            two_k.assert_not_called()
+
+    def test_filtered_target_never_imports_ifbench_directions(self):
+        q = run.queue
+        with (patch.object(q, 'direction') as direction, patch.object(q, 'run_jobs') as jobs):
+            for phase in q.PHASES:
+                q.target_run(phase, 'ifbench', skip_ifbench=True)
+            jobs.assert_not_called()
+            direction.assert_not_called()
+            q.target_run('cross-task', 'mathif', skip_ifbench=True)
+            batch = jobs.call_args.args[3]
+            self.assertEqual(len(batch), 8)
+            self.assertEqual({a.source for a in batch}, {'ifeval', 'pbif'})
+            self.assertEqual({c.args[0] for c in direction.call_args_list}, {'ifeval', 'pbif'})
+
+    def test_no_change_without_replace_when_worker_holds_lease(self):
+        with (patch.object(run, 'reference'), lock(run.OUT / 'start.lock'),
+              patch('diffa_multiarith_angry_gap.start') as start):
+            with self.assertRaisesRegex(RuntimeError, '--replace'):
+                run.launch(skip_ifbench=True)
+            start.assert_not_called()
+            self.assertFalse((run.OUT / 'skip-ifbench').exists())

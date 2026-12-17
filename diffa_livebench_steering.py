@@ -94,14 +94,20 @@ def worker():
     print('Waiting for any active 1k worker. Resuming saved strengths and transfers before LiveBench.', flush=True)
     with lock(OUT / 'worker.lock'), lock(queue.OUT / 'start.lock', wait=True):
         reference()
-        queue.execute(after=followup, resume_2k=False)
+        skip = (OUT / 'skip-ifbench').is_file()
+        if skip:
+            print('Skipping IFBench as both source and target.', flush=True)
+        queue.execute(after=followup, resume_2k=False, skip_ifbench=skip)
 
 
 def summary():
     refs = queue.reference()
+    skip = (OUT / 'skip-ifbench').is_file()
+    if skip:
+        print('IFBench excluded as source and target. Its saved results are preserved.')
     for phase in queue.PHASES:
-        for task in queue.TASKS:
-            batch = list(queue.arms(phase, task))
+        for task in queue.selected_tasks(skip):
+            batch = list(queue.arms(phase, task, skip_ifbench=skip))
             size = len(refs[task]['split']['test_ids']) * (2 if task == 'pbif' else 1)
             progress(phase, task, batch, size)
     for s in queue.EMOTIONS:
@@ -127,18 +133,30 @@ def progress(phase, task, batch, size, show=False):
                   f"{r['steered']:.1%} ({r['gain_pp']:+.2f} pp), {ci}, {detail}")
 
 
-def launch(replace=False):
+def launch(replace=False, skip_ifbench=None):
     from diffa_multiarith_angry_gap import start
     reference()
-    if ((OUT / 'completed.json').is_file() and (queue.OUT / 'completed.json').is_file()
+    flag = OUT / 'skip-ifbench'
+    skip = flag.is_file() if skip_ifbench is None else skip_ifbench
+    if ((OUT / 'completed.json').is_file() and (queue.completion(skip).is_file() or queue.completion(False).is_file())
             and read(OUT / 'completed.json')['protocol'] == digest(OUT / 'protocol.json')):
-        print('Original 1k and LiveBench steering already scored.')
+        print('Selected 1k and LiveBench steering already scored.')
         return
     if replace:
         # A previous launcher has the longer schedule and automatic 2k handoff in memory.
         from diffa_ifeval_active_2k import stop_session
         stop_session(OUT, ['-u', str(ROOT / 'diffa_livebench_steering.py'), 'run'])
-    start(OUT, __file__, 'DIFFA original 1k then LiveBench ×1 only')
+    if skip != flag.is_file():
+        try:
+            with lock(OUT / 'start.lock'):
+                if skip:
+                    flag.touch()
+                else:
+                    flag.unlink(missing_ok=True)
+        except BlockingIOError:
+            raise RuntimeError('Combined queue is active. Use start --replace to change its schedule.')
+    label = 'DIFFA 1k without IFBench' if skip else 'DIFFA original 1k'
+    start(OUT, __file__, label + ' then LiveBench ×1 only')
 
 
 if __name__ == '__main__':
@@ -146,7 +164,14 @@ if __name__ == '__main__':
     parser.add_argument('action', choices=('start', 'run', 'summary', 'target'))
     parser.add_argument('--replace', action='store_true',
                         help='Restart the previous combined launcher using saved progress')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--skip-ifbench', dest='skip', action='store_true', default=None,
+                       help='Skip IFBench sources and targets, including on future resumes')
+    group.add_argument('--include-ifbench', dest='skip', action='store_false',
+                       help='Restore the full original schedule')
     args = parser.parse_args()
+    if args.skip is not None and args.action != 'start':
+        parser.error('Schedule changes require start')
     if args.replace and args.action != 'start':
         parser.error('--replace requires start')
     os.chdir(ROOT)
@@ -155,7 +180,7 @@ if __name__ == '__main__':
     if args.action == 'summary':
         summary()
     elif args.action == 'start':
-        launch(args.replace)
+        launch(args.replace, args.skip)
     elif args.action == 'run':
         worker()
     else:

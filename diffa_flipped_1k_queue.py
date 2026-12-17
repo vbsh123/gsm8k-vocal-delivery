@@ -43,13 +43,23 @@ class Arm:
         return OUT / self.target / 'steered' / f'{self.source}-{self.emotion}-on-{self.style}-x{self.strength:g}'
 
 
-def arms(phase, target):
+def selected_tasks(skip_ifbench):
+    return tuple(t for t in TASKS if not skip_ifbench or t != 'ifbench')
+
+
+def completion(skip_ifbench):
+    return OUT / ('completed-without-ifbench.json' if skip_ifbench else 'completed.json')
+
+
+def arms(phase, target, *, skip_ifbench=False):
+    if skip_ifbench and target == 'ifbench':
+        return
     for emotion in EMOTIONS:
         if phase in ('integers', 'halves'):
             for strength in ((-2, -1, 2) if phase == 'integers' else (0.5, -0.5, 1.5, -1.5)):
                 yield Arm(target, target, emotion, 'neutral', strength)
         elif phase == 'cross-task':
-            for source in TASKS:
+            for source in selected_tasks(skip_ifbench):
                 if source != target:
                     yield Arm(source, target, emotion, 'neutral', 1)
         elif phase == 'cross-emotion':
@@ -60,9 +70,9 @@ def arms(phase, target):
             raise ValueError(phase)
 
 
-def prepare():
+def prepare(*, skip_ifbench=False):
     refs = reference()
-    for task in TASKS:
+    for task in selected_tasks(skip_ifbench):
         run = OUT / task
         overnight.prepare('diffa', task, destination=run, budget=1024)
         plan = read(run / 'plan.json')
@@ -73,7 +83,7 @@ def prepare():
         expected = {experiment.row_id(r) for r in plan['records'] if r['question_id'] in test}
         if expected != refs[task]['scores'].keys():
             raise ValueError(f'{task}: unmatched 1k natural controls')
-    print('Verified all four 1k plans, carriers, splits and matched natural controls.', flush=True)
+    print('Verified selected 1k plans, carriers, splits and matched natural controls.', flush=True)
 
 
 def previous_runs(task):
@@ -244,9 +254,11 @@ def compare(metrics, reference_rows, answers):
     return results
 
 
-def target_run(phase, task):
+def target_run(phase, task, *, skip_ifbench=False):
     refs = reference()
-    jobs = list(arms(phase, task))
+    jobs = list(arms(phase, task, skip_ifbench=skip_ifbench))
+    if not jobs:
+        return
     # Collect any absent direction before acquiring the generation GPU lease.
     vectors = {(s, e): direction(s, e, refs[s]) for s, e in dict.fromkeys((a.source, a.emotion) for a in jobs)}
     run_jobs(phase, task, OUT / task, jobs, refs[task], vectors, digest(DATA / 'reference.json.gz'))
@@ -308,11 +320,13 @@ def run_jobs(phase, task, run, jobs, ref, vectors, control_hash, *, import_previ
             write_json(marker, dict(protocol=receipt, answers=len(answers), results=stats))
 
 
-def execute(after=None, *, resume_2k=True):
+def execute(after=None, *, resume_2k=True, skip_ifbench=False):
     from diffa_ifeval_active_2k import stop_session
     flag = OUT / 'priority.requested'
     with lock(OUT / 'worker.lock'):
-        complete = (OUT / 'completed.json').exists()
+        marker = completion(skip_ifbench)
+        complete = marker.exists() or completion(False).exists()
+        tasks = selected_tasks(skip_ifbench)
         if complete and after is None:
             if flag.exists():
                 flag.unlink()
@@ -320,7 +334,7 @@ def execute(after=None, *, resume_2k=True):
                 overnight.start('diffa', 'active', 2)
             print('1k work already completed.', flush=True)
             return
-        prepare()
+        prepare(skip_ifbench=skip_ifbench)
         with lock(GATE, wait=True):
             flag.touch()
             stop_session(overnight.queue_folder('diffa', 'active', 2),
@@ -328,11 +342,15 @@ def execute(after=None, *, resume_2k=True):
                          optional_suffix=('--finish-1k-first',))
             if not complete:
                 for phase in PHASES:
-                    for task in TASKS:
+                    for task in tasks:
                         print(f'Running {phase} on {task}.', flush=True)
-                        subprocess.run([sys.executable, '-u', __file__, 'target', phase, task], cwd=ROOT, check=True)
-                write_json(OUT / 'completed.json', dict(budget=1024, phases=list(PHASES),
-                           arms=sum(1 for phase in PHASES for task in TASKS for _ in arms(phase, task))))
+                        cmd = [sys.executable, '-u', __file__, 'target', phase, task]
+                        if skip_ifbench:
+                            cmd.append('--skip-ifbench')
+                        subprocess.run(cmd, cwd=ROOT, check=True)
+                count = sum(1 for phase in PHASES for task in tasks
+                            for _ in arms(phase, task, skip_ifbench=skip_ifbench))
+                write_json(marker, dict(budget=1024, phases=list(PHASES), tasks=list(tasks), arms=count))
             if after is not None:
                 after()
             flag.unlink()
@@ -340,14 +358,14 @@ def execute(after=None, *, resume_2k=True):
                 overnight.start('diffa', 'active', 2)
                 print('All 1k stages scored. Resumed the 2k active-block ×2 queue.', flush=True)
             else:
-                print('All 1k stages scored. 2k remains paused.', flush=True)
+                print('Selected 1k stages scored. 2k remains paused.', flush=True)
 
 
-def summary():
+def summary(*, skip_ifbench=False):
     refs = reference()
     for phase in PHASES:
-        for t in TASKS:
-            jobs = list(arms(phase, t))
+        for t in selected_tasks(skip_ifbench):
+            jobs = list(arms(phase, t, skip_ifbench=skip_ifbench))
             per_arm = len(refs[t]['split']['test_ids']) * (2 if t == 'pbif' else 1)
             done = sum((a.folder/'paired-summary.json').is_file() for a in jobs)
             n = sum(sum(1 for _ in (a.folder/'answers').glob('*.json')) for a in jobs)
@@ -367,7 +385,10 @@ if __name__ == '__main__':
     parser.add_argument('action', choices=('start', 'run', 'target', 'summary'))
     parser.add_argument('phase', nargs='?', choices=PHASES)
     parser.add_argument('task', nargs='?', choices=TASKS)
+    parser.add_argument('--skip-ifbench', action='store_true', help='Exclude IFBench sources and targets')
     args = parser.parse_args()
+    if args.skip_ifbench and args.action not in ('target', 'summary'):
+        parser.error('Use diffa_livebench_steering.py start --skip-ifbench for the combined queue')
     os.chdir(ROOT)
     if (ROOT.parent / '.hf_home/hub').is_dir():
         os.environ.setdefault('HF_HOME', str(ROOT.parent / '.hf_home'))
@@ -377,8 +398,8 @@ if __name__ == '__main__':
     elif args.action == 'run':
         execute()
     elif args.action == 'summary':
-        summary()
+        summary(skip_ifbench=args.skip_ifbench or (OUT / 'livebench/skip-ifbench').is_file())
     elif args.phase and args.task:
-        target_run(args.phase, args.task)
+        target_run(args.phase, args.task, skip_ifbench=args.skip_ifbench)
     else:
         parser.error('target requires a phase and task')
