@@ -114,12 +114,21 @@ class DivergenceTests(unittest.TestCase):
         run.write_json(path, dict(protocol='receipt', record=r, response='answer',
                                   vector=run.digest(self.out / 'direction.pt')))
         with patch.object(run, 'prepare', return_value=({'bank': {}}, {}, ref, {}, records, 'receipt')), \
-                patch.object(run, 'original_scores', return_value={q: passed}), \
+                patch.object(run, 'original_scores', return_value={'pending': fail, q: passed}) as archive, \
                 patch.object(run.ifeval, 'score', return_value=[passed]), patch('builtins.print') as printed:
             run.report()
             text = str(printed.call_args_list)
-            self.assertIn('1 rescued / 0 broken', text)
-            self.assertIn('0 rescued / 0 broken', text)
+            for metric in ('strict_prompt', 'loose_prompt'):
+                for method in ('original', 'divergence'):
+                    self.assertIn(f'{metric} neutral → {method} ×1: 0.0% → 100.0% '
+                                  '(+100.00 pp), 1 rescued / 0 broken', text)
+                self.assertIn(f'{metric} original ×1 → divergence ×1: 100.0% → 100.0% '
+                              '(+0.00 pp), 0 rescued / 0 broken', text)
+            archive.return_value = {}
+            printed.reset_mock()
+            run.report()
+            self.assertNotIn('neutral → original', str(printed.call_args_list))
+            self.assertIn('neutral → divergence', str(printed.call_args_list))
             (self.out / 'direction.pt').write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'Incompatible answer'):
                 run.report()

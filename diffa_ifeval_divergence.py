@@ -236,24 +236,31 @@ def report(final=False):
     metrics = ifeval.score(RUN / 'release', plan['bank'], [dict(a['record'], response=a['response']) for a in answers])
     results = queue.compare(metrics, controls, answers)
     old = original_scores(plan, ref, records)
-    previous = queue.compare(metrics, {row_id(records[q, 'neutral']): m for q, m in old.items()}, answers) if old else []
-    if not old:
+    previous, original = [], []
+    if old:
+        # The archive is complete even when the live divergence run is partial.
+        matched = [old[a['record']['question_id']] for a in answers]
+        original = queue.compare(matched, controls, answers)
+        previous = queue.compare(metrics, {row_id(a['record']): m for a, m in zip(answers, matched, strict=True)}, answers)
+    else:
         print('Original ×1 archive unavailable. Showing the neutral comparison only.')
     for metric in ('strict_prompt', 'loose_prompt'):
         print(f"Natural angry {metric} on matched prompts: {sum(a[metric] for a in angry)}/{len(angry)}")
-    for label, rows in [('neutral', results), ('original ×1', previous)]:
-        for r in rows:
-            if r['metric'] not in ('strict_prompt', 'loose_prompt'):
+        for label, rows in [('neutral → divergence ×1', results), ('neutral → original ×1', original),
+                            ('original ×1 → divergence ×1', previous)]:
+            if not rows:
                 continue
+            r = next(row for row in rows if row['metric'] == metric)
             lo, hi = r['ci95_gain_pp']
-            print(f"{r['metric']} {label} → divergence ×1: {r['native']:.1%} → {r['steered']:.1%} "
+            print(f"{metric} {label}: {r['native']:.1%} → {r['steered']:.1%} "
                   f"({r['gain_pp']:+.2f} pp), {r['wins']} rescued / {r['losses']} broken, "
                   f"95% CI [{lo:+.2f}, {hi:+.2f}] pp, McNemar p={r['mcnemar_exact_p']:.4g}")
     if final:
         atomic_bytes(OUT / 'scores.jsonl', ''.join(json.dumps(dict(a, metrics=m))+'\n'
                      for a, m in zip(answers, metrics, strict=True)).encode())
         write_json(OUT / 'paired-summary.json', dict(protocol=protocol, vector=vector, answers=len(files),
-                                                    results=results, vs_original_x1=previous))
+                                                    results=results, original_x1_vs_neutral=original,
+                                                    vs_original_x1=previous))
 
 
 @contextmanager
