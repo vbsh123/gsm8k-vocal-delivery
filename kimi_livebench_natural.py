@@ -3,6 +3,8 @@ from argparse import Namespace
 import json
 import os
 import shutil
+from pathlib import Path
+from tempfile import mkdtemp
 
 from v2 import evaluation, examples, experiment, recordings
 from v2.benchmarks import livebench
@@ -15,7 +17,42 @@ STYLES = ('neutral', 'angry', 'happy', 'sad', 'terrified')
 TOTAL = 200 * len(STYLES)
 
 
-def prepare(*, synthesize=False, check_only=False):
+SHM = Path('/dev/shm')
+
+
+def completed():
+    """Completed natural scores remain usable after a temporary WAV cache expires."""
+    path = RUN / 'completed.json'
+    if not path.is_file():
+        return False
+    saved = json.loads(path.read_text())
+    if saved != completion():
+        raise ValueError('Changed Kimi LiveBench results')
+    return True
+
+
+def completion():
+    return {name: digest(RUN / name) for name in
+            ('plan.json', 'recordings.json', 'model.json', 'natural/scores.jsonl', 'natural/summary.json')}
+
+
+def audio_dir(plan, allow_shm):
+    audio = RUN / 'audio'
+    if audio.is_symlink() and not audio.exists():
+        raise RuntimeError('Temporary LiveBench cache expired. Restore the missing recordings before resuming.')
+    if not audio.exists() and allow_shm:
+        count = sum(not (SOURCE / 'audio' / f'{key}.json').is_file() for key in plan['requests'])
+        needed = count * 180 * 48000 + 512 * 1024**2
+        if (count and shutil.disk_usage(RUN).free < needed and SHM.is_dir()
+                and shutil.disk_usage(SHM).free >= needed):
+            audio.symlink_to(mkdtemp(prefix='kimi-livebench-', dir=SHM), target_is_directory=True)
+    audio.mkdir(exist_ok=True)
+    if audio.is_symlink():
+        print(f'WAVs use temporary storage at {audio.resolve()}. Answers and scores stay in {RUN}.')
+    return audio
+
+
+def prepare(*, synthesize=False, check_only=False, allow_shm=False):
     """Validate the same prompts, SSML and clip digests. Keep model outputs separate."""
     cache = RUN / 'release'
     if not cache.exists() and (SOURCE / 'release').is_dir():
@@ -38,8 +75,7 @@ def prepare(*, synthesize=False, check_only=False):
             raise ValueError('Changed Phi LiveBench plan')
         expected = spec['hashes']
     missing = {}
-    audio = RUN / 'audio'
-    audio.mkdir(exist_ok=True)
+    audio = audio_dir(plan, allow_shm and synthesize)
     for key, request in plan['requests'].items():
         receipt = audio / f'{key}.json'
         if not receipt.exists() and (SOURCE / 'audio' / receipt.name).is_file():
@@ -97,4 +133,5 @@ def score(plan):
     evaluation.evaluate(RUN, plan, livebench)
     if len(read_rows(folder / 'scores.jsonl')) != TOTAL:
         raise RuntimeError('Incomplete LiveBench scores')
+    freeze(RUN / 'completed.json', completion())
     report(RUN, TOTAL)

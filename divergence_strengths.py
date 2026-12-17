@@ -85,7 +85,7 @@ def kimi_generate(k):
                 raise RuntimeError(f'Incomplete Kimi scores for {t} {s} ×{x:g}')
 
 
-def kimi_worker(k, synthesize=False):
+def kimi_worker(k, synthesize=False, allow_shm=False):
     import kimi_livebench_natural as lb
     print('Waiting for the current Kimi ×1 worker and queue.')
     with ExitStack() as stack:
@@ -99,16 +99,17 @@ def kimi_worker(k, synthesize=False):
             raise RuntimeError('Missing angry IFEval L22 ×1 or ×2 scores')
         env = dict(os.environ, HF_HOME=str(k.sweep.HUB.parent), HF_HUB_DISABLE_XET='1')
         env.pop('TRANSFORMERS_CACHE', None)
-        print('Evaluating Kimi on spoken LiveBench, natural deliveries only.')
-        plan = lb.prepare(synthesize=synthesize)
-        invoke(k.KIMI_PYTHON, 'kimi', 'natural', env=env)
-        lb.score(plan)
+        if not lb.completed():
+            print('Evaluating Kimi on spoken LiveBench, natural deliveries only.')
+            plan = lb.prepare(synthesize=synthesize, allow_shm=allow_shm)
+            invoke(k.KIMI_PYTHON, 'kimi', 'natural', env=env)
+            lb.score(plan)
         print('LiveBench scored. Reusing angry IFEval L22 ×2 and all ×1 fits.')
         invoke(k.KIMI_PYTHON, 'kimi', 'generate', env=env)
     print('Kimi strengths complete.')
 
 
-def start(model, run, synthesize=False):
+def start(model, run, synthesize=False, allow_shm=False):
     out = run.OUT / 'strengths'
     out.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack:
@@ -130,11 +131,14 @@ def start(model, run, synthesize=False):
         if model == 'kimi':
             # Fail immediately if the recordings are missing, before waiting overnight.
             import kimi_livebench_natural as lb
-            lb.prepare(synthesize=synthesize, check_only=True)
+            if not lb.completed():
+                lb.prepare(synthesize=synthesize, check_only=True, allow_shm=allow_shm)
         log = stack.enter_context((out / 'run.log').open('a'))
         cmd = [sys.executable, '-u', SCRIPT, model, 'worker']
         if synthesize:
             cmd.append('--synthesize-missing')
+        if allow_shm:
+            cmd.append('--allow-shm')
         proc = subprocess.Popen(cmd,
                                 cwd=ROOT, pass_fds=tuple(leases), start_new_session=True,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
@@ -226,7 +230,11 @@ def main():
     p.add_argument('--only', type=float, choices=STRENGTHS, help='Filter the summary by strength')
     p.add_argument('--synthesize-missing', action='store_true',
                    help='Authorize paid Azure Speech synthesis of missing Kimi LiveBench clips')
+    p.add_argument('--allow-shm', action='store_true',
+                   help='Allow temporary WAV storage in /dev/shm when workspace space is low')
     args = p.parse_args()
+    if args.allow_shm and not args.synthesize_missing:
+        p.error('--allow-shm requires --synthesize-missing')
     if args.synthesize_missing and (args.model != 'kimi' or args.action not in ('start', 'worker')):
         p.error('--synthesize-missing is only for Kimi startup')
     model, action = args.model, args.action
@@ -235,12 +243,12 @@ def main():
         os.environ.setdefault('HF_HOME', str(ROOT.parent / '.hf_home'))
     run = runner(model)
     if action == 'start':
-        start(model, run, args.synthesize_missing)
+        start(model, run, args.synthesize_missing, args.allow_shm)
     elif action == 'worker':
         if model == 'diffa':
             diffa_worker(run)
         else:
-            kimi_worker(run, args.synthesize_missing)
+            kimi_worker(run, args.synthesize_missing, args.allow_shm)
     elif action == 'summary':
         summary(model, run, args.only)
     elif action in ('score', 'live'):

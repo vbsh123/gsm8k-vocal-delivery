@@ -177,6 +177,25 @@ class QueueTests(unittest.TestCase):
             synth.assert_not_called()
             self.assertFalse((lb.RUN / 'recordings.json').exists())
 
+    def test_optional_temporary_audio_and_persistent_scores(self):
+        lb.RUN.mkdir(parents=True)
+        scratch = self.root / 'shm'
+        scratch.mkdir()
+        with (patch.object(lb, 'SHM', scratch),
+              patch.object(lb.shutil, 'disk_usage',
+                           side_effect=lambda root: MagicMock(free=10**11 if root == scratch else 10**8))):
+            audio = lb.audio_dir({'requests': ['clip']}, True)
+            self.assertEqual(audio.resolve().parent, scratch)
+            self.assertEqual(lb.audio_dir({'requests': ['clip']}, True), audio)
+        for path in ('plan.json', 'model.json', 'recordings.json', 'natural/scores.jsonl', 'natural/summary.json'):
+            write_json(lb.RUN / path, {})
+        write_json(lb.RUN / 'completed.json', lb.completion())
+        audio.resolve().rmdir()
+        self.assertTrue(lb.completed())
+        write_json(lb.RUN / 'natural/summary.json', {'edited': True})
+        with self.assertRaises(ValueError):
+            lb.completed()
+
     def test_display_paired_and_continuous_scores(self):
         queue.display('mathif','sad',-2,{'hard': dict(neutral=.2, edited=.25, gain_pp=5,
                       wins=5, losses=0, mcnemar_exact_p=.0625), 'soft': dict(native=.4, steered=.5,
