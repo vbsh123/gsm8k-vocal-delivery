@@ -26,7 +26,7 @@ LAYER = 31
 read = queue.read
 
 
-def measure(backend, decoder, paths, prompt):
+def measure(backend, decoder, paths, prompt, emotion='angry'):
     """Compare eligible proposals at equal answer offsets, replaying neutral commits until disagreement."""
     select = decoder.get_transfer_index_dynamic
     hidden = None
@@ -59,9 +59,10 @@ def measure(backend, decoder, paths, prompt):
                 positions = [sites[i] for i in indices]
                 result = dict(step=step, positions=positions, eligible=len(sites),
                               neutral=[ref['proposed'][p] for p in positions],
-                              angry=[state['proposed'][p] for p in positions],
-                              neutral_commits=list(ref['committed']), angry_commits=list(state['committed']),
+                              neutral_commits=list(ref['committed']),
                               delta=(values[indices] - base[indices]).mean(0))
+                result[emotion] = [state['proposed'][p] for p in positions]
+                result[emotion + '_commits'] = list(state['committed'])
                 raise DecisionMeasured
             if ref['committed'] != state['committed']:
                 # Same token predictions, different confidence ordering. Keep the next inputs matched.
@@ -79,7 +80,7 @@ def measure(backend, decoder, paths, prompt):
             history = []
             timing_changes = 0
             result = None
-            for style in ('neutral', 'angry'):
+            for style in ('neutral', emotion):
                 step = 0
                 try:
                     backend.generate(paths[style], prompt)
@@ -150,14 +151,18 @@ def collect(backend, decoder, paths, records, questions, protocol):
         events[q] = event
         if i % 10 == 0 or i == len(questions):
             print(f'Fit {i}/{len(questions)}, {len(deltas)} divergent')
+    return save_fit(OUT, protocol, events, deltas)
+
+
+def save_fit(folder, protocol, events, deltas):
     if not deltas:
         raise ValueError('No divergent fitting pairs')
     direction = torch.stack(deltas).double().mean(0).float()
     if not direction.isfinite().all() or not direction.any():
         raise ValueError('Degenerate mean direction')
-    freeze(OUT / 'fit.json', dict(events=events, used=len(deltas), norm=direction.norm().item(),
-                                  first=sum(r['step'] == 1 for r in events.values())))
-    path = OUT / 'direction.pt'
+    freeze(folder / 'fit.json', dict(events=events, used=len(deltas), norm=direction.norm().item(),
+                                     first=sum(r['step'] == 1 for r in events.values())))
+    path = folder / 'direction.pt'
     if not path.exists():
         save_tensor(path, dict(protocol=protocol, direction=direction))
     saved = torch.load(path, weights_only=True, map_location='cpu')
@@ -264,14 +269,15 @@ def report(final=False):
 
 
 @contextmanager
-def priority():
+def priority(*, resume_after=True):
     """Pause only a recognized 1k launcher. Leave unrelated GPU owners alone."""
     resume = OUT / 'resume-1k'
     flag = queue.OUT / 'priority.requested'
     try:
-        if stop_session(combined.OUT, ['-u', str(ROOT / 'diffa_livebench_steering.py'), 'run']):
-            resume.touch()
-        elif stop_session(queue.OUT, ['-u', str(ROOT / 'diffa_flipped_1k_queue.py'), 'run']):
+        stopped = stop_session(combined.OUT, ['-u', str(ROOT / 'diffa_livebench_steering.py'), 'run'])
+        if not stopped:
+            stopped = stop_session(queue.OUT, ['-u', str(ROOT / 'diffa_flipped_1k_queue.py'), 'run'])
+        if stopped and resume_after:
             resume.touch()
         with lock(combined.OUT / 'start.lock'), lock(combined.OUT / 'worker.lock', wait=True), \
                 lock(queue.OUT / 'start.lock'), lock(queue.OUT / 'worker.lock', wait=True), lock(queue.GATE, wait=True):
@@ -283,7 +289,7 @@ def priority():
                 if not existing and not resume.exists():
                     flag.unlink(missing_ok=True)
     finally:
-        if resume.exists():
+        if resume_after and resume.exists():
             print('Resuming saved 1k work without IFBench, then LiveBench ×1. 2k stays paused.')
             combined.launch(skip_ifbench=True)
             resume.unlink()
