@@ -10,7 +10,7 @@ import random
 from statistics import mean
 import time
 import tarfile
-from zipfile import ZipFile
+from zipfile import ZipFile, is_zipfile
 
 from run_queues.flipped_budget import WAV_HASHES
 from v2.benchmarks import ifeval
@@ -58,15 +58,42 @@ def jobs(bank, ids):
 
 def archives(folder):
     for pattern in ('kimi-pbif-inputs*.zip', 'kimi-diffa-flipped-steering-jobs*.tar.gz',
-                    'jenny-six-datasets-audio*.zip', 'jenny-terrified-math-ifeval*.zip'):
+                    'jenny-six-datasets-audio*.zip', 'jenny-terrified-math-ifeval*.zip',
+                    'jenny', 'jenny.zip', 'terrified', 'terrified.zip'):
         for path in sorted(folder.glob(pattern)):
-            if path.suffix == '.zip':
+            if path.is_dir():
                 yield path
-            else:
+                yield from sorted(path.rglob('*.zip'))
+            elif path.name.endswith('.tar.gz'):
                 with tarfile.open(path, 'r:gz') as tar:
                     for entry in tar:
                         if entry.isfile() and entry.name.endswith('/kimi-pbif-inputs.zip') and entry.size < 5_000_000:
                             yield BytesIO(tar.extractfile(entry).read())
+            elif is_zipfile(path):
+                yield path
+            else:
+                print(f'Skipping {path}. Expected a directory or a complete ZIP file.', flush=True)
+
+
+def recordings(source):
+    # A restored Jenny folder may have only flat qNNNNN-azure-STYLE.wav names.
+    # Skip unrelated datasets in the original multi-benchmark bundles.
+    def candidate(name, size):
+        name = name.lower()
+        if not name.endswith('.wav') or size > 2_000_000:
+            return False
+        return ('ifeval' in name or not name.startswith('outputs/')
+                or Path(name).name in {s + '.wav' for s in STYLES})
+
+    if isinstance(source, Path) and source.is_dir():
+        for path in source.rglob('*'):
+            if path.is_file() and candidate(path.relative_to(source).as_posix(), path.stat().st_size):
+                yield path.read_bytes()
+        return
+    with ZipFile(source) as z:
+        for entry in z.infolist():
+            if candidate(entry.filename, entry.file_size):
+                yield z.read(entry)
 
 
 def stage_audio(bank, hashes, ids, folder):
@@ -77,23 +104,16 @@ def stage_audio(bank, hashes, ids, folder):
         return
     for source in archives(folder):
         before = len(wanted)
-        with ZipFile(source) as z:
-            for entry in z.infolist():
-                name = entry.filename.lower()
-                if not name.endswith('.wav') or entry.file_size > 2_000_000:
-                    continue
-                if 'ifeval' not in name and Path(name).name not in {s+'.wav' for s in STYLES}:
-                    continue
-                data = z.read(entry)
-                clip = wanted.pop(sha256(data).hexdigest(), None)
-                if clip:
-                    atomic_bytes(AUDIO / clip, data)
-                if not wanted:
-                    break
+        for data in recordings(source):
+            clip = wanted.pop(sha256(data).hexdigest(), None)
+            if clip:
+                atomic_bytes(AUDIO / clip, data)
+            if not wanted:
+                break
         print(f"Imported {before-len(wanted)} recordings from {getattr(source, 'name', 'nested kimi-pbif-inputs.zip')}.", flush=True)
         if not wanted:
             return
-    missing = list(wanted.values())
+    missing = set(wanted.values())
     needed = set()
     for clip in missing:
         if clip.startswith('written/'):
@@ -102,7 +122,11 @@ def stage_audio(bank, hashes, ids, folder):
             needed.add('jenny-terrified-math-ifeval.zip')
         else:
             needed.add('jenny-six-datasets-audio-*.zip')
-    raise FileNotFoundError(f'Missing {len(missing)} verified clips. Check {folder} for {sorted(needed)}.')
+    for style in STYLES:
+        count = sum(f'{q}/{style}.wav' in missing for q in ids)
+        carrier = 'missing' if f'written/{style}.wav' in missing else 'present'
+        print(f'{style}: spoken {len(ids)-count}/{len(ids)}, written clip {carrier}', flush=True)
+    raise SystemExit(f'Missing {len(missing)} verified clips. Check {folder} for {sorted(needed)}.')
 
 
 def check_audio(bank, hashes, ids):

@@ -8,6 +8,8 @@ Copy these existing archives to `/workspace` without extracting them.
 - `jenny-terrified-math-ifeval.zip` contains the terrified spoken questions.
 - `kimi-pbif-inputs.zip` contains the five original written-task carrier clips. The same file inside `kimi-diffa-flipped-steering-jobs.tar.gz` also works.
 
+The names `jenny`, `jenny.zip`, `terrified` and `terrified.zip` also work for restored ZIPs or folders. A folder can contain extracted WAVs or ZIP files. If the recordings are incomplete, the staging command reports coverage by style and keeps the verified clips for the next run.
+
 The script imports only matching WAVs by SHA-256. Set `OMNI_ARCHIVES` if the ZIPs are elsewhere. To check all recordings without installing anything, run `bash setup_omni_ifeval.sh stage`.
 
 ## First run
