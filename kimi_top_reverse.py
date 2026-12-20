@@ -19,6 +19,7 @@ OUT = k.OUT / 'top4-reverse'
 LEASE = k.OUT / 'strengths/worker.lock'
 TASK, STYLE = 'ifeval', 'angry'
 LAYERS = (22, 26, 23, 9)
+L23_EXTRA = (-1.5, -2., -0.5)
 
 
 def plus():
@@ -40,27 +41,29 @@ def plus():
     return raw
 
 
-def done(layer):
-    return bool(k.completed(TASK, STYLE, layer, -1.))
+def done(layer, strength=-1.):
+    return bool(k.completed(TASK, STYLE, layer, strength))
 
 
-def progress(layer):
-    folder = k.folder(layer, -1) / TASK / STYLE
+def progress(layer, strength=-1.):
+    folder = k.folder(layer, strength) / TASK / STYLE
     return len(list((folder / 'answers' / STYLE).glob('*.json')))
 
 
-def summary():
+def summary(l23=False):
     from scipy.stats import binomtest
     raw = plus()
     print('Exploratory Kimi 1k IFEval. Same 254 prompts. Unadjusted exact McNemar tests.')
-    print('Layer  metric   neutral   −1 pp   +1 pp   gap pp   p(+ vs −)   p(− < 0 < +)')
-    for layer in LAYERS:
+    print('Layer   neg  metric  neutral   neg pp   +1 pp   gap pp  p(neg vs 0)  p(+ vs neg)  p(+ > 0)  p(neg < 0 < +)')
+    settings = ([(23, x) for x in (-2., -1.5, -1., -.5)] if l23 else [(l, -1.) for l in LAYERS])
+    for layer, x in settings:
         name = f'divergence-all-L{layer:02d}-x1'
-        if not done(layer):
-            print(f'L{layer:02d}   +1 strict {raw["results"][name]["strict_prompt"]["gain_pp"]:+.2f} pp, '
-                  f'−1 {progress(layer)}/254 answers, scoring pending')
+        prefix = f'L{layer:02d} {x:5g}'
+        if not done(layer, x):
+            print(f'{prefix}   +1 strict {raw["results"][name]["strict_prompt"]["gain_pp"]:+.2f} pp, '
+                  f'{progress(layer, x)}/254 negative answers, scoring pending')
             continue
-        neg = k.read(k.folder(layer, -1) / TASK / STYLE / 'paired.json')['scores']['']
+        neg = k.read(k.folder(layer, x) / TASK / STYLE / 'paired.json')['scores']['']
         triples = []
         for q, n, y in zip(raw['ids'], raw['metrics']['neutral'], raw['metrics'][name], strict=True):
             if neg[q]['neutral'] != n:
@@ -73,9 +76,10 @@ def summary():
                 losses = sum(r[i] > r[j] for r in rows)
                 return binomtest(wins, wins+losses, alternative=alternative).pvalue if wins+losses else 1.
             m, n, p = [100*sum(col)/len(rows) for col in zip(*rows)]
-            both = max(test(0, 1, 'greater'), test(1, 2, 'greater'))
-            print(f'L{layer:02d}    {metric[:5]:6} {n:7.2f}% {m-n:+7.2f} {p-n:+7.2f} {p-m:+8.2f}'
-                  f'   {test(0, 2, "two-sided"):.4g}         {both:.4g}')
+            forward = test(1, 2, 'greater')
+            both = max(test(0, 1, 'greater'), forward)
+            print(f'{prefix} {metric.split("_")[0]:6} {n:7.2f}% {m-n:+7.2f} {p-n:+7.2f} {p-m:+8.2f}'
+                  f' {test(0, 1, "two-sided"):12.4g} {test(0, 2, "two-sided"):12.4g} {forward:9.4g} {both:13.4g}')
 
 
 def arguments(proc):
@@ -166,48 +170,69 @@ def priority():
             resume.unlink()
 
 
-def generate():
+def pending(l23):
+    if l23:
+        return [(23, x) for x in L23_EXTRA if not done(23, x)]
+    return [(layer, -1.) for layer in LAYERS[1:] if not done(layer)]
+
+
+def generate(l23=False):
     import torch
     cohort = k.prepare(TASK)
     with gpu(), torch.inference_mode():
         model = None
-        for layer in LAYERS[1:]:
-            if done(layer):
-                continue
+        for layer, x in pending(l23):
             if model is None:
                 model = k.sweep.fit.Kimi(1024)
-            print(f'Generating L{layer:02d} −1 with the saved divergence fit.')
-            k.generate_arm(model, None, TASK, STYLE, layer, -1., cohort, reuse=True)
-            subprocess.run([k.SCORER, '-u', SCRIPT, 'score', '--layer', str(layer)], cwd=ROOT, check=True)
-            if not done(layer):
-                raise RuntimeError(f'Incomplete scores for L{layer:02d}')
+            print(f'Generating L{layer:02d} ×{x:g} with the saved divergence fit.')
+            k.generate_arm(model, None, TASK, STYLE, layer, x, cohort, reuse=True)
+            subprocess.run([k.SCORER, '-u', SCRIPT, 'score', '--strength', str(x),
+                            '--layer', str(layer)], cwd=ROOT, check=True)
+            if not done(layer, x):
+                raise RuntimeError(f'Incomplete scores for L{layer:02d} ×{x:g}')
 
 
-def worker():
+def worker(l23=False):
+    # Serialize the optional follow-up behind the original shortlist, including
+    # its handoff to the main sweep. Only one worker may manage the resume flag.
+    if l23:
+        print('Waiting for the original shortlist to finish.')
+        with lock(OUT / 'worker.lock', wait=True):
+            if not done(23):
+                raise RuntimeError('Finish L23 −1 before the follow-up.')
+            run_queue(True)
+    else:
+        run_queue(False)
+
+
+def run_queue(l23):
     plus()
-    if any(not done(layer) for layer in LAYERS[1:]) or (OUT/'resume-strengths').exists():
+    if pending(l23) or (OUT/'resume-strengths').exists():
         k.prepare(TASK)
         env = dict(os.environ, HF_HOME=str(k.sweep.HUB.parent), HF_HUB_DISABLE_XET='1')
         env.pop('TRANSFORMERS_CACHE', None)
         with priority():
-            subprocess.run([k.KIMI_PYTHON, '-u', SCRIPT, 'generate'], cwd=ROOT, env=env, check=True)
-    summary()
+            cmd = [k.KIMI_PYTHON, '-u', SCRIPT, 'generate']
+            subprocess.run(cmd + (['--l23'] if l23 else []), cwd=ROOT, env=env, check=True)
+    summary(l23)
 
 
-def start():
+def start(l23=False):
     if not k.SCORER.is_file() or not k.KIMI_PYTHON.is_file():
         raise RuntimeError('Use the existing Kimi machine.')
-    summary()
-    if all(done(layer) for layer in LAYERS) and not (OUT/'resume-strengths').exists():
+    summary(l23)
+    if not pending(l23) and not (OUT/'resume-strengths').exists():
         return
-    OUT.mkdir(parents=True, exist_ok=True)
-    with (OUT / 'worker.lock').open('a') as lease, (OUT / 'run.log').open('a') as log:
+    folder = OUT / 'l23' if l23 else OUT
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / 'worker.lock').open('a') as lease, (folder / 'run.log').open('a') as log:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            print('Shortlist already queued or running.')
+            print('Already queued or running.')
             return
-        child = subprocess.Popen([k.SCORER, '-u', SCRIPT, 'worker'], cwd=ROOT,
+        cmd = [k.SCORER, '-u', SCRIPT, 'worker']
+        child = subprocess.Popen(cmd + (['--l23'] if l23 else []), cwd=ROOT,
                                  start_new_session=True, pass_fds=(lease.fileno(),),
                                  stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         print(f'Priority worker PID {child.pid}. Log at {log.name}')
@@ -217,10 +242,12 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('summary', 'start', 'worker', 'generate', 'score'))
     parser.add_argument('--layer', type=int, choices=LAYERS[1:])
+    parser.add_argument('--l23', action='store_true', help='After the shortlist, prioritize L23 −1.5, −2 and −0.5, then resume strengths.')
+    parser.add_argument('--strength', type=float, default=-1., choices=(-1., *L23_EXTRA))
     args = parser.parse_args()
     if args.action == 'score':
-        if args.layer is None:
-            parser.error('Missing --layer')
-        k.score(TASK, STYLE, args.layer, -1., final=True)
+        if args.layer is None or (args.layer != 23 and args.strength != -1):
+            parser.error('Only L23 supports the extra strengths.')
+        k.score(TASK, STYLE, args.layer, args.strength, final=True)
     else:
-        dict(start=start, worker=worker, generate=generate, summary=summary)[args.action]()
+        dict(start=start, worker=worker, generate=generate, summary=summary)[args.action](args.l23)

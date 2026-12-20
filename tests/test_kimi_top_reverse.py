@@ -103,7 +103,7 @@ else:
         def scored(cmd, **kwargs):
             completed.add(int(cmd[-1]))
         with patch.object(job, 'gpu', nullcontext), patch.object(job.k, 'prepare', return_value='inputs'), \
-                patch.object(job, 'done', side_effect=lambda l: l in completed), \
+                patch.object(job, 'done', side_effect=lambda l, x=-1.: l in completed), \
                 patch.object(job.k.sweep.fit, 'Kimi') as load, \
                 patch.object(job.k, 'generate_arm') as generate, \
                 patch.object(job.subprocess, 'run', side_effect=scored):
@@ -112,3 +112,30 @@ else:
             self.assertEqual([c.args[2:] for c in generate.call_args_list],
                              [('ifeval', 'angry', l, -1., 'inputs') for l in (23, 9)])
             self.assertTrue(all(c.kwargs == {'reuse': True} for c in generate.call_args_list))
+
+
+    def test_extra_strengths_resume(self):
+        from contextlib import nullcontext
+        completed = {-1., -1.5}
+        def scored(cmd, **kwargs):
+            self.assertEqual(cmd[-1], '23')
+            completed.add(float(cmd[cmd.index('--strength')+1]))
+        with patch.object(job, 'gpu', nullcontext), patch.object(job.k, 'prepare', return_value='inputs'), \
+                patch.object(job, 'done', side_effect=lambda layer, x: x in completed), \
+                patch.object(job.k.sweep.fit, 'Kimi') as load, \
+                patch.object(job.k, 'generate_arm') as generate, \
+                patch.object(job.subprocess, 'run', side_effect=scored):
+            job.generate(True)
+            job.generate(True)
+            load.assert_called_once_with(1024)
+            self.assertEqual([c.args[2:] for c in generate.call_args_list],
+                             [('ifeval', 'angry', 23, x, 'inputs') for x in (-2., -.5)])
+            self.assertTrue(all(c.kwargs == {'reuse': True} for c in generate.call_args_list))
+
+    def test_extra_worker_holds_shortlist_lock(self):
+        def check(l23):
+            self.assertTrue(l23)
+            with self.assertRaises(BlockingIOError), lock(job.OUT/'worker.lock'):
+                self.fail('overlapping workers')
+        with patch.object(job, 'done', return_value=True), patch.object(job, 'run_queue', side_effect=check):
+            job.worker(True)
