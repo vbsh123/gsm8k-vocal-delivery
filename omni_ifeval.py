@@ -20,7 +20,7 @@ from v2.utils import ROOT, atomic_bytes, digest, freeze, gpu, lock, seed, write_
 MODEL = 'lijiang/Omni-Diffusion'
 REV = '2233ee1ae2aa2b63e00466197afdeea0ca9e0901'
 SENSE = '18bc5802209302f04a0387f9a64e3daddc04ae74'
-STYLES = ('neutral', 'angry', 'happy', 'sad', 'terrified')
+STYLES = ('neutral', 'angry', 'happy', 'sad')
 PLACES = ('written', 'spoken')
 SOURCE = ROOT / 'data/kimi-spoken-if-source.json.gz'
 OUT = ROOT / 'outputs/omni-ifeval'
@@ -39,17 +39,17 @@ def plan():
         ref = json.load(f)['ifeval']
     bank = ref['bank']
     ids = random.Random(42).sample(sorted(bank), 508)
-    spoken = {f'{q}/{s}.wav': h for q, order, s, h, _ in ref['clips'] if not order}
+    spoken = {f'{q}/{s}.wav': h for q, order, s, h, _ in ref['clips'] if not order and s in STYLES}
     hashes = {**spoken, **{f'written/{s}.wav': WAV_HASHES[s] for s in STYLES}}
-    if len(bank) != 508 or len(spoken) != 2540 or len(set(hashes.values())) != 2545:
+    if len(bank) != 508 or len(spoken) != len(bank)*len(STYLES) or len(set(hashes.values())) != (len(bank)+1)*len(STYLES):
         raise ValueError('Unexpected recording manifest or IFEval bank')
     return bank, hashes, ids
 
 
-def jobs(bank, ids):
+def jobs(bank, ids, places=PLACES):
     for q in ids:
         for style in STYLES:
-            for place in PLACES:
+            for place in places:
                 spoken = place == 'spoken'
                 clip = f'{q if spoken else "written"}/{style}.wav'
                 prompt = ifeval.INSTRUCTION if spoken else bank[q]['prompt']
@@ -58,8 +58,7 @@ def jobs(bank, ids):
 
 def archives(folder):
     for pattern in ('kimi-pbif-inputs*.zip', 'kimi-diffa-flipped-steering-jobs*.tar.gz',
-                    'jenny-six-datasets-audio*.zip', 'jenny-terrified-math-ifeval*.zip',
-                    'jenny', 'jenny.zip', 'terrified', 'terrified.zip'):
+                    'jenny-six-datasets-audio*.zip', 'jenny', 'jenny.zip'):
         for path in sorted(folder.glob(pattern)):
             if path.is_dir():
                 yield path
@@ -96,9 +95,9 @@ def recordings(source):
                 yield z.read(entry)
 
 
-def stage_audio(bank, hashes, ids, folder):
+def stage_audio(bank, hashes, ids, folder, places=PLACES):
     """Match by digest. ZIP member names are never used as destination paths."""
-    wanted = {hashes[clip]: clip for _, _, _, clip, _ in jobs(bank, ids)
+    wanted = {hashes[clip]: clip for _, _, _, clip, _ in jobs(bank, ids, places)
               if not (AUDIO / clip).exists()}
     if not wanted:
         return
@@ -118,24 +117,23 @@ def stage_audio(bank, hashes, ids, folder):
     for clip in missing:
         if clip.startswith('written/'):
             needed.add('kimi-pbif-inputs.zip')
-        elif clip.endswith('/terrified.wav'):
-            needed.add('jenny-terrified-math-ifeval.zip')
         else:
             needed.add('jenny-six-datasets-audio-*.zip')
     for style in STYLES:
         count = sum(f'{q}/{style}.wav' in missing for q in ids)
         carrier = 'missing' if f'written/{style}.wav' in missing else 'present'
-        print(f'{style}: spoken {len(ids)-count}/{len(ids)}, written clip {carrier}', flush=True)
+        coverage = {'spoken': f'spoken {len(ids)-count}/{len(ids)}', 'written': f'written clip {carrier}'}
+        print(style, ', '.join(coverage[p] for p in places), flush=True)
     raise SystemExit(f'Missing {len(missing)} verified clips. Check {folder} for {sorted(needed)}.')
 
 
-def check_audio(bank, hashes, ids):
-    files = {clip for _, _, _, clip, _ in jobs(bank, ids)}
+def check_audio(bank, hashes, ids, places=PLACES):
+    files = {clip for _, _, _, clip, _ in jobs(bank, ids, places)}
     for clip in sorted(files):
         path = AUDIO / clip
         if not path.is_file() or digest(path) != hashes[clip]:
             raise ValueError(f'Missing or changed recording at {path}')
-    print(f'Verified {len(files)} WAVs for {len(ids)} matched prompts, both placements and all five styles.')
+    print(f"Verified {len(files)} WAVs for {len(ids)} prompts ({', '.join(places)}) across {', '.join(STYLES)}.")
 
 
 def model_files():
@@ -245,8 +243,8 @@ def result_path(q, style, place):
     return OUT / place / q / (style + '.json')
 
 
-def records(bank, hashes, ids):
-    for q, style, place, clip, prompt in jobs(bank, ids):
+def records(bank, hashes, ids, places=PLACES):
+    for q, style, place, clip, prompt in jobs(bank, ids, places):
         receipt = dict(question_id=q, style=style, placement=place, clip=clip,
                        audio_sha256=hashes[clip], prompt=prompt)
         path = result_path(q, style, place)
@@ -256,12 +254,12 @@ def records(bank, hashes, ids):
         yield receipt, path, row
 
 
-def run(bank, hashes, ids):
+def run(bank, hashes, ids, places=PLACES):
     import torch
-    check_audio(bank, hashes, ids)
+    check_audio(bank, hashes, ids, places)
     ifeval.release(CACHE)
     evaluator = ifeval.official_scorer(CACHE)
-    todo = [(r, path) for r, path, row in records(bank, hashes, ids) if row is None]
+    todo = [(r, path) for r, path, row in records(bank, hashes, ids, places) if row is None]
     print(f'{len(todo)} answers pending.')
     if not todo:
         return
@@ -286,24 +284,25 @@ def run(bank, hashes, ids):
                   f"{result['output_tokens']} tokens {elapsed:.1f}s", flush=True)
 
 
-def summary(bank, hashes, ids, show=False):
+def summary(bank, hashes, ids, places=PLACES, show=False):
     rows = {}
-    for r, path, row in records(bank, hashes, ids):
+    for r, path, row in records(bank, hashes, ids, places):
         if row is None:
             continue
         q, style, place = r['question_id'], r['style'], r['placement']
         rows[q, style, place] = row
         if show:
-            if style == 'neutral' and place == 'written':
+            if style == 'neutral' and place == places[0]:
                 print(f"\n{q}  {bank[q]['prompt'][:400]}")
             print(f"{place} {style} ({row['output_tokens']} tokens) {row['response'][:250]!r}")
-    matched = [q for q in ids if all((q,s,p) in rows for s in STYLES for p in PLACES)]
-    print(f'{len(rows)}/{len(ids)*10} answers, {len(matched)}/{len(ids)} matched across both placements.')
+    matched = [q for q in ids if all((q,s,p) in rows for s in STYLES for p in places)]
+    total = len(ids) * len(STYLES) * len(places)
+    print(f"{len(rows)}/{total} answers, {len(matched)}/{len(ids)} matched ({', '.join(places)}).")
     if not matched:
         return
     print('Percent, changes vs neutral in pp, unadjusted McNemar (prompt) or paired t (instructions).')
-    for place in PLACES:
-        print(f"\n{place.upper()} | neutral | angry | happy | sad | terrified")
+    for place in places:
+        print(f"\n{place.upper()} | " + " | ".join(STYLES))
         for mode in ('strict', 'loose'):
             for kind in ('prompt', 'instructions'):
                 values = {}
@@ -330,28 +329,34 @@ def main():
     parser.add_argument('action', choices=('stage', 'check', 'run', 'summary', 'examples'))
     parser.add_argument('--archives', type=Path, default=Path('/workspace'))
     parser.add_argument('--limit', type=int, default=508)
+    parser.add_argument('--placement', choices=(*PLACES, 'both'), default=os.environ.get('OMNI_PLACEMENT', 'spoken'))
     args = parser.parse_args()
+    if args.placement not in (*PLACES, 'both'):
+        parser.error('Use OMNI_PLACEMENT=spoken, written or both')
+    places = PLACES if args.placement == 'both' else (args.placement,)
     if not 1 <= args.limit <= 508:
         parser.error('Use 1 to 508 prompts')
     bank, hashes, ids = plan()
     ids = ids[:args.limit]
     if args.action in ('stage', 'check'):
         if args.action == 'stage':
-            stage_audio(bank, hashes, ids, args.archives)
-        check_audio(bank, hashes, ids)
+            stage_audio(bank, hashes, ids, args.archives, places)
+        check_audio(bank, hashes, ids, places)
         return
+    # Freeze the shared protocol over all supported placements. A later run can
+    # add the written condition without changing any existing spoken result.
     protocol = dict(model=MODEL, revision=REV, sense=SENSE, decoding=DECODING,
-                    carriers=WAV_HASHES, source=digest(SOURCE),
+                    carriers={s: WAV_HASHES[s] for s in STYLES}, source=digest(SOURCE),
                     scorer=ifeval.REVISION, spoken=ifeval.INSTRUCTION, written=CARRIER,
                     styles=list(STYLES), placements=list(PLACES), text_only=True,
                     dither_seed=42, prompt_order='text, newline, audio', dtype='bf16', seed=42)
     if args.action == 'run':
         with lock(OUT / 'worker.lock'):
             freeze(OUT / 'protocol.json', protocol)
-            run(bank, hashes, ids)
+            run(bank, hashes, ids, places)
     elif (OUT / 'protocol.json').is_file() and json.loads((OUT / 'protocol.json').read_text()) != protocol:
         raise ValueError('Changed protocol')
-    summary(bank, hashes, ids, show=args.action == 'examples')
+    summary(bank, hashes, ids, places, show=args.action == 'examples')
 
 
 if __name__ == '__main__':
