@@ -1,0 +1,334 @@
+"""Paired spoken and written Omni-Diffusion IFEval. Run from the extracted kit."""
+import argparse
+import gzip
+from hashlib import sha256
+from io import BytesIO
+import json
+import os
+from pathlib import Path
+import random
+from statistics import mean
+import time
+import tarfile
+from zipfile import ZipFile
+
+from run_queues.flipped_budget import WAV_HASHES
+from v2.benchmarks import ifeval
+from v2.scoring import instruction_score, paired, paired_mean
+from v2.utils import ROOT, atomic_bytes, digest, freeze, gpu, lock, seed, write_json
+
+MODEL = 'lijiang/Omni-Diffusion'
+REV = '2233ee1ae2aa2b63e00466197afdeea0ca9e0901'
+SENSE = '18bc5802209302f04a0387f9a64e3daddc04ae74'
+STYLES = ('neutral', 'angry', 'happy', 'sad', 'terrified')
+PLACES = ('written', 'spoken')
+SOURCE = ROOT / 'data/kimi-spoken-if-source.json.gz'
+OUT = ROOT / 'outputs/omni-ifeval'
+AUDIO = OUT / 'audio'
+CACHE = OUT / 'release'
+BUDGET, STEPS = 1024, 128
+CARRIER = 'Complete the task provided in the text.'
+DECODING = dict(alg='entropy', steps=STEPS, max_new_tokens=BUDGET, top_p=1., top_k=None,
+                temperature=0., alg_temp=0., cfg=0., add_boa_token=False)
+# Qwen BPE, end-of-text and end-of-turn only. Audio and image codes follow the text vocabulary.
+EOS, EOT = 151643, 151645
+
+
+def plan():
+    with gzip.open(SOURCE, 'rt') as f:
+        ref = json.load(f)['ifeval']
+    bank = ref['bank']
+    ids = random.Random(42).sample(sorted(bank), 508)
+    spoken = {f'{q}/{s}.wav': h for q, order, s, h, _ in ref['clips'] if not order}
+    hashes = {**spoken, **{f'written/{s}.wav': WAV_HASHES[s] for s in STYLES}}
+    if len(bank) != 508 or len(spoken) != 2540 or len(set(hashes.values())) != 2545:
+        raise ValueError('Unexpected recording manifest or IFEval bank')
+    return bank, hashes, ids
+
+
+def jobs(bank, ids):
+    for q in ids:
+        for style in STYLES:
+            for place in PLACES:
+                spoken = place == 'spoken'
+                clip = f'{q if spoken else "written"}/{style}.wav'
+                prompt = ifeval.INSTRUCTION if spoken else bank[q]['prompt']
+                yield q, style, place, clip, prompt
+
+
+def archives(folder):
+    for pattern in ('kimi-pbif-inputs*.zip', 'kimi-diffa-flipped-steering-jobs*.tar.gz',
+                    'jenny-six-datasets-audio*.zip', 'jenny-terrified-math-ifeval*.zip'):
+        for path in sorted(folder.glob(pattern)):
+            if path.suffix == '.zip':
+                yield path
+            else:
+                with tarfile.open(path, 'r:gz') as tar:
+                    for entry in tar:
+                        if entry.isfile() and entry.name.endswith('/kimi-pbif-inputs.zip') and entry.size < 5_000_000:
+                            yield BytesIO(tar.extractfile(entry).read())
+
+
+def stage_audio(bank, hashes, ids, folder):
+    """Match by digest. ZIP member names are never used as destination paths."""
+    wanted = {hashes[clip]: clip for _, _, _, clip, _ in jobs(bank, ids)
+              if not (AUDIO / clip).exists()}
+    if not wanted:
+        return
+    for source in archives(folder):
+        before = len(wanted)
+        with ZipFile(source) as z:
+            for entry in z.infolist():
+                name = entry.filename.lower()
+                if not name.endswith('.wav') or entry.file_size > 2_000_000:
+                    continue
+                if 'ifeval' not in name and Path(name).name not in {s+'.wav' for s in STYLES}:
+                    continue
+                data = z.read(entry)
+                clip = wanted.pop(sha256(data).hexdigest(), None)
+                if clip:
+                    atomic_bytes(AUDIO / clip, data)
+                if not wanted:
+                    break
+        print(f"Imported {before-len(wanted)} recordings from {getattr(source, 'name', 'nested kimi-pbif-inputs.zip')}.", flush=True)
+        if not wanted:
+            return
+    missing = list(wanted.values())
+    needed = set()
+    for clip in missing:
+        if clip.startswith('written/'):
+            needed.add('kimi-pbif-inputs.zip')
+        elif clip.endswith('/terrified.wav'):
+            needed.add('jenny-terrified-math-ifeval.zip')
+        else:
+            needed.add('jenny-six-datasets-audio-*.zip')
+    raise FileNotFoundError(f'Missing {len(missing)} verified clips. Check {folder} for {sorted(needed)}.')
+
+
+def check_audio(bank, hashes, ids):
+    files = {clip for _, _, _, clip, _ in jobs(bank, ids)}
+    for clip in sorted(files):
+        path = AUDIO / clip
+        if not path.is_file() or digest(path) != hashes[clip]:
+            raise ValueError(f'Missing or changed recording at {path}')
+    print(f'Verified {len(files)} WAVs for {len(ids)} matched prompts, both placements and all five styles.')
+
+
+def model_files():
+    """Use the checkpoint's own audio weights and the pinned SenseVoice frontend."""
+    from huggingface_hub import snapshot_download
+    sense = snapshot_download('FunAudioLLM/SenseVoiceSmall', revision=SENSE,
+                              allow_patterns=['*.mvn', '*.model', 'config.yaml', 'configuration.json'])
+    os.environ['OMNI_SENSE_DIR'] = sense
+    src = Path(snapshot_download(MODEL, revision=REV, max_workers=3))
+    dest = OUT / 'models' / ('omni_' + REV)
+    dest.mkdir(exist_ok=True, parents=True)
+    # Keep cached hub files immutable. DeepSpeed is only used in the training branch.
+    changes = {
+        'modeling_dream.py': [('\nimport deepspeed\n', '\n'),
+                              ('deepspeed.checkpointing.checkpoint(', 'torch.utils.checkpoint.checkpoint(')],
+        'modeling_sensevoice.py': [('from huggingface_hub import snapshot_download', 'import os'),
+                                   ('snapshot_download(repo_id="FunAudioLLM/SenseVoiceSmall")',
+                                    'os.environ["OMNI_SENSE_DIR"]')],
+    }
+    for p in src.iterdir():
+        dst = dest / p.name
+        if p.name in changes:
+            code = p.read_text()
+            for a, b in changes[p.name]:
+                if code.count(a) != 1:
+                    raise ValueError(f'Unexpected code in {p.name}')
+                code = code.replace(a, b)
+            dst.write_text(code)
+        elif p.is_file() and not dst.exists():
+            dst.symlink_to(p.resolve())
+    return dest
+
+
+def load():
+    import torch
+    from transformers import AutoModel, AutoTokenizer
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError('Use a CUDA GPU with BF16 support')
+    model_path = model_files()
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    model, info = AutoModel.from_pretrained(
+        model_path, trust_remote_code=True, use_safetensors=True, torch_dtype=torch.bfloat16,
+        attn_implementation='sdpa', output_loading_info=True, low_cpu_mem_usage=True)
+    if info['missing_keys'] or info['mismatched_keys'] or len(model.model.layers) != 28:
+        raise RuntimeError(f'Incomplete Dream weights: {info}')
+    model.eval().to('cuda')
+    model.model.audio_model.kwargs['device'] = 'cuda'
+    if tokenizer.eos_token_id != EOS or tokenizer.encode('<|im_end|>') != [EOT]:
+        raise ValueError('Unexpected text vocabulary')
+    return model, tokenizer
+
+
+def features(frontend, path):
+    import torchaudio
+    from funasr.utils.load_utils import extract_fbank
+    audio, rate = torchaudio.load(str(path))
+    audio = audio.mean(0)
+    if rate != 16000:
+        audio = torchaudio.transforms.Resample(rate, 16000)(audio)
+    # FunASR adds random dither. Give the same clip identical features after a restart.
+    import torch
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(42)
+        feats, lengths = extract_fbank(audio, data_type='sound', frontend=frontend)
+    if int(lengths[0]) != len(feats[0]) or feats.shape[-1] != 560:
+        raise ValueError('Unexpected SenseVoice features')
+    return feats[0]
+
+
+def model_inputs(tokenizer, prompt, feats, device):
+    import torch
+    # Same user template and four SenseVoice query slots as upstream tools/inference.py.
+    chat = [{'role': 'user', 'content': prompt + '\n<|audio|>'}]
+    ids = tokenizer.apply_chat_template(chat, tokenize=True, add_generation_prompt=True)
+    tag, start, context, end = [tokenizer.convert_tokens_to_ids(t) for t in
+                               ('<|audio|>', '<|begin_of_audio|>', '<|context_of_audio|>', '<|end_of_audio|>')]
+    if ids.count(tag) != 1 or len({tag, start, context, end}) != 4:
+        raise ValueError('Expected a single audio slot')
+    i = ids.index(tag)
+    size = len(feats) + 4
+    ids[i:i+1] = [start] + [context] * size + [end]
+    positions = torch.arange(i+1, i+1+size).unsqueeze(0)
+    indices = torch.stack([torch.zeros_like(positions), positions])
+    return dict(input_ids=torch.tensor([ids], device=device), audios=[feats], audio_indices=[indices])
+
+
+def text_logits(step, tokens, logits):
+    logits[..., EOS+1:EOT] = -float('inf')
+    logits[..., EOT+1:] = -float('inf')
+    return logits
+
+
+def generate(model, tokenizer, prompt, feats):
+    inputs = model_inputs(tokenizer, prompt, feats, model.device)
+    prefix = inputs['input_ids'].shape[1]
+    tokens, _ = model.generate(**inputs, **DECODING, generation_logits_hook_func=text_logits)
+    answer = tokens[0, prefix:].tolist()
+    if len(answer) != BUDGET or any(i > EOS and i != EOT for i in answer):
+        raise ValueError('Unexpected diffusion output or non-text tokens')
+    n = next((j for j, t in enumerate(answer) if t in (EOS, EOT)), len(answer))
+    response = tokenizer.decode(answer[:n], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    return dict(response=response, output_tokens=n, cutoff=n == BUDGET, audio_slots=len(feats)+4,
+                input_tokens=prefix, token_ids=answer)
+
+
+def result_path(q, style, place):
+    return OUT / place / q / (style + '.json')
+
+
+def records(bank, hashes, ids):
+    for q, style, place, clip, prompt in jobs(bank, ids):
+        receipt = dict(question_id=q, style=style, placement=place, clip=clip,
+                       audio_sha256=hashes[clip], prompt=prompt)
+        path = result_path(q, style, place)
+        row = json.loads(path.read_text()) if path.is_file() else None
+        if row is not None and (row['record'] != receipt or 'scores' not in row):
+            raise ValueError(f'Unexpected result at {path}')
+        yield receipt, path, row
+
+
+def run(bank, hashes, ids):
+    import torch
+    check_audio(bank, hashes, ids)
+    ifeval.release(CACHE)
+    evaluator = ifeval.official_scorer(CACHE)
+    todo = [(r, path) for r, path, row in records(bank, hashes, ids) if row is None]
+    print(f'{len(todo)} answers pending.')
+    if not todo:
+        return
+    with gpu(), torch.inference_mode():
+        seed()
+        model, tokenizer = load()
+        frontend = model.model.audio_model.kwargs['frontend']
+        carriers = {}
+        for j, (record, path) in enumerate(todo, 1):
+            started = time.monotonic()
+            q, clip = record['question_id'], record['clip']
+            feat = carriers.get(clip)
+            if feat is None:
+                feat = features(frontend, AUDIO / clip)
+                if record['placement'] == 'written':
+                    carriers[clip] = feat
+            result = generate(model, tokenizer, record['prompt'], feat)
+            scores = instruction_score(bank[q], result['response'], evaluator)
+            elapsed = time.monotonic() - started
+            write_json(path, dict(record=record, scores=scores, seconds=elapsed, **result))
+            print(f"{j}/{len(todo)} {q} {record['placement']} {record['style']} "
+                  f"{result['output_tokens']} tokens {elapsed:.1f}s", flush=True)
+
+
+def summary(bank, hashes, ids, show=False):
+    rows = {}
+    for r, path, row in records(bank, hashes, ids):
+        if row is None:
+            continue
+        q, style, place = r['question_id'], r['style'], r['placement']
+        rows[q, style, place] = row
+        if show:
+            if style == 'neutral' and place == 'written':
+                print(f"\n{q}  {bank[q]['prompt'][:400]}")
+            print(f"{place} {style} ({row['output_tokens']} tokens) {row['response'][:250]!r}")
+    matched = [q for q in ids if all((q,s,p) in rows for s in STYLES for p in PLACES)]
+    print(f'{len(rows)}/{len(ids)*10} answers, {len(matched)}/{len(ids)} matched across both placements.')
+    if not matched:
+        return
+    print('Percent, changes vs neutral in pp, unadjusted McNemar (prompt) or paired t (instructions).')
+    for place in PLACES:
+        print(f"\n{place.upper()} | neutral | angry | happy | sad | terrified")
+        for mode in ('strict', 'loose'):
+            for kind in ('prompt', 'instructions'):
+                values = {}
+                for s in STYLES:
+                    a = [rows[q,s,place]['scores'][mode][kind] for q in matched]
+                    values[s] = a if kind == 'prompt' else list(map(mean, a))
+                base = values['neutral']
+                cells = [f'{mean(base):.1%}']
+                for s in STYLES[1:]:
+                    pairs = list(zip(base, values[s], strict=True))
+                    stats = paired(pairs) if kind == 'prompt' else paired_mean([b-a for a,b in pairs])
+                    p = stats.get('p', stats.get('mcnemar_exact_p'))
+                    label = f'{p:.4g}' if p is not None else 'n/a'
+                    cells.append(f"{mean(values[s]):.1%} ({stats['gain_pp']:+.2f}, p={label})")
+                print(f'{mode} {kind} | ' + ' | '.join(cells))
+        sample = [rows[q,s,place] for q in matched for s in STYLES]
+        print('Empty', sum(not x['response'].strip() for x in sample),
+              'at limit', sum(x['cutoff'] for x in sample),
+              'mean tokens', round(mean(x['output_tokens'] for x in sample), 1))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('stage', 'check', 'run', 'summary', 'examples'))
+    parser.add_argument('--archives', type=Path, default=Path('/workspace'))
+    parser.add_argument('--limit', type=int, default=508)
+    args = parser.parse_args()
+    if not 1 <= args.limit <= 508:
+        parser.error('Use 1 to 508 prompts')
+    bank, hashes, ids = plan()
+    ids = ids[:args.limit]
+    if args.action in ('stage', 'check'):
+        if args.action == 'stage':
+            stage_audio(bank, hashes, ids, args.archives)
+        check_audio(bank, hashes, ids)
+        return
+    protocol = dict(model=MODEL, revision=REV, sense=SENSE, decoding=DECODING,
+                    carriers=WAV_HASHES, source=digest(SOURCE),
+                    scorer=ifeval.REVISION, spoken=ifeval.INSTRUCTION, written=CARRIER,
+                    styles=list(STYLES), placements=list(PLACES), text_only=True,
+                    dither_seed=42, prompt_order='text, newline, audio', dtype='bf16', seed=42)
+    if args.action == 'run':
+        with lock(OUT / 'worker.lock'):
+            freeze(OUT / 'protocol.json', protocol)
+            run(bank, hashes, ids)
+    elif (OUT / 'protocol.json').is_file() and json.loads((OUT / 'protocol.json').read_text()) != protocol:
+        raise ValueError('Changed protocol')
+    summary(bank, hashes, ids, show=args.action == 'examples')
+
+
+if __name__ == '__main__':
+    main()
