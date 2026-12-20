@@ -236,7 +236,7 @@ def compare(metric, rows):
     return dict(n=len(rows), neutral=mean(a for a, b in pairs), edited=mean(b for a, b in pairs), **stats)
 
 
-def score(task, style, layer, strength, final=False):
+def score(task, style, layer, strength, final=False, *, return_scores=False):
     spec, inputs, receipt = prepare(task)
     root, token = arm_protocol(task, style, layer, strength, receipt)
     source = spoken.RUNS / task
@@ -266,7 +266,7 @@ def score(task, style, layer, strength, final=False):
             results[f'{order} {metric}'.strip()] = compare(metric, matched)
     if final:
         write_json(root / 'paired.json', dict(protocol=token, scores=scores, results=results))
-    return results
+    return scores if return_scores else results
 
 
 def completed(task, style, layer, strength):

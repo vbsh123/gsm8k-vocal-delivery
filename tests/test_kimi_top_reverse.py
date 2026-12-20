@@ -97,6 +97,23 @@ else:
             with self.assertRaises(ValueError):
                 job.summary()
 
+    def test_live_l23_matches_ids_and_leaves_final_scores_alone(self):
+        no = dict(strict_prompt=False, loose_prompt=False)
+        yes = dict(strict_prompt=True, loose_prompt=True)
+        name = 'divergence-all-L23-x1'
+        raw = dict(ids=['a', 'b', 'c'], metrics={'neutral':[no, yes, yes], name:[yes, no, yes]})
+        neg = {'c': dict(neutral=yes, edited=no)}
+        out = io.StringIO()
+        with patch.object(job, 'plus', return_value=raw), patch.object(job, 'done', return_value=False), \
+                patch.object(job, 'progress', side_effect=lambda l,x: int(x == -1.5)), \
+                patch.object(job.k, 'score', return_value={'':neg}) as score, redirect_stdout(out):
+            job.summary(True)
+        score.assert_called_once_with('ifeval', 'angry', 23, -1.5, return_scores=True)
+        output = ' '.join(out.getvalue().split())
+        self.assertIn('1/3 (33.3%) live', output)
+        self.assertIn('strict 100.00% 0.00% 100.00%', output)
+        self.assertEqual(output.count('0/3 (0.0%) pending'), 3)
+
     def test_only_missing_layers_generated(self):
         from contextlib import nullcontext
         completed = {22, 26}

@@ -53,19 +53,31 @@ def progress(layer, strength=-1.):
 def summary(l23=False):
     from scipy.stats import binomtest
     raw = plus()
-    print('Exploratory Kimi 1k IFEval. Same 254 prompts. Unadjusted exact McNemar tests.')
-    print('Layer   neg  metric  neutral   neg pp   +1 pp   gap pp  p(neg vs 0)  p(+ vs neg)  p(+ > 0)  p(neg < 0 < +)')
+    total = len(raw['ids'])
+    print('Exploratory Kimi 1k IFEval. Matched prompts per setting. Unadjusted exact McNemar tests.')
+    print('Layer   neg  metric  neutral     neg      +1      neg pp   +1 pp   gap pp  p(neg vs 0)  p(+ vs neg)  p(+ > 0)  p(neg < 0 < +)')
     settings = ([(23, x) for x in (-2., -1.5, -1., -.5)] if l23 else [(l, -1.) for l in LAYERS])
     for layer, x in settings:
         name = f'divergence-all-L{layer:02d}-x1'
         prefix = f'L{layer:02d} {x:5g}'
-        if not done(layer, x):
-            print(f'{prefix}   +1 strict {raw["results"][name]["strict_prompt"]["gain_pp"]:+.2f} pp, '
-                  f'{progress(layer, x)}/254 negative answers, scoring pending')
+        complete = done(layer, x)
+        if complete:
+            neg = k.read(k.folder(layer, x) / TASK / STYLE / 'paired.json')['scores']['']
+        elif progress(layer, x):
+            # Reuse official scoring in memory. Only the worker writes paired.json.
+            neg = k.score(TASK, STYLE, layer, x, return_scores=True).get('', {})
+        else:
+            neg = {}
+        if not set(neg) <= set(raw['ids']) or (complete and len(neg) != total):
+            raise ValueError(f'Unexpected matched IDs for {prefix}')
+        state = 'scored' if complete else 'live' if neg else 'pending'
+        print(f'{prefix}  {len(neg)}/{total} ({len(neg)/total:.1%}) {state}', flush=True)
+        if not neg:
             continue
-        neg = k.read(k.folder(layer, x) / TASK / STYLE / 'paired.json')['scores']['']
         triples = []
         for q, n, y in zip(raw['ids'], raw['metrics']['neutral'], raw['metrics'][name], strict=True):
+            if q not in neg:
+                continue
             if neg[q]['neutral'] != n:
                 raise ValueError(f'Different neutral scores for {q}')
             triples.append((neg[q]['edited'], n, y))
@@ -78,7 +90,7 @@ def summary(l23=False):
             m, n, p = [100*sum(col)/len(rows) for col in zip(*rows)]
             forward = test(1, 2, 'greater')
             both = max(test(0, 1, 'greater'), forward)
-            print(f'{prefix} {metric.split("_")[0]:6} {n:7.2f}% {m-n:+7.2f} {p-n:+7.2f} {p-m:+8.2f}'
+            print(f'{prefix} {metric.split("_")[0]:6} {n:7.2f}% {m:7.2f}% {p:7.2f}% {m-n:+7.2f} {p-n:+7.2f} {p-m:+8.2f}'
                   f' {test(0, 1, "two-sided"):12.4g} {test(0, 2, "two-sided"):12.4g} {forward:9.4g} {both:13.4g}')
 
 
