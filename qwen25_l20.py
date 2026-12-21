@@ -25,9 +25,10 @@ BENCH = dict(mathif=mathif, pbif=pbif)
 TOTAL = dict(ifeval=254, mathif=210, pbif=198)
 
 
-def source(task):
+def source(task, *, natural_out=None):
     """Use the original spoken audio and splits, never Kimi responses as controls."""
-    src, folder = SOURCE/task, OUT/task
+    src = SOURCE/task
+    folder = (OUT if natural_out is None else natural_out)/task
     plan = read(src/'plan.json')
     if (plan['benchmark'], plan['placement'], plan['model']) != (task, 'spoken', 'kimi'):
         raise ValueError(f'Wrong spoken plan at {src}')
@@ -41,13 +42,16 @@ def source(task):
               if a['plan_sha256'] == checksum}
     records = {(r['question_id'], r['order'], r['style']): r for r in plan['records']}
     paths, splits = {}, {}
-    for name, ids in [('fit', fit), ('test', test)]:
+    requested = [('fit', fit, sweep.STYLES), ('test', test, ('neutral',))]
+    if natural_out is not None:
+        requested = [('test', test, sweep.STYLES)]
+    for name, ids, styles in requested:
         splits[name] = {}
         for q in ids:
             for order in orders:
                 key = row_id(records[q, order, 'neutral'])
                 splits[name][key] = [q, order]
-                for style in sweep.STYLES if name == 'fit' else ('neutral',):
+                for style in styles:
                     rec = records[q, order, style]
                     path = clip_path(src, rec['clip'])
                     if (rec['prompt'] != ifeval.INSTRUCTION or
