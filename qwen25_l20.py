@@ -1,0 +1,301 @@
+"""Spoken Qwen2.5 follow-up. Fixed L20, per-task terrified minus neutral, all answer steps."""
+import argparse
+from contextlib import nullcontext
+import os
+from pathlib import Path
+from statistics import mean
+import subprocess
+
+import qwen25_reverse as sweep
+from qwen25_reverse import qwen, old
+from v2 import examples
+from v2.benchmarks import ifeval, mathif, pbif
+from v2.experiment import row_id
+from v2.recordings import clip_path
+from v2.reverse_ifeval import read
+from v2.scoring import instruction_score, paired, paired_mean
+from v2.utils import ROOT, digest, freeze, gpu, read_rows, seed, write_json
+
+OUT = ROOT/'outputs/qwen25-spoken-1024-terrified-l20'
+SOURCE = ROOT/'outputs/v2/kimi-spoken-2048'
+LEGACY = ROOT/'outputs/qwen-spoken-1k-audio-l19-minus1'
+LAYER = 20
+ARMS = {'ifeval': (1,), 'mathif': (-1, 1), 'pbif': (-1, 1)}
+BENCH = dict(mathif=mathif, pbif=pbif)
+TOTAL = dict(ifeval=254, mathif=210, pbif=198)
+
+
+def source(task):
+    """Use the original spoken audio and splits, never Kimi responses as controls."""
+    src, folder = SOURCE/task, OUT/task
+    plan = read(src/'plan.json')
+    if (plan['benchmark'], plan['placement'], plan['model']) != (task, 'spoken', 'kimi'):
+        raise ValueError(f'Wrong spoken plan at {src}')
+    examples.canonical_split(folder, plan)
+    fit, test = examples.split_ids(folder/'split.json', plan['bank'], task)
+    orders = list(pbif.ORDERS) if task == 'pbif' else ['']
+    if len(test)*len(orders) != TOTAL[task] or len(fit) != len(test):
+        raise ValueError(f'Unexpected {task} split')
+    checksum = digest(src/'plan.json')
+    hashes = {row_id(a['record']): a['audio_sha256'] for a in read_rows(src/'natural/scores.jsonl')
+              if a['plan_sha256'] == checksum}
+    records = {(r['question_id'], r['order'], r['style']): r for r in plan['records']}
+    paths, splits = {}, {}
+    for name, ids in [('fit', fit), ('test', test)]:
+        splits[name] = {}
+        for q in ids:
+            for order in orders:
+                key = row_id(records[q, order, 'neutral'])
+                splits[name][key] = [q, order]
+                for style in sweep.STYLES if name == 'fit' else ('neutral',):
+                    rec = records[q, order, style]
+                    path = clip_path(src, rec['clip'])
+                    if (rec['prompt'] != ifeval.INSTRUCTION or
+                            read(path.with_suffix('.json'))['audio_sha256'] != hashes[row_id(rec)]):
+                        raise ValueError(f'Wrong spoken input {task} {q} {order} {style}')
+                    paths[key, style] = path
+    spec = dict(benchmark=task, source=checksum, source_scores=digest(src/'natural/scores.jsonl'),
+                budget=sweep.BUDGET, revision=qwen.REVISION, system=qwen.SYSTEM_PROMPT,
+                transformers=qwen.TRANSFORMERS, fit=fit, test=test, orders=orders, start='neutral')
+    prior = LEGACY/task/'protocol.json'
+    saved = read(prior) if prior.exists() else {}
+    if all(saved.get(k) == v for k, v in spec.items()):
+        spec['prior'] = digest(prior)
+    print(f'{task}: verified {len(paths)} WAVs, {len(splits["test"])} held-out inputs.')
+    return spec, splits, paths
+
+
+def previous(task, key, receipt):
+    path = LEGACY/task/'answers/neutral'/f'{key}.json'
+    if receipt and path.exists():
+        row = read(path)
+        if (row['protocol'], row['row'], row['arm']) != (receipt, key, 'neutral'):
+            raise ValueError(f'Incompatible neutral control at {path}')
+        return dict(response=row['response'], reused=str(path.relative_to(ROOT)))
+
+
+def test_setup(groups):
+    """Read only the completed search. A different winning layer never replaces L20."""
+    root = sweep.OUT
+    selected = read(root/'neutral/selection.json')['layer']
+    result = root/'neutral/test'
+    checksum = digest(root/'fit.json')
+    settings = dict(fit=checksum, start='neutral', ids=groups['test'], layers=[selected])
+    if (read(result/'settings.json') != settings or
+            read(result/'paired.json')[str(selected)]['strict_prompt']['n'] != len(groups['test'])):
+        raise ValueError('Expected complete held-out IFEval scores with the original split and fit')
+    print(f'Layer sweep winner L{selected:02d}. Follow-up stays at L20.')
+    return selected
+
+
+def ifeval_data(model, groups, receipt):
+    root = sweep.OUT
+    state = read(root/'fit.json')
+    if state['protocol'] != receipt or len(state['steps']) != len(groups['fit']) or not (root/'fit.pt').exists():
+        raise ValueError('Incomplete IFEval fit')
+    winner = test_setup(groups)
+    # Reconstruct from the frozen sum. No inference or changes to the original fit.
+    import torch
+    saved = torch.load(root/'fit.pt', map_location='cpu', weights_only=True)
+    if (saved['receipt'] != receipt or saved['steps'] != state['steps']
+            or state['pairs'] != sum(step is not None for step in saved['steps']) or not state['pairs']):
+        raise ValueError('Mismatched sweep checkpoint')
+    vectors = (saved['total'] / state['pairs']).float()
+    if (vectors.shape != (len(sweep.LAYERS), model.thinker.config.text_config.hidden_size)
+            or sweep.sha256(vectors.numpy().tobytes()).hexdigest() != state['sha256']):
+        raise ValueError('Changed IFEval direction')
+    controls = {}
+    for q in groups['test']:
+        base = sweep.control(q, receipt)
+        if base is None:
+            raise ValueError(f'Missing IFEval control for {q}')
+        controls[q] = {0: base}
+        if winner == LAYER:
+            row = read(root/'neutral/test'/f'L{LAYER:02d}'/f'{q}.json')
+            if (row['q'], row['layer'], row['fit'], row['start']) != (q, LAYER, digest(root/'fit.json'), 'neutral'):
+                raise ValueError(f'Wrong IFEval reverse answer for {q}')
+            controls[q][-1] = row
+    return vectors, controls
+
+
+def answer_path(task, key, strength):
+    return OUT/task/f'x{strength:+d}'/f'{key}.json'
+
+
+def generate(task, model, processor, inputs, test, vector, receipt, bank=None, scorer=None):
+    layer = model.thinker.model.layers[LAYER]
+    strengths = ARMS[task] if task == 'ifeval' else (0, *ARMS[task])
+    for j, (key, (q, order)) in enumerate(test.items(), 1):
+        x = None
+        for strength in strengths:
+            path = answer_path(task, key, strength)
+            if path.exists():
+                continue
+            if x is None:
+                x = inputs(key, 'neutral')
+            hook = old.edit(layer, 'answer', vector, old.audio_mask(model, x), strength=strength) if strength else nullcontext()
+            with hook:
+                text, tokens = qwen.generate_tokens(model, processor, x, sweep.BUDGET)
+            row = dict(protocol=receipt, key=key, q=q, order=order, strength=strength,
+                       response=text, token_ids=tokens)
+            if task == 'ifeval':
+                row['scores'] = instruction_score(bank[q], text, scorer)
+            write_json(path, row)
+            print(f'{task} L20 ×{strength:+d} {j}/{len(test)} ({j/len(test):.1%}) · {q} {order}')
+
+
+def run_task(task, model, processor, prompt, bank, groups, hashes, parent):
+    folder = OUT/task
+    if task == 'ifeval':
+        test = {q: [q, ''] for q in groups['test']}
+        paths = sweep.verified_clips({'test': groups['test']}, hashes)
+        vectors, controls = ifeval_data(model, groups, parent)
+        spec = dict(benchmark=task, original_fit=digest(sweep.OUT/'fit.json'))
+        scorer = ifeval.official_scorer(sweep.OUT/'release')
+    else:
+        spec, splits, paths = source(task)
+        test = splits['test']
+        scorer = None
+
+    def inputs(key, style):
+        return qwen.prepare_inputs(model, processor, paths[key, style], prompt)
+
+    spec.update(parent=parent, layer=LAYER, direction='terrified-minus-neutral', fit_at='first divergence',
+                schedule='all answer predictions', strengths=list(ARMS[task]), items=test)
+    freeze(folder/'protocol.json', spec)
+    receipt = digest(folder/'protocol.json')
+    if task != 'ifeval':
+        vectors = sweep.fit(model, processor, inputs, list(splits['fit']), receipt, out=folder)
+    freeze(folder/'vector.json', dict(protocol=receipt, sha256=sweep.sha256(vectors[LAYER].numpy().tobytes()).hexdigest()))
+    token = digest(folder/'vector.json')
+    for key, (q, order) in test.items():
+        if task == 'ifeval':
+            for strength, row in controls[key].items():
+                freeze(answer_path(task, key, strength), dict(protocol=token, key=key, q=q, order=order,
+                       strength=strength, response=row['response'], scores=row['scores']))
+        elif not answer_path(task, key, 0).exists():
+            row = previous(task, key, spec.get('prior'))
+            if row is not None:
+                write_json(answer_path(task, key, 0), dict(protocol=token, key=key, q=q, order=order,
+                                                           strength=0, **row))
+    generate(task, model, processor, inputs, test, vectors[LAYER].to(model.device), token, bank, scorer)
+
+
+def compare(a, b, binary):
+    pairs = list(zip(a, b, strict=True))
+    stats = paired(pairs) if binary else paired_mean([y-x for x,y in pairs])
+    return dict(n=len(a), before=mean(a), after=mean(b), **stats)
+
+
+def metrics(task, rows):
+    if task == 'ifeval':
+        return [{mode+'_'+k: mean(v) if k == 'instructions' else v
+                 for mode, values in row['scores'].items() for k, v in values.items()} for row in rows]
+    src = SOURCE/task
+    return BENCH[task].score(src/'release', read(src/'plan.json')['bank'],
+                             [dict(question_id=r['q'], response=r['response']) for r in rows])
+
+
+def score(task, final=False):
+    folder = OUT/task
+    spec = read(folder/'protocol.json')
+    if read(folder/'vector.json')['protocol'] != digest(folder/'protocol.json'):
+        raise ValueError(f'Changed {task} protocol')
+    token = digest(folder/'vector.json')
+    rows, keys = [], []
+    for key, (q, order) in spec['items'].items():
+        for s in (0, -1, 1):
+            path = answer_path(task, key, s)
+            if not path.exists():
+                if final and (s == 0 or s in ARMS[task]):
+                    raise ValueError(f'Missing {path}')
+                continue
+            row = read(path)
+            if (row['protocol'], row['key'], row['q'], row['order'], row['strength']) != (token, key, q, order, s):
+                raise ValueError(f'Incompatible answer at {path}')
+            rows.append(row)
+            keys.append((key, s))
+    if not rows:
+        return {}
+    scores = dict(zip(keys, metrics(task, rows), strict=True))
+    results = {}
+    for order in spec.get('orders', ['']):
+        for a, b in [(0, 1), (0, -1), (1, -1)]:
+            matched = [key for key, (_, o) in spec['items'].items()
+                       if o == order and (key, a) in scores and (key, b) in scores]
+            if not matched:
+                continue
+            for name in scores[matched[0], a]:
+                if name == 'instructions':
+                    continue
+                values = [[scores[k, s][name] for k in matched] for s in (a, b)]
+                label = f'{order} {a:+d} → {b:+d} {name}'.strip()
+                results[label] = compare(*values, binary=isinstance(values[0][0], bool))
+    if final:
+        write_json(folder/'paired.json', dict(protocol=token, results=results,
+                   scores=[dict(key=k, strength=s, metrics=m) for (k,s),m in scores.items()]))
+    return results
+
+
+def report(results):
+    for label, r in results.items():
+        p = r.get('p', r.get('mcnemar_exact_p'))
+        pv = f'{p:.4g}' if p is not None else 'n/a'
+        flips = f" {r['wins']}/{r['losses']} rescued/broken" if 'wins' in r else ''
+        print(f"  {label} N={r['n']} {r['before']:.2%} → {r['after']:.2%} "
+              f"({r['gain_pp']:+.2f} pp){flips} p={pv}")
+
+
+def summary():
+    print('Spoken Qwen2.5 · terrified L20 · 1024 tokens · unadjusted paired tests')
+    for task, strengths in ARMS.items():
+        folder = OUT/task
+        n = TOTAL[task]
+        done = sum(1 for s in strengths for _ in (folder/f'x{s:+d}').glob('*.json'))
+        count = len(list((folder/'pairs').glob('*.json')))
+        fit = 'reused' if task == 'ifeval' else f'{count}/{n}'
+        print(f'{task} fit {fit} · edits {done}/{n*len(strengths)} ({done/(n*len(strengths)):.1%})')
+        if (folder/'paired.json').exists():
+            report(read(folder/'paired.json')['results'])
+        elif done:
+            report(score(task))
+
+
+def run():
+    import torch
+    bank, groups, hashes = sweep.plan()
+    if read(sweep.OUT/'protocol.json') != sweep.protocol(groups, torch.__version__):
+        raise ValueError('Incompatible Qwen2.5 sweep protocol')
+    parent = digest(sweep.OUT/'protocol.json')
+    env = os.environ.copy()
+    env.pop('PYTHONPATH', None)
+    tasks = [task for task in ARMS if not (OUT/task/'paired.json').exists()]
+    if not tasks:
+        print('All three L20 tasks already scored.')
+        return
+    with gpu(), torch.inference_mode():
+        seed()
+        model, processor = qwen.load_model()
+        prompt = processor.apply_chat_template(qwen.conversation(ifeval.INSTRUCTION),
+                                                tokenize=False, add_generation_prompt=True)
+        for task in tasks:
+            run_task(task, model, processor, prompt, bank, groups, hashes, parent)
+            subprocess.run([old.SCORER, '-u', __file__, 'score', task], env=env, check=True)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['run', 'summary', 'check', 'score'])
+    parser.add_argument('task', nargs='?', choices=list(ARMS))
+    args = parser.parse_args()
+    if args.action == 'run':
+        run()
+    elif args.action == 'check':
+        _, groups, hashes = sweep.plan()
+        sweep.verified_clips({'test': groups['test']}, hashes)
+        for task in BENCH:
+            source(task)
+    elif args.action == 'score':
+        report(score(args.task, final=True))
+    else:
+        summary()

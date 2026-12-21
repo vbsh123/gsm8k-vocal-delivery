@@ -117,9 +117,10 @@ def fit_pair(model, processor, inputs, q):
     return pair, index + 1, delta
 
 
-def fit(model, processor, inputs, ids, receipt):
+def fit(model, processor, inputs, ids, receipt, *, out=None):
     import torch
-    path = OUT/'fit.pt'
+    out = OUT if out is None else out
+    path = out/'fit.pt'
     shape = (len(LAYERS), model.thinker.config.text_config.hidden_size)
     state = dict(receipt=receipt, steps=[], total=torch.zeros(shape, dtype=torch.float64))
     if path.exists():
@@ -131,7 +132,7 @@ def fit(model, processor, inputs, ids, receipt):
         if delta is not None:
             state['total'] += delta.double()
         state['steps'].append(step)
-        write_json(OUT/'pairs'/f'{q}.json', dict(protocol=receipt, q=q, step=step, answers=pair))
+        write_json(out/'pairs'/f'{q}.json', dict(protocol=receipt, q=q, step=step, answers=pair))
         save_tensor(path, state)
         done = len(state['steps'])
         print(f'Fit {done}/{len(ids)} · {q} · first disagreement {step}')
@@ -141,7 +142,7 @@ def fit(model, processor, inputs, ids, receipt):
     vectors = (state['total'] / count).float()
     if not vectors.isfinite().all() or not vectors.norm(dim=-1).all():
         raise ValueError('Invalid steering vectors')
-    freeze(OUT/'fit.json', dict(protocol=receipt, steps=state['steps'], pairs=count,
+    freeze(out/'fit.json', dict(protocol=receipt, steps=state['steps'], pairs=count,
                                 norms=vectors.norm(dim=-1).tolist(),
                                 sha256=sha256(vectors.numpy().tobytes()).hexdigest()))
     return vectors
