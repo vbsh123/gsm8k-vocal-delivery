@@ -30,6 +30,9 @@ class L20(unittest.TestCase):
 
     def generate(self, model, processor, x, budget):
         self.assertEqual((budget, x.style), (1024, 'neutral'))
+        hooked = [i for i, layer in enumerate(model.thinker.model.layers) if layer._forward_hooks]
+        if hooked:
+            self.assertEqual(hooked, [8])
         for n in [4, 1]:
             h = torch.zeros(1, n, 2)
             for layer in model.thinker.model.layers:
@@ -48,7 +51,7 @@ class L20(unittest.TestCase):
         test = {'abc': ['math/a', '']}
         with patch.object(l.qwen, 'generate_tokens', side_effect=self.generate):
             for _ in range(2):
-                l.generate('mathif', self.model, None, self.inputs, test, torch.ones(2), 'abc')
+                l.generate('mathif', self.model, None, self.inputs, test, torch.ones(2), 'abc', 8)
         self.assertEqual(self.calls, [0, -1, 1])
         self.assertFalse(any(layer._forward_hooks for layer in self.model.thinker.model.layers))
         self.assertEqual(l.read(l.answer_path('mathif', 'abc', -1))['response'], '-1')
@@ -59,43 +62,55 @@ class L20(unittest.TestCase):
             sweep.fit(self.model, None, None, ['fit'], 'abc')
         data = dict(q='q', start='neutral', response='ok', scores=self.scores(False))
         write_json(sweep.OUT/'neutral/controls/q.json', dict(data, protocol='abc'))
-        write_json(sweep.OUT/'neutral/selection.json', dict(layer=winner))
+        dev = sweep.OUT/'neutral/dev/paired.json'
+        write_json(dev, {i: {mode: dict(n=128, steered_correct=60 + int(i == winner))
+                             for mode in ('strict_prompt', 'loose_prompt')} for i in sweep.LAYERS})
+        write_json(sweep.OUT/'neutral/selection.json', dict(layer=winner, dev=digest(dev)))
         folder = sweep.OUT/'neutral/test'
         fit = digest(sweep.OUT/'fit.json')
         write_json(folder/'settings.json', dict(ids=['q'], layers=[winner], fit=fit, start='neutral'))
         write_json(folder/f'L{winner:02d}/q.json', dict(data, layer=winner, fit=fit))
         write_json(folder/'paired.json', {str(winner): dict(strict_prompt=dict(n=1))})
-        return dict(fit=['fit'], test=['q'])
+        return dict(fit=['fit'], dev=list(range(128)), test=['q'])
 
     @staticmethod
     def scores(passed):
         return {mode: dict(prompt=passed, instructions=[True, passed]) for mode in ('strict', 'loose')}
 
     def test_ifeval_no_refit_only_plus_and_direct_comparison(self):
-        groups = self.prepare_sweep(20)
+        groups = self.prepare_sweep(8)
+        winner = l.test_setup(groups)
+        self.assertEqual(winner, 8)
         with patch.object(sweep, 'verified_clips', return_value={('q', 'neutral'): 'wav'}), \
                 patch.object(l.ifeval, 'official_scorer', return_value=None), \
                 patch.object(l.qwen, 'prepare_inputs', return_value=self.inputs('q', 'neutral')), \
                 patch.object(l.qwen, 'generate_tokens', side_effect=self.generate), \
                 patch.object(l, 'instruction_score', return_value=self.scores(True)):
             for _ in range(2):
-                l.run_task('ifeval', self.model, None, 'prompt', {'q': {}}, groups, {}, 'abc')
+                l.run_task('ifeval', self.model, None, 'prompt', {'q': {}}, groups, {}, 'abc', winner)
         self.assertEqual(self.calls, [1])
         scores = l.score('ifeval', final=True)
         self.assertEqual(scores['+0 → +1 strict_prompt']['gain_pp'], 100)
         self.assertEqual(scores['+1 → -1 loose_instructions']['gain_pp'], -50)
         self.assertIn('mcnemar_exact_p', scores['+0 → +1 loose_prompt'])
 
-    def test_different_winner_does_not_supply_negative(self):
+    def test_different_winner_selects_same_layer_negative(self):
         groups = self.prepare_sweep(18)
-        _, controls = l.ifeval_data(self.model, groups, 'abc')
-        self.assertEqual(set(controls['q']), {0})
+        _, controls = l.ifeval_data(self.model, groups, 'abc', l.test_setup(groups))
+        self.assertEqual(set(controls['q']), {0, -1})
         path = sweep.OUT/'fit.pt'
         state = torch.load(path, weights_only=True)
         state['total'][20] += 1
         torch.save(state, path)
         with self.assertRaisesRegex(ValueError, 'Changed IFEval'):
-            l.ifeval_data(self.model, groups, 'abc')
+            l.ifeval_data(self.model, groups, 'abc', l.test_setup(groups))
+
+    def test_wrong_winner_rejected(self):
+        groups = self.prepare_sweep(8)
+        selection = sweep.OUT/'neutral/selection.json'
+        write_json(selection, dict(l.read(selection), layer=20))
+        with self.assertRaisesRegex(ValueError, 'Saved winner'):
+            l.test_setup(groups)
 
     def test_pbif_separate_orders_and_incomplete_scores(self):
         folder = l.OUT/'pbif'

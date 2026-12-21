@@ -1,4 +1,4 @@
-"""Spoken Qwen2.5 follow-up. Fixed L20, per-task terrified minus neutral, all answer steps."""
+"""Spoken Qwen2.5 follow-up. Frozen IFEval dev winner, per-task terrified minus neutral, all answer steps."""
 import argparse
 from contextlib import nullcontext
 import os
@@ -16,10 +16,9 @@ from v2.reverse_ifeval import read
 from v2.scoring import instruction_score, paired, paired_mean
 from v2.utils import ROOT, digest, freeze, gpu, read_rows, seed, write_json
 
-OUT = ROOT/'outputs/qwen25-spoken-1024-terrified-l20'
+OUT = ROOT/'outputs/qwen25-spoken-1024-terrified-winner'
 SOURCE = ROOT/'outputs/v2/kimi-spoken-2048'
 LEGACY = ROOT/'outputs/qwen-spoken-1k-audio-l19-minus1'
-LAYER = 20
 ARMS = {'ifeval': (1,), 'mathif': (-1, 1), 'pbif': (-1, 1)}
 BENCH = dict(mathif=mathif, pbif=pbif)
 TOTAL = dict(ifeval=254, mathif=210, pbif=198)
@@ -79,25 +78,29 @@ def previous(task, key, receipt):
 
 
 def test_setup(groups):
-    """Read only the completed search. A different winning layer never replaces L20."""
+    """Verify the frozen layer against all dev scores before reading any test metrics."""
     root = sweep.OUT
-    selected = read(root/'neutral/selection.json')['layer']
+    selection = read(root/'neutral/selection.json')
+    dev_path = root/'neutral/dev/paired.json'
+    dev = {int(k): v for k, v in read(dev_path).items()}
+    selected = sweep.scoring.select(dev, len(groups['dev']), sweep.LAYERS)
+    if selection['dev'] != digest(dev_path) or selection['layer'] != selected:
+        raise ValueError('Saved winner differs from the completed development sweep')
     result = root/'neutral/test'
     checksum = digest(root/'fit.json')
     settings = dict(fit=checksum, start='neutral', ids=groups['test'], layers=[selected])
     if (read(result/'settings.json') != settings or
             read(result/'paired.json')[str(selected)]['strict_prompt']['n'] != len(groups['test'])):
         raise ValueError('Expected complete held-out IFEval scores with the original split and fit')
-    print(f'Layer sweep winner L{selected:02d}. Follow-up stays at L20.')
+    print(f'Using frozen IFEval dev winner L{selected:02d} for all steering tasks.')
     return selected
 
 
-def ifeval_data(model, groups, receipt):
+def ifeval_data(model, groups, receipt, winner):
     root = sweep.OUT
     state = read(root/'fit.json')
     if state['protocol'] != receipt or len(state['steps']) != len(groups['fit']) or not (root/'fit.pt').exists():
         raise ValueError('Incomplete IFEval fit')
-    winner = test_setup(groups)
     # Reconstruct from the frozen sum. No inference or changes to the original fit.
     import torch
     saved = torch.load(root/'fit.pt', map_location='cpu', weights_only=True)
@@ -108,17 +111,17 @@ def ifeval_data(model, groups, receipt):
     if (vectors.shape != (len(sweep.LAYERS), model.thinker.config.text_config.hidden_size)
             or sweep.sha256(vectors.numpy().tobytes()).hexdigest() != state['sha256']):
         raise ValueError('Changed IFEval direction')
+    checksum = digest(root/'fit.json')
     controls = {}
     for q in groups['test']:
         base = sweep.control(q, receipt)
         if base is None:
             raise ValueError(f'Missing IFEval control for {q}')
         controls[q] = {0: base}
-        if winner == LAYER:
-            row = read(root/'neutral/test'/f'L{LAYER:02d}'/f'{q}.json')
-            if (row['q'], row['layer'], row['fit'], row['start']) != (q, LAYER, digest(root/'fit.json'), 'neutral'):
-                raise ValueError(f'Wrong IFEval reverse answer for {q}')
-            controls[q][-1] = row
+        row = read(root/'neutral/test'/f'L{winner:02d}'/f'{q}.json')
+        if (row['q'], row['layer'], row['fit'], row['start']) != (q, winner, checksum, 'neutral'):
+            raise ValueError(f'Wrong IFEval reverse answer for {q}')
+        controls[q][-1] = row
     return vectors, controls
 
 
@@ -126,8 +129,8 @@ def answer_path(task, key, strength):
     return OUT/task/f'x{strength:+d}'/f'{key}.json'
 
 
-def generate(task, model, processor, inputs, test, vector, receipt, bank=None, scorer=None):
-    layer = model.thinker.model.layers[LAYER]
+def generate(task, model, processor, inputs, test, vector, receipt, winner, bank=None, scorer=None):
+    layer = model.thinker.model.layers[winner]
     strengths = ARMS[task] if task == 'ifeval' else (0, *ARMS[task])
     for j, (key, (q, order)) in enumerate(test.items(), 1):
         x = None
@@ -145,15 +148,15 @@ def generate(task, model, processor, inputs, test, vector, receipt, bank=None, s
             if task == 'ifeval':
                 row['scores'] = instruction_score(bank[q], text, scorer)
             write_json(path, row)
-            print(f'{task} L20 ×{strength:+d} {j}/{len(test)} ({j/len(test):.1%}) · {q} {order}')
+            print(f'{task} L{winner:02d} ×{strength:+d} {j}/{len(test)} ({j/len(test):.1%}) · {q} {order}')
 
 
-def run_task(task, model, processor, prompt, bank, groups, hashes, parent):
+def run_task(task, model, processor, prompt, bank, groups, hashes, parent, winner):
     folder = OUT/task
     if task == 'ifeval':
         test = {q: [q, ''] for q in groups['test']}
         paths = sweep.verified_clips({'test': groups['test']}, hashes)
-        vectors, controls = ifeval_data(model, groups, parent)
+        vectors, controls = ifeval_data(model, groups, parent, winner)
         spec = dict(benchmark=task, original_fit=digest(sweep.OUT/'fit.json'))
         scorer = ifeval.official_scorer(sweep.OUT/'release')
     else:
@@ -164,13 +167,13 @@ def run_task(task, model, processor, prompt, bank, groups, hashes, parent):
     def inputs(key, style):
         return qwen.prepare_inputs(model, processor, paths[key, style], prompt)
 
-    spec.update(parent=parent, layer=LAYER, direction='terrified-minus-neutral', fit_at='first divergence',
+    spec.update(parent=parent, layer=winner, direction='terrified-minus-neutral', fit_at='first divergence',
                 schedule='all answer predictions', strengths=list(ARMS[task]), items=test)
     freeze(folder/'protocol.json', spec)
     receipt = digest(folder/'protocol.json')
     if task != 'ifeval':
         vectors = sweep.fit(model, processor, inputs, list(splits['fit']), receipt, out=folder)
-    freeze(folder/'vector.json', dict(protocol=receipt, sha256=sweep.sha256(vectors[LAYER].numpy().tobytes()).hexdigest()))
+    freeze(folder/'vector.json', dict(protocol=receipt, sha256=sweep.sha256(vectors[winner].numpy().tobytes()).hexdigest()))
     token = digest(folder/'vector.json')
     for key, (q, order) in test.items():
         if task == 'ifeval':
@@ -182,7 +185,7 @@ def run_task(task, model, processor, prompt, bank, groups, hashes, parent):
             if row is not None:
                 write_json(answer_path(task, key, 0), dict(protocol=token, key=key, q=q, order=order,
                                                            strength=0, **row))
-    generate(task, model, processor, inputs, test, vectors[LAYER].to(model.device), token, bank, scorer)
+    generate(task, model, processor, inputs, test, vectors[winner].to(model.device), token, winner, bank, scorer)
 
 
 def compare(a, b, binary):
@@ -251,7 +254,9 @@ def report(results):
 
 
 def summary():
-    print('Spoken Qwen2.5 · terrified L20 · 1024 tokens · unadjusted paired tests')
+    selection = OUT/'selection.json'
+    label = f"L{read(selection)['layer']:02d}" if selection.exists() else 'awaiting follow-up'
+    print(f'Spoken Qwen2.5 · terrified {label} · 1024 tokens · unadjusted paired tests')
     for task, strengths in ARMS.items():
         folder = OUT/task
         n = TOTAL[task]
@@ -271,11 +276,14 @@ def run():
     if read(sweep.OUT/'protocol.json') != sweep.protocol(groups, torch.__version__):
         raise ValueError('Incompatible Qwen2.5 sweep protocol')
     parent = digest(sweep.OUT/'protocol.json')
+    winner = test_setup(groups)
+    freeze(OUT/'selection.json', dict(layer=winner, parent=parent,
+                                     selection=digest(sweep.OUT/'neutral/selection.json')))
     env = os.environ.copy()
     env.pop('PYTHONPATH', None)
     tasks = [task for task in ARMS if not (OUT/task/'paired.json').exists()]
     if not tasks:
-        print('All three L20 tasks already scored.')
+        print(f'All three L{winner:02d} tasks already scored.')
         return
     with gpu(), torch.inference_mode():
         seed()
@@ -283,7 +291,7 @@ def run():
         prompt = processor.apply_chat_template(qwen.conversation(ifeval.INSTRUCTION),
                                                 tokenize=False, add_generation_prompt=True)
         for task in tasks:
-            run_task(task, model, processor, prompt, bank, groups, hashes, parent)
+            run_task(task, model, processor, prompt, bank, groups, hashes, parent, winner)
             subprocess.run([old.SCORER, '-u', __file__, 'score', task], env=env, check=True)
 
 

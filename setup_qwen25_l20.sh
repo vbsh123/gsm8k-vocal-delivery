@@ -7,8 +7,8 @@ export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 base="$PWD/outputs/qwen25-spoken-ifeval-1024-reverse-dev128"
 action="${1:-start}"
 script=qwen25_l20.py
-job=L20
-out="$PWD/outputs/qwen25-spoken-1024-terrified-l20"
+job="steering at the frozen IFEval winner"
+out="$PWD/outputs/qwen25-spoken-1024-terrified-winner"
 case "$action" in
     natural|natural-check|natural-summary|natural-worker)
         script=qwen25_natural.py
