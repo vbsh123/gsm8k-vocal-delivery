@@ -3,20 +3,23 @@ import argparse
 from base64 import b64encode
 from contextlib import redirect_stdout
 import gzip
+from hashlib import sha256
 import io
 import json
 import os
 from pathlib import Path
 import random
 from statistics import mean
+import tarfile
 import time
+from zipfile import ZipFile, is_zipfile
 
 import omni_ifeval as omni
 from qwen3_ifeval import stage_written
 from v2 import examples
 from v2.benchmarks import ifeval, mathif, pbif
 from v2.scoring import paired, paired_mean
-from v2.utils import ROOT, digest, freeze, gpu, lock, seed, write_json
+from v2.utils import ROOT, atomic_bytes, digest, freeze, gpu, lock, seed, write_json
 
 MODEL = 'mistralai/Voxtral-Mini-3B-2507'
 REV = '3060fe34b35ba5d44202ce9ff3c097642914f8f3'
@@ -24,6 +27,8 @@ OUT = ROOT/'outputs/voxtral-mini-3b-dev64'
 STYLES = ('neutral', 'angry')
 BUDGET = 1024
 TASKS = {'ifeval': ifeval, 'pbif': pbif, 'mathif': mathif}
+ARCHIVES = {'pbif': 'kimi-pbif-spoken-audio.zip', 'mathif': 'mathif-spoken-inputs.tar.gz'}
+SPOKEN_AUDIO = Path(os.getenv('HF_HOME', '/dev/shm/voxtral-mini'))/'dev64-audio'
 
 
 def plan():
@@ -60,6 +65,73 @@ def plan():
     return banks, jobs, digest(OUT/'protocol.json')
 
 
+def spoken_plan(original, parent):
+    """Pair the extra spoken arms with the exact written development items."""
+    with gzip.open(omni.SOURCE, 'rt') as f:
+        manifest = json.load(f)
+    jobs = []
+    for task in ARCHIVES:
+        clips = {(q, order, style): (h, size) for q, order, style, h, size in manifest[task]['clips']}
+        for j in original:
+            if j['task'] != task or j['placement'] != 'written':
+                continue
+            h, size = clips[j['q'], j['order'], j['style']]
+            jobs.append(dict(j, placement='spoken', clip=h+'.wav', sha256=h, size=size,
+                             prompt=TASKS[task].INSTRUCTION))
+    if len(jobs) != 384 or len({answer_path(j) for j in jobs}) != 384:
+        raise ValueError('Expected 256 spoken PBIF and 128 spoken MathIF answers')
+    path = OUT/'spoken-followup/protocol.json'
+    freeze(path, dict(parent=parent, jobs=jobs))
+    return jobs, digest(path)
+
+
+def archive_files(task):
+    name = ARCHIVES[task]
+    pattern = name.split('.')[0]+'*'
+    for folder in (Path(os.getenv('OMNI_ARCHIVES', '/workspace')), ROOT, ROOT/'outputs', Path('/dev/shm')):
+        for p in sorted(folder.glob(pattern)):
+            if p.is_file() and (p.name == name.split('.')[0] or p.name.endswith(('.zip', '.tar.gz', '.tgz'))):
+                yield p
+
+
+def wavs(path, sizes):
+    # Never extract member names. Match the original bytes, including both PBIF orders.
+    if is_zipfile(path):
+        with ZipFile(path) as z:
+            for entry in z.infolist():
+                if entry.file_size in sizes and entry.filename.lower().endswith('.wav'):
+                    yield z.read(entry)
+    else:
+        with tarfile.open(path, 'r|*', bufsize=1024*1024) as tar:
+            for member in tar:
+                if member.isfile() and member.size in sizes and member.name.lower().endswith('.wav'):
+                    with tar.extractfile(member) as stream:
+                        yield stream.read()
+
+
+def stage_spoken(jobs):
+    for task, name in ARCHIVES.items():
+        clips = {j['sha256']: j['size'] for j in jobs if j['task'] == task}
+        missing = {h for h in clips if not (SPOKEN_AUDIO/(h+'.wav')).is_file()
+                   or digest(SPOKEN_AUDIO/(h+'.wav')) != h}
+        if missing:
+            sizes = {clips[h] for h in missing}
+            for path in archive_files(task):
+                print(f'Checking {path} for {len(missing)} {task} recordings.')
+                for data in wavs(path, sizes):
+                    h = sha256(data).hexdigest()
+                    if h in missing:
+                        atomic_bytes(SPOKEN_AUDIO/(h+'.wav'), data)
+                        missing.remove(h)
+                    if not missing:
+                        break
+                if not missing:
+                    break
+        if missing:
+            raise FileNotFoundError(f'Missing {len(missing)} verified {task} WAVs. Check /workspace/{name}.')
+        print(f'Verified {len(clips)} spoken {task} clips in {SPOKEN_AUDIO}.')
+
+
 def verify_audio(banks, jobs):
     _, hashes, _ = omni.plan()
     ids = [j['q'] for j in jobs if j['placement'] == 'spoken' and j['style'] == 'neutral']
@@ -84,7 +156,8 @@ def saved(job, receipt):
 
 
 def inputs(processor, job):
-    wav = omni.AUDIO/job['clip']
+    extra = job['task'] in ARCHIVES and job['placement'] == 'spoken'
+    wav = (SPOKEN_AUDIO if extra else omni.AUDIO)/job['clip']
     content = [
         dict(type='input_audio', input_audio=dict(format='wav', data=b64encode(wav.read_bytes()).decode())),
         dict(type='text', text=job['prompt']),
@@ -111,7 +184,7 @@ def cache(task):
     return omni.CACHE if task == 'ifeval' else OUT/task/'release'
 
 
-def summarize(banks, jobs, receipt, show=False):
+def summarize(banks, jobs, receipt, show=False, *, spoken=False):
     print('Voxtral Mini 3B · development only · neutral → angry · unadjusted paired tests')
     for task, benchmark in TASKS.items():
         group = [j for j in jobs if j['task'] == task]
@@ -157,7 +230,8 @@ def summarize(banks, jobs, receipt, show=False):
         print('  Empty', sum(not r['response'].strip() for r in done), 'at limit',
               sum(r['cutoff'] for r in done), 'mean tokens', round(mean(r['output_tokens'] for r in done), 1))
         if len(done) == len(group):
-            write_json(OUT/task/'paired.json', dict(protocol=receipt, results=results,
+            result_path = OUT/task/('spoken-paired.json' if spoken else 'paired.json')
+            write_json(result_path, dict(protocol=receipt, results=results,
                        scores=[dict(job=r['job'], scores=s) for r, s in zip(matched, scores, strict=True)]))
 
 
@@ -198,9 +272,24 @@ def run(jobs, receipt):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['check', 'run', 'summary', 'examples'])
+    parser.add_argument('action', choices=['check', 'run', 'summary', 'examples',
+                                           'spoken', 'spoken-check', 'spoken-summary', 'spoken-examples'])
     action = parser.parse_args().action
     banks, jobs, receipt = plan()
+    if action.startswith('spoken') or (action == 'summary' and (OUT/'spoken-followup/protocol.json').exists()):
+        if action == 'summary':
+            summarize(banks, jobs, receipt)
+        extra, token = spoken_plan(jobs, receipt)
+        if action in ('spoken', 'spoken-check'):
+            stage_spoken(extra)
+            if action == 'spoken-check':
+                return
+            print('Spoken inputs ready. Waiting for the current Voxtral run to finish.')
+            with lock(OUT/'launch.lock', wait=True), lock(OUT/'worker.lock', wait=True):
+                run(extra, token)
+        print('Spoken follow-up · PBIF and MathIF')
+        summarize(banks, extra, token, show=action == 'spoken-examples', spoken=True)
+        return
     if action in ('check', 'run'):
         verify_audio(banks, jobs)
         for name, benchmark in TASKS.items():

@@ -14,7 +14,22 @@ export PYTHONPATH="$deps:$qwen"
 action="${1:-start}"
 mkdir -p "$out"
 [[ -x "$py" ]] || { echo 'Use the Qwen3 machine with .venv-omni.'; exit 1; }
+extra="$out/spoken-followup"
 case "$action" in
+    spoken|spoken-check|spoken-summary|spoken-examples)
+        [[ -f "$deps/ready" && -f "$out/protocol.json" ]] || { echo 'Use the existing Voxtral screen machine.'; exit 1; }
+        mkdir -p "$extra"
+        if [[ "$action" == spoken || "$action" == spoken-check ]]; then
+            exec 9>"$extra/launch.lock"
+            flock -n 9 || { echo "Spoken follow-up already active. See $extra/run.log"; exit 0; }
+        fi
+        if [[ "$action" == spoken ]]; then
+            nohup "$py" -u voxtral_screen.py spoken </dev/null >>"$extra/run.log" 2>&1 &
+            echo "Spoken follow-up PID $! · $extra/run.log"
+            exit
+        fi
+        if [[ -f "$extra/run.log" ]]; then tail -n 3 "$extra/run.log"; fi
+        exec "$py" -u voxtral_screen.py "$action" ;;
     summary|examples)
         if [[ -f "$out/run.log" ]]; then tail -n 3 "$out/run.log"; fi
         if [[ ! -f "$deps/ready" ]]; then echo "Check setup in $out/run.log"; exit 1; fi
@@ -28,7 +43,7 @@ case "$action" in
             exit
         fi ;;
     worker) flock -n 9 || exit 1; action=run ;;
-    *) echo 'Usage: bash setup_voxtral_screen.sh start|check|run|summary|examples'; exit 2 ;;
+    *) echo 'Usage: bash setup_voxtral_screen.sh start|check|run|summary|examples|spoken|spoken-check|spoken-summary|spoken-examples'; exit 2 ;;
 esac
 df -h . /dev/shm
 if [[ ! -f "$deps/ready" ]]; then

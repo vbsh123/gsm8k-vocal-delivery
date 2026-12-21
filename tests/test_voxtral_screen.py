@@ -74,3 +74,64 @@ class VoxtralScreen(unittest.TestCase):
             v.summarize(self.banks, jobs, self.receipt)
         row = json.loads((v.OUT/'ifeval/paired.json').read_text())['results']['spoken strict_instructions']
         self.assertEqual((row['n'], row['before'], row['after']), (2, .5, .75))
+
+    def test_spoken_matches_written_development_and_keeps_original_protocol(self):
+        jobs, token = v.spoken_plan(self.jobs, self.receipt)
+        self.assertNotEqual(token, self.receipt)
+        self.assertEqual(v.digest(v.OUT/'protocol.json'), self.receipt)
+        self.assertEqual(Counter(j['task'] for j in jobs), {'pbif': 256, 'mathif': 128})
+        self.assertEqual(len({j['sha256'] for j in jobs}), 384)
+        self.assertFalse({v.answer_path(j) for j in jobs} & {v.answer_path(j) for j in self.jobs})
+        written = [j for j in self.jobs if j['task'] != 'ifeval']
+        for j, base in zip(jobs, written, strict=True):
+            for field in ('task', 'q', 'order', 'style'):
+                self.assertEqual(j[field], base[field])
+            self.assertEqual(j['prompt'], 'Follow the instructions in the audio.')
+            self.assertEqual(j['placement'], 'spoken')
+        self.assertEqual(v.spoken_plan(self.jobs, self.receipt), (jobs, token))
+
+    def test_workspace_archives_by_hash_and_resume(self):
+        from hashlib import sha256
+        import tarfile
+        from zipfile import ZipFile
+        folder = v.OUT/'archives'
+        folder.mkdir()
+        data = {'pbif': b'first', 'mathif': b'other'}
+        jobs = [dict(task=k, sha256=sha256(buf).hexdigest(), size=len(buf)) for k, buf in data.items()]
+        with ZipFile(folder/v.ARCHIVES['pbif'], 'w') as z:
+            z.writestr('wrong.wav', b'other')
+            z.writestr('../first.wav', b'first')
+        with tarfile.open(folder/v.ARCHIVES['mathif'], 'w:gz') as tar:
+            item = tarfile.TarInfo('archive/nested/speech.wav')
+            item.size = 5
+            tar.addfile(item, io.BytesIO(b'other'))
+        with patch.dict(v.os.environ, OMNI_ARCHIVES=str(folder)), patch.object(v, 'SPOKEN_AUDIO', v.OUT/'wav'):
+            v.stage_spoken(jobs)
+            self.assertFalse((v.OUT/'first.wav').exists())
+            for j in jobs:
+                self.assertEqual((v.SPOKEN_AUDIO/(j['sha256']+'.wav')).read_bytes(), data[j['task']])
+            with patch.object(v, 'archive_files', return_value=[]) as search:
+                v.stage_spoken(jobs)
+                search.assert_not_called()
+                (v.SPOKEN_AUDIO/(jobs[0]['sha256']+'.wav')).write_bytes(b'wrong')
+                with self.assertRaisesRegex(FileNotFoundError, '1 verified pbif'):
+                    v.stage_spoken(jobs)
+
+    def test_spoken_waits_for_active_screen_without_rerunning_original(self):
+        import threading
+        staged = threading.Event()
+        triggered = threading.Event()
+        with patch('sys.argv', ['voxtral_screen.py', 'spoken']), \
+                patch.object(v, 'stage_spoken', side_effect=lambda jobs: staged.set()), \
+                patch.object(v, 'run', side_effect=lambda *args: triggered.set()) as run, \
+                patch.object(v, 'summarize') as report:
+            with v.lock(v.OUT/'launch.lock'):
+                thread = threading.Thread(target=v.main, daemon=True)
+                thread.start()
+                self.assertTrue(staged.wait(4))
+                self.assertFalse(triggered.wait(.1))
+            thread.join(4)
+            self.assertFalse(thread.is_alive())
+            run.assert_called_once()
+            self.assertEqual(len(run.call_args.args[0]), 384)
+            self.assertTrue(report.call_args.kwargs['spoken'])
