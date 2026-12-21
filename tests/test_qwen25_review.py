@@ -25,8 +25,8 @@ class ReviewQueue(unittest.TestCase):
         (self.base/'protocol.json').touch()
         (self.base/'neutral/test/paired.json').touch()
 
-    def worker(self, ok=True):
-        result = subprocess.run(['bash', '-c', 'exec 9>test.lock; bash setup_qwen25_l20.sh review-worker'],
+    def worker(self, ok=True, mode='review-worker'):
+        result = subprocess.run(['bash', '-c', f'exec 9>test.lock; bash setup_qwen25_l20.sh {mode}'],
                                 cwd=self.root, env=dict(os.environ, QWEN25_PYTHON=str(self.py)),
                                 timeout=5, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0 if ok else 1, result)
@@ -50,3 +50,8 @@ class ReviewQueue(unittest.TestCase):
     def test_incomplete_reverse_sweep(self):
         (self.base/'neutral/test/paired.json').unlink()
         self.assertEqual(self.worker(ok=False), [])
+
+    def test_priority_goes_ahead_before_reverse_completion(self):
+        (self.base/'neutral/test/paired.json').unlink()
+        self.assertEqual(self.worker(mode='priority-worker'),
+                         ['-u qwen25_l20.py positive', '-u qwen25_natural.py run'])

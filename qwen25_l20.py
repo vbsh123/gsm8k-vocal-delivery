@@ -77,7 +77,7 @@ def previous(task, key, receipt):
         return dict(response=row['response'], reused=str(path.relative_to(ROOT)))
 
 
-def test_setup(groups):
+def test_setup(groups, *, partial=False):
     """Verify the frozen layer against all dev scores before reading any test metrics."""
     root = sweep.OUT
     selection = read(root/'neutral/selection.json')
@@ -89,14 +89,15 @@ def test_setup(groups):
     result = root/'neutral/test'
     checksum = digest(root/'fit.json')
     settings = dict(fit=checksum, start='neutral', ids=groups['test'], layers=[selected])
-    if (read(result/'settings.json') != settings or
-            read(result/'paired.json')[str(selected)]['strict_prompt']['n'] != len(groups['test'])):
+    if read(result/'settings.json') != settings:
+        raise ValueError('Wrong held-out IFEval split, layer or fit')
+    if not partial and read(result/'paired.json')[str(selected)]['strict_prompt']['n'] != len(groups['test']):
         raise ValueError('Expected complete held-out IFEval scores with the original split and fit')
     print(f'Using frozen IFEval dev winner L{selected:02d} for all steering tasks.')
     return selected
 
 
-def ifeval_data(model, groups, receipt, winner):
+def ifeval_data(model, groups, receipt, winner, *, partial=False):
     root = sweep.OUT
     state = read(root/'fit.json')
     if state['protocol'] != receipt or len(state['steps']) != len(groups['fit']) or not (root/'fit.pt').exists():
@@ -115,10 +116,13 @@ def ifeval_data(model, groups, receipt, winner):
     controls = {}
     for q in groups['test']:
         base = sweep.control(q, receipt)
-        if base is None:
+        path = root/'neutral/test'/f'L{winner:02d}'/f'{q}.json'
+        if base is None and (not partial or path.exists()):
             raise ValueError(f'Missing IFEval control for {q}')
-        controls[q] = {0: base}
-        row = read(root/'neutral/test'/f'L{winner:02d}'/f'{q}.json')
+        controls[q] = {0: base} if base is not None else {}
+        if partial and not path.exists():
+            continue
+        row = read(path)
         if (row['q'], row['layer'], row['fit'], row['start']) != (q, winner, checksum, 'neutral'):
             raise ValueError(f'Wrong IFEval reverse answer for {q}')
         controls[q][-1] = row
@@ -129,9 +133,9 @@ def answer_path(task, key, strength):
     return OUT/task/f'x{strength:+d}'/f'{key}.json'
 
 
-def generate(task, model, processor, inputs, test, vector, receipt, winner, bank=None, scorer=None):
+def generate(task, model, processor, inputs, test, vector, receipt, winner, bank=None, scorer=None, *, control_receipt=None):
     layer = model.thinker.model.layers[winner]
-    strengths = ARMS[task] if task == 'ifeval' else (0, *ARMS[task])
+    strengths = (0, *ARMS[task]) if task != 'ifeval' or control_receipt else ARMS[task]
     for j, (key, (q, order)) in enumerate(test.items(), 1):
         x = None
         for strength in strengths:
@@ -147,16 +151,22 @@ def generate(task, model, processor, inputs, test, vector, receipt, winner, bank
                        response=text, token_ids=tokens)
             if task == 'ifeval':
                 row['scores'] = instruction_score(bank[q], text, scorer)
+                if strength == 0:
+                    # The interrupted sweep can reuse each new unedited control on resume.
+                    freeze(sweep.OUT/'neutral/controls'/f'{q}.json',
+                           dict(protocol=control_receipt, q=q, start='neutral', response=text,
+                                token_ids=tokens, scores=row['scores']))
+                    del row['token_ids']  # Same representation as controls imported below.
             write_json(path, row)
             print(f'{task} L{winner:02d} ×{strength:+d} {j}/{len(test)} ({j/len(test):.1%}) · {q} {order}')
 
 
-def run_task(task, model, processor, prompt, bank, groups, hashes, parent, winner):
+def run_task(task, model, processor, prompt, bank, groups, hashes, parent, winner, *, partial=False):
     folder = OUT/task
     if task == 'ifeval':
         test = {q: [q, ''] for q in groups['test']}
         paths = sweep.verified_clips({'test': groups['test']}, hashes)
-        vectors, controls = ifeval_data(model, groups, parent, winner)
+        vectors, controls = ifeval_data(model, groups, parent, winner, partial=partial)
         spec = dict(benchmark=task, original_fit=digest(sweep.OUT/'fit.json'))
         scorer = ifeval.official_scorer(sweep.OUT/'release')
     else:
@@ -185,7 +195,8 @@ def run_task(task, model, processor, prompt, bank, groups, hashes, parent, winne
             if row is not None:
                 write_json(answer_path(task, key, 0), dict(protocol=token, key=key, q=q, order=order,
                                                            strength=0, **row))
-    generate(task, model, processor, inputs, test, vectors[winner].to(model.device), token, winner, bank, scorer)
+    generate(task, model, processor, inputs, test, vectors[winner].to(model.device), token, winner, bank, scorer,
+             control_receipt=parent if partial else None)
 
 
 def compare(a, b, binary):
@@ -203,7 +214,7 @@ def metrics(task, rows):
                              [dict(question_id=r['q'], response=r['response']) for r in rows])
 
 
-def score(task, final=False):
+def score(task, final=False, *, positive=False):
     folder = OUT/task
     spec = read(folder/'protocol.json')
     if read(folder/'vector.json')['protocol'] != digest(folder/'protocol.json'):
@@ -214,7 +225,7 @@ def score(task, final=False):
         for s in (0, -1, 1):
             path = answer_path(task, key, s)
             if not path.exists():
-                if final:
+                if final and not (positive and s == -1):
                     raise ValueError(f'Missing {path}')
                 continue
             row = read(path)
@@ -226,6 +237,13 @@ def score(task, final=False):
         return {}
     scores = dict(zip(keys, metrics(task, rows), strict=True))
     results = {}
+    if positive:
+        # Do not let an unfinished reverse arm shrink the positive vs neutral sample.
+        matched = [key for key in spec['items'] if (key, 0) in scores and (key, 1) in scores]
+        if matched:
+            for metric in scores[matched[0], 0]:
+                values = [[scores[k, s][metric] for k in matched] for s in (0, 1)]
+                results[f'All available 0 → +1 {metric}'] = compare(*values, binary=isinstance(values[0][0], bool))
     for order in spec.get('orders', ['']):
         for a, b in [(0, 1), (0, -1), (1, -1)]:
             matched = [key for key, (_, o) in spec['items'].items()
@@ -239,7 +257,7 @@ def score(task, final=False):
                 label = f'{order} {a:+d} → {b:+d} {name}'.strip()
                 results[label] = compare(*values, binary=isinstance(values[0][0], bool))
     if final:
-        write_json(folder/'paired.json', dict(protocol=token, results=results,
+        write_json(folder/('positive.json' if positive else 'paired.json'), dict(protocol=token, results=results,
                    scores=[dict(key=k, strength=s, metrics=m) for (k,s),m in scores.items()]))
     return results
 
@@ -269,22 +287,29 @@ def summary(only=None):
         if (folder/'paired.json').exists():
             report(read(folder/'paired.json')['results'])
         elif done:
-            report(score(task))
+            positive = task == 'ifeval' and len(list((folder/'x-1').glob('*.json'))) < n
+            if positive:
+                print('All available neutral/+1 pairs first. Other comparisons use complete triples only.')
+            report(score(task, positive=positive))
 
 
-def run(only=None):
+def run(only=None, *, partial=False):
     import torch
     bank, groups, hashes = sweep.plan()
     if read(sweep.OUT/'protocol.json') != sweep.protocol(groups, torch.__version__):
         raise ValueError('Incompatible Qwen2.5 sweep protocol')
     parent = digest(sweep.OUT/'protocol.json')
-    winner = test_setup(groups)
+    winner = test_setup(groups, partial=partial)
     freeze(OUT/'selection.json', dict(layer=winner, parent=parent,
                                      selection=digest(sweep.OUT/'neutral/selection.json')))
     env = os.environ.copy()
     env.pop('PYTHONPATH', None)
+    if partial and only != 'ifeval':
+        raise ValueError('Priority steering is limited to IFEval')
     requested = (only,) if only else ARMS
     tasks = [task for task in requested if not (OUT/task/'paired.json').exists()]
+    if partial and (OUT/'ifeval/positive.json').is_file():
+        tasks = []
     if not tasks:
         print(f'Requested L{winner:02d} steering already scored.')
         return
@@ -294,16 +319,30 @@ def run(only=None):
         prompt = processor.apply_chat_template(qwen.conversation(ifeval.INSTRUCTION),
                                                 tokenize=False, add_generation_prompt=True)
         for task in tasks:
-            run_task(task, model, processor, prompt, bank, groups, hashes, parent, winner)
-            subprocess.run([old.SCORER, '-u', __file__, 'score', task], env=env, check=True)
+            run_task(task, model, processor, prompt, bank, groups, hashes, parent, winner, partial=partial)
+            action = 'score-positive' if partial else 'score'
+            subprocess.run([old.SCORER, '-u', __file__, action, task], env=env, check=True)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['run', 'summary', 'check', 'score'])
+    parser.add_argument('action', choices=['run', 'summary', 'check', 'score', 'positive', 'score-positive', 'pause-reverse'])
     parser.add_argument('task', nargs='?', choices=list(ARMS))
     args = parser.parse_args()
-    if args.action == 'run':
+    if args.action == 'pause-reverse':
+        import torch
+        from run_queues.qwen25_priority import pause_reverse
+        _, groups, hashes = sweep.plan()
+        if read(sweep.OUT/'protocol.json') != sweep.protocol(groups, torch.__version__):
+            raise ValueError('Incompatible Qwen2.5 sweep protocol')
+        test_setup(groups, partial=True)
+        sweep.verified_clips({'test': groups['test']}, hashes)
+        pause_reverse(sweep.OUT)
+    elif args.action == 'positive':
+        run('ifeval', partial=True)
+    elif args.action == 'score-positive':
+        report(score('ifeval', final=True, positive=True))
+    elif args.action == 'run':
         run(args.task)
     elif args.action == 'check':
         _, groups, hashes = sweep.plan()

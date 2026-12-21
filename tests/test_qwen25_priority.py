@@ -88,3 +88,27 @@ class KimiHandoff(unittest.TestCase):
                 self.fail('Unverified worker')
             kill.assert_not_called()
             send.assert_not_called()
+
+    def test_pause_only_reverse_generator_with_both_locks(self):
+        base = self.root/'outputs/reverse'
+        base.mkdir(parents=True)
+        path = self.root/'qwen25_reverse.py'
+        path.write_text("""
+import fcntl, time
+from pathlib import Path
+gpu = open('outputs/jenny-task-vectors.lock', 'a')
+lease = open('outputs/reverse/worker.lock', 'a')
+fcntl.flock(gpu, fcntl.LOCK_EX)
+fcntl.flock(lease, fcntl.LOCK_EX)
+Path('ready').touch()
+time.sleep(6)
+""")
+        with subprocess.Popen([sys.executable, '-u', path.name, 'run'], cwd=self.root) as worker:
+            deadline = time.monotonic() + 3
+            while not (self.root/'ready').exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue((self.root/'ready').exists())
+            handoff.pause_reverse(self.root/'outputs/unrelated')
+            self.assertIsNone(worker.poll())
+            handoff.pause_reverse(base)
+            self.assertEqual(worker.wait(timeout=2), -15)

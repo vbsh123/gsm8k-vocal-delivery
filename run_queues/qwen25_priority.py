@@ -107,3 +107,39 @@ def priority(timeout=180):
                     time.sleep(0.5)
         print('Kimi queues stopped or idle. No automatic restart. Acquiring GPU for Qwen2.5.', flush=True)
         yield
+
+
+def pause_reverse(out, proc_root=Path('/proc')):
+    """Interrupt only this checkout's held-out reverse generator after preflight."""
+    def matches(proc):
+        cmd = args(proc)
+        return (len(cmd) == 4 and cmd[1] == '-u' and cmd[3] == 'run'
+                and (proc/'cwd').resolve() == ROOT
+                and (ROOT/cmd[2]).resolve() == ROOT/'qwen25_reverse.py'
+                and owns(proc, out/'worker.lock')
+                and owns(proc, ROOT/'outputs/jenny-task-vectors.lock'))
+
+    for proc in proc_root.glob('[0-9]*'):
+        try:
+            if not matches(proc):
+                continue
+            pid = int(proc.name)
+            started = (proc/'stat').read_text().rsplit(')', 1)[1].split()[19]
+            handle = None
+            if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
+                handle = os.pidfd_open(pid)
+            try:
+                if not matches(proc) or (proc/'stat').read_text().rsplit(')', 1)[1].split()[19] != started:
+                    continue
+                if handle is not None:
+                    signal.pidfd_send_signal(handle, signal.SIGTERM)
+                else:
+                    os.kill(pid, signal.SIGTERM)
+                print(f'Pausing Qwen2.5 −1 PID {pid}. Completed answers retained.', flush=True)
+                return
+            finally:
+                if handle is not None:
+                    os.close(handle)
+        except (FileNotFoundError, ProcessLookupError, PermissionError, NotADirectoryError):
+            continue
+    print('No active Qwen2.5 reverse generator found. Checking sweep locks.', flush=True)

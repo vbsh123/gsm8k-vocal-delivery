@@ -136,3 +136,31 @@ class L20(unittest.TestCase):
             l.answer_path('pbif', 'a', 1).unlink()
             with self.assertRaisesRegex(ValueError, 'Missing'):
                 l.score('pbif', final=True)
+
+    def test_priority_incomplete_reverse_resumes_controls_and_positive(self):
+        groups = self.prepare_sweep(8)
+        groups['test'].append('new')
+        folder = sweep.OUT/'neutral/test'
+        settings = l.read(folder/'settings.json')
+        write_json(folder/'settings.json', dict(settings, ids=groups['test']))
+        (folder/'paired.json').unlink()
+        winner = l.test_setup(groups, partial=True)
+        with patch.object(sweep, 'verified_clips', return_value={(q, 'neutral'): 'wav' for q in groups['test']}), \
+                patch.object(l.ifeval, 'official_scorer', return_value=None), \
+                patch.object(l.qwen, 'prepare_inputs', return_value=self.inputs('q', 'neutral')), \
+                patch.object(l.qwen, 'generate_tokens', side_effect=self.generate), \
+                patch.object(l, 'instruction_score', return_value=self.scores(True)):
+            args = ('ifeval', self.model, None, 'prompt', {'q': {}, 'new': {}}, groups, {}, 'abc', winner)
+            for _ in range(2):
+                l.run_task(*args, partial=True)
+            self.assertEqual(self.calls, [1, 0, 1])
+            self.assertEqual(sweep.control('new', 'abc')['token_ids'], [7])
+            partial = l.score('ifeval', final=True, positive=True)
+            self.assertEqual(partial['All available 0 → +1 strict_prompt']['n'], 2)
+            self.assertEqual(partial['+1 → -1 strict_prompt']['n'], 1)
+            self.assertFalse((l.OUT/'ifeval/paired.json').exists())
+            data = l.read(folder/'L08/q.json')
+            write_json(folder/'L08/new.json', dict(data, q='new'))
+            l.run_task(*args)
+            self.assertEqual(self.calls, [1, 0, 1])
+            self.assertEqual(l.score('ifeval', final=True)['+1 → -1 strict_prompt']['n'], 2)

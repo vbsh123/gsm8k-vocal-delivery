@@ -11,7 +11,7 @@ job="steering at the frozen IFEval winner"
 out="$PWD/outputs/qwen25-spoken-1024-terrified-winner"
 natural="$PWD/outputs/qwen25-spoken-1024-natural-terrified"
 case "$action" in
-    review|review-worker|review-summary)
+    review|review-worker|review-summary|priority|priority-worker)
         job="held-out IFEval +1 and natural MathIF/PBIF" ;;
     natural|natural-check|natural-summary|natural-worker)
         script=qwen25_natural.py
@@ -33,13 +33,24 @@ case "$action" in
         if [[ -f "$out/run.log" ]]; then tail -n 2 "$out/run.log"; fi
         exec .venv-diffa/bin/python -u "$script" summary ;;
     check) exec python3 -u "$script" check ;;
-    start|worker|review|review-worker) ;;
-    *) echo 'Usage: bash setup_qwen25_l20.sh start|check|summary|review|review-summary|natural|natural-check|natural-summary'; exit 2 ;;
+    start|worker|review|review-worker|priority|priority-worker) ;;
+    *) echo 'Usage: bash setup_qwen25_l20.sh start|check|summary|priority|review|review-summary|natural|natural-check|natural-summary'; exit 2 ;;
 esac
 [[ -x "$py" && -x .venv-diffa/bin/python && -f "$base/protocol.json" ]] || {
     echo 'Use the host with the active or completed Qwen2.5 sweep and .venv-diffa scorer.'; exit 1;
 }
 mkdir -p "$out"
+if [[ "$action" == priority ]]; then
+    # Run the identity and input checks before handing off the GPU.
+    exec 5>"$out/priority.lock"
+    flock -n 5 || { echo "Priority run already active. See $out/run.log"; exit 0; }
+    PYTHONPATH="$base/packages-v1" "$py" -u "$script" pause-reverse
+    exec 9>"$out/worker.lock"
+    flock -w 30 9 || { echo "Another follow-up holds $out/worker.lock. See $out/run.log"; exit 1; }
+    nohup bash setup_qwen25_l20.sh priority-worker </dev/null >>"$out/run.log" 2>&1 &
+    echo "Priority takeover PID $! · $job · $out/run.log"
+    exit
+fi
 if [[ "$action" == start || "$action" == review ]]; then
     exec 9>"$out/worker.lock"
     flock -n 9 || { echo "Already queued or running. See $out/run.log"; exit 0; }
@@ -55,24 +66,40 @@ if [[ "$action" == start || "$action" == review ]]; then
     exit
 fi
 flock -n 9 || exit 1
-echo 'Waiting for the Qwen2.5 sweep and held-out scoring to finish.'
 exec 8>"$base/launch.lock"
-flock 8
 exec 7>"$base/worker.lock"
-flock 7
-[[ -f "$base/neutral/test/paired.json" ]] || {
-    echo 'Sweep stopped before test scoring. Resume it and rerun this queue command.'; exit 1;
-}
+if [[ "$action" == priority-worker ]]; then
+    echo 'Taking over from the reverse sweep. Saved −1 answers retained.'
+    # Let a previously queued natural-only worker observe the interrupted sweep and exit
+    # before taking the sweep locks. Keep the natural slot through the entire takeover.
+    mkdir -p "$natural"
+    exec 6>"$natural/worker.lock"
+    flock -w 60 6 || { echo 'Natural evaluation is already running. See its run.log.'; exit 1; }
+    flock -w 60 8 && flock -w 60 7 || { echo 'Sweep lock still busy. Check lslocks.'; exit 1; }
+else
+    echo 'Waiting for the Qwen2.5 sweep and held-out scoring to finish.'
+    flock 8
+    flock 7
+    [[ -f "$base/neutral/test/paired.json" ]] || {
+        echo 'Sweep stopped before test scoring. Resume it and rerun this queue command.'; exit 1;
+    }
+fi
 unset HF_HUB_OFFLINE TRANSFORMERS_OFFLINE TRANSFORMERS_CACHE HUGGINGFACE_HUB_CACHE
 export HF_HUB_CACHE="${QWEN25_CACHE:-/dev/shm/qwen25-omni-$UID/hub}" HF_HUB_DISABLE_XET=1
 export PYTHONPATH="$base/packages-v1"
-if [[ "$action" == review-worker ]]; then
-    "$py" -u "$script" run ifeval
+if [[ "$action" == review-worker || "$action" == priority-worker ]]; then
+    if [[ "$action" == priority-worker && ! -s "$base/neutral/test/paired.json" ]]; then
+        "$py" -u "$script" positive
+    else
+        "$py" -u "$script" run ifeval
+    fi
     # A separately queued natural worker may be waiting for our sweep lock.
     # Never block on its worker lock while holding that lock.
-    mkdir -p "$natural"
-    exec 6>"$natural/worker.lock"
-    flock -n 6 || { echo 'Natural evaluation already queued. Releasing sweep locks.'; exit 0; }
+    if [[ "$action" == review-worker ]]; then
+        mkdir -p "$natural"
+        exec 6>"$natural/worker.lock"
+        flock -n 6 || { echo 'Natural evaluation already queued. Releasing sweep locks.'; exit 0; }
+    fi
     if [[ -s "$natural/mathif/paired.json" && -s "$natural/pbif/paired.json" ]]; then
         echo 'Natural MathIF and PBIF already scored. Stopping for review.'
         exit 0
