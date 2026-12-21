@@ -82,9 +82,10 @@ def first_difference(model, batches):
     return None, tokens, None
 
 
-def fit(model, inputs, ids, receipt):
+def fit(model, inputs, ids, receipt, *, folder=None):
     import torch
-    path = OUT/'fit.pt'
+    folder = OUT if folder is None else folder
+    path = folder/'fit.pt'
     shape = (len(LAYERS), model.config.text_config.hidden_size)
     state = dict(protocol=receipt, pairs=[], total=torch.zeros(shape, dtype=torch.float64))
     if path.exists():
@@ -108,7 +109,7 @@ def fit(model, inputs, ids, receipt):
     vectors = (state['total']/count).float()
     if not vectors.isfinite().all() or not vectors.norm(dim=-1).all():
         raise ValueError('Invalid steering directions')
-    freeze(OUT/'fit.json', dict(protocol=receipt, pairs=pairs, divergent=count,
+    freeze(folder/'fit.json', dict(protocol=receipt, pairs=pairs, divergent=count,
                                 norms=vectors.norm(dim=-1).tolist(),
                                 sha256=sha256(vectors.numpy().tobytes()).hexdigest()))
     return vectors

@@ -16,19 +16,29 @@ mkdir -p "$out"
 [[ -x "$py" ]] || { echo 'Use the Qwen3 machine with .venv-omni.'; exit 1; }
 extra="$out/spoken-followup"
 case "$action" in
-    steer|steer-check|steer-summary)
+    steer|steer-check|steer-summary|pbif|pbif-check|pbif-summary)
         [[ -f "$deps/ready" && -f "$out/protocol.json" ]] || { echo 'Use the existing Voxtral screen machine.'; exit 1; }
         sweep="$out/written-reverse-dev128"
+        script=voxtral_reverse.py
+        label=IFEval
+        if [[ "$action" == pbif* ]]; then
+            if [[ "$action" != pbif-summary && ! -s "$sweep/selection.json" ]]; then
+                echo "No frozen IFEval winner yet. Check bash setup_voxtral_screen.sh steer-summary"; exit 1
+            fi
+            script=voxtral_pbif_reverse.py
+            label=PBIF
+            sweep="$sweep/pbif"
+        fi
         mkdir -p "$sweep"
-        if [[ "$action" == steer ]]; then
+        if [[ "$action" == steer || "$action" == pbif ]]; then
             exec 9>"$sweep/launch.lock"
             flock -n 9 || { echo "Voxtral sweep already queued. See $sweep/run.log"; exit 0; }
-            nohup "$py" -u voxtral_reverse.py run </dev/null >>"$sweep/run.log" 2>&1 &
-            echo "Written IFEval reverse sweep PID $! · $sweep/run.log"
+            nohup "$py" -u "$script" run </dev/null >>"$sweep/run.log" 2>&1 &
+            echo "Written $label reverse sweep PID $! · $sweep/run.log"
             exit
         fi
-        if [[ "$action" == steer-summary && -f "$sweep/run.log" ]]; then tail -n 3 "$sweep/run.log"; fi
-        exec "$py" -u voxtral_reverse.py "${action#steer-}" ;;
+        if [[ "$action" == *-summary && -f "$sweep/run.log" ]]; then tail -n 3 "$sweep/run.log"; fi
+        exec "$py" -u "$script" "${action#*-}" ;;
     spoken|spoken-check|spoken-summary|spoken-examples)
         [[ -f "$deps/ready" && -f "$out/protocol.json" ]] || { echo 'Use the existing Voxtral screen machine.'; exit 1; }
         mkdir -p "$extra"
@@ -56,7 +66,7 @@ case "$action" in
             exit
         fi ;;
     worker) flock -n 9 || exit 1; action=run ;;
-    *) echo 'Usage: bash setup_voxtral_screen.sh start|check|run|summary|examples|spoken|spoken-check|spoken-summary|spoken-examples|steer|steer-check|steer-summary'; exit 2 ;;
+    *) echo 'Usage: bash setup_voxtral_screen.sh start|check|run|summary|examples|spoken|spoken-check|spoken-summary|spoken-examples|steer|steer-check|steer-summary|pbif|pbif-check|pbif-summary'; exit 2 ;;
 esac
 df -h . /dev/shm
 if [[ ! -f "$deps/ready" ]]; then
