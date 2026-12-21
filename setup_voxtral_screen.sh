@@ -16,6 +16,19 @@ mkdir -p "$out"
 [[ -x "$py" ]] || { echo 'Use the Qwen3 machine with .venv-omni.'; exit 1; }
 extra="$out/spoken-followup"
 case "$action" in
+    steer|steer-check|steer-summary)
+        [[ -f "$deps/ready" && -f "$out/protocol.json" ]] || { echo 'Use the existing Voxtral screen machine.'; exit 1; }
+        sweep="$out/written-reverse-dev128"
+        mkdir -p "$sweep"
+        if [[ "$action" == steer ]]; then
+            exec 9>"$sweep/launch.lock"
+            flock -n 9 || { echo "Voxtral sweep already queued. See $sweep/run.log"; exit 0; }
+            nohup "$py" -u voxtral_reverse.py run </dev/null >>"$sweep/run.log" 2>&1 &
+            echo "Written IFEval reverse sweep PID $! · $sweep/run.log"
+            exit
+        fi
+        if [[ "$action" == steer-summary && -f "$sweep/run.log" ]]; then tail -n 3 "$sweep/run.log"; fi
+        exec "$py" -u voxtral_reverse.py "${action#steer-}" ;;
     spoken|spoken-check|spoken-summary|spoken-examples)
         [[ -f "$deps/ready" && -f "$out/protocol.json" ]] || { echo 'Use the existing Voxtral screen machine.'; exit 1; }
         mkdir -p "$extra"
@@ -43,7 +56,7 @@ case "$action" in
             exit
         fi ;;
     worker) flock -n 9 || exit 1; action=run ;;
-    *) echo 'Usage: bash setup_voxtral_screen.sh start|check|run|summary|examples|spoken|spoken-check|spoken-summary|spoken-examples'; exit 2 ;;
+    *) echo 'Usage: bash setup_voxtral_screen.sh start|check|run|summary|examples|spoken|spoken-check|spoken-summary|spoken-examples|steer|steer-check|steer-summary'; exit 2 ;;
 esac
 df -h . /dev/shm
 if [[ ! -f "$deps/ready" ]]; then

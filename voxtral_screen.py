@@ -170,6 +170,10 @@ def inputs(processor, job):
 
 def generate(model, processor, job):
     batch = inputs(processor, job).to(model.device, dtype=model.dtype)
+    return generate_batch(model, processor, batch)
+
+
+def generate_batch(model, processor, batch):
     prefix = batch.input_ids.shape[1]
     output = model.generate(**batch, do_sample=False, max_new_tokens=BUDGET, use_cache=True,
                             pad_token_id=11, eos_token_id=2)
@@ -235,10 +239,7 @@ def summarize(banks, jobs, receipt, show=False, *, spoken=False):
                        scores=[dict(job=r['job'], scores=s) for r, s in zip(matched, scores, strict=True)]))
 
 
-def run(jobs, receipt):
-    todo = [j for j in jobs if saved(j, receipt) is None]
-    if not todo:
-        return
+def load_model():
     import torch
     from huggingface_hub import snapshot_download
     from transformers import VoxtralForConditionalGeneration, VoxtralProcessor
@@ -251,16 +252,25 @@ def run(jobs, receipt):
     processor = VoxtralProcessor.from_pretrained(path, local_files_only=True)
     if (processor.tokenizer.eos_token_id, processor.tokenizer.pad_token_id) != (2, 11):
         raise ValueError('Unexpected Voxtral special tokens')
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError('Voxtral screen needs a BF16 CUDA GPU.')
+    seed()
+    model = VoxtralForConditionalGeneration.from_pretrained(
+        path, local_files_only=True, dtype=torch.bfloat16, device_map={'': 0}, attn_implementation='sdpa'
+    ).eval()
+    if model.config.audio_token_id != 24:
+        raise ValueError('Unexpected Voxtral audio token')
+    return model, processor
+
+
+def run(jobs, receipt):
+    todo = [j for j in jobs if saved(j, receipt) is None]
+    if not todo:
+        return
+    import torch
     print('Waiting for the shared GPU lock and an idle GPU.')
     with gpu(), torch.inference_mode():
-        if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-            raise RuntimeError('Voxtral screen needs a BF16 CUDA GPU.')
-        seed()
-        model = VoxtralForConditionalGeneration.from_pretrained(
-            path, local_files_only=True, dtype=torch.bfloat16, device_map={'': 0}, attn_implementation='sdpa'
-        ).eval()
-        if model.config.audio_token_id != 24:
-            raise ValueError('Unexpected Voxtral audio token')
+        model, processor = load_model()
         for i, job in enumerate(todo, len(jobs)-len(todo)+1):
             start = time.monotonic()
             result = generate(model, processor, job)
