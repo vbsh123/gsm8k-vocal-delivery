@@ -9,11 +9,14 @@ action="${1:-start}"
 script=qwen25_l20.py
 job="steering at the frozen IFEval winner"
 out="$PWD/outputs/qwen25-spoken-1024-terrified-winner"
+natural="$PWD/outputs/qwen25-spoken-1024-natural-terrified"
 case "$action" in
+    review|review-worker|review-summary)
+        job="held-out IFEval +1 and natural MathIF/PBIF" ;;
     natural|natural-check|natural-summary|natural-worker)
         script=qwen25_natural.py
         job="natural MathIF and PBIF only"
-        out="$PWD/outputs/qwen25-spoken-1024-natural-terrified"
+        out="$natural"
         action="${action#natural}"
         action="${action#-}"
         action="${action:-start}" ;;
@@ -22,22 +25,28 @@ py="${QWEN25_PYTHON:-/venv/kimi-audio/bin/python}"
 if [[ ! -x "$py" && -z "${QWEN25_PYTHON:-}" ]]; then py=.venv-omni/bin/python; fi
 export NLTK_DATA="$base/nltk"
 case "$action" in
+    review-summary)
+        if [[ -f "$out/run.log" ]]; then tail -n 2 "$out/run.log"; fi
+        .venv-diffa/bin/python -u "$script" summary ifeval
+        exec bash setup_qwen25_l20.sh natural-summary ;;
     summary)
         if [[ -f "$out/run.log" ]]; then tail -n 2 "$out/run.log"; fi
         exec .venv-diffa/bin/python -u "$script" summary ;;
     check) exec python3 -u "$script" check ;;
-    start|worker) ;;
-    *) echo 'Usage: bash setup_qwen25_l20.sh start|check|summary|natural|natural-check|natural-summary'; exit 2 ;;
+    start|worker|review|review-worker) ;;
+    *) echo 'Usage: bash setup_qwen25_l20.sh start|check|summary|review|review-summary|natural|natural-check|natural-summary'; exit 2 ;;
 esac
 [[ -x "$py" && -x .venv-diffa/bin/python && -f "$base/protocol.json" ]] || {
     echo 'Use the host with the active or completed Qwen2.5 sweep and .venv-diffa scorer.'; exit 1;
 }
 mkdir -p "$out"
-if [[ "$action" == start ]]; then
+if [[ "$action" == start || "$action" == review ]]; then
     exec 9>"$out/worker.lock"
     flock -n 9 || { echo "Already queued or running. See $out/run.log"; exit 0; }
     worker=worker
-    if [[ "$script" == qwen25_natural.py ]]; then
+    if [[ "$action" == review ]]; then
+        worker=review-worker
+    elif [[ "$script" == qwen25_natural.py ]]; then
         "$py" -u "$script" check
         worker=natural-worker
     fi
@@ -57,4 +66,18 @@ flock 7
 unset HF_HUB_OFFLINE TRANSFORMERS_OFFLINE TRANSFORMERS_CACHE HUGGINGFACE_HUB_CACHE
 export HF_HUB_CACHE="${QWEN25_CACHE:-/dev/shm/qwen25-omni-$UID/hub}" HF_HUB_DISABLE_XET=1
 export PYTHONPATH="$base/packages-v1"
+if [[ "$action" == review-worker ]]; then
+    "$py" -u "$script" run ifeval
+    # A separately queued natural worker may be waiting for our sweep lock.
+    # Never block on its worker lock while holding that lock.
+    mkdir -p "$natural"
+    exec 6>"$natural/worker.lock"
+    flock -n 6 || { echo 'Natural evaluation already queued. Releasing sweep locks.'; exit 0; }
+    if [[ -s "$natural/mathif/paired.json" && -s "$natural/pbif/paired.json" ]]; then
+        echo 'Natural MathIF and PBIF already scored. Stopping for review.'
+        exit 0
+    fi
+    echo "Starting natural MathIF and PBIF only. See $natural/run.log"
+    exec "$py" -u qwen25_natural.py run >>"$natural/run.log" 2>&1
+fi
 exec "$py" -u "$script" run

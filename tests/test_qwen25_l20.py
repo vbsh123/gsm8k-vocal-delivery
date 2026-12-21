@@ -93,6 +93,10 @@ class L20(unittest.TestCase):
         self.assertEqual(scores['+0 → +1 strict_prompt']['gain_pp'], 100)
         self.assertEqual(scores['+1 → -1 loose_instructions']['gain_pp'], -50)
         self.assertIn('mcnemar_exact_p', scores['+0 → +1 loose_prompt'])
+        l.answer_path('ifeval', 'q', -1).unlink()
+        self.assertEqual(l.score('ifeval'), {})
+        with self.assertRaisesRegex(ValueError, 'Missing'):
+            l.score('ifeval', final=True)
 
     def test_different_winner_selects_same_layer_negative(self):
         groups = self.prepare_sweep(18)

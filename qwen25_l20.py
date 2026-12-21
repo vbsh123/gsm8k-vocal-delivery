@@ -214,7 +214,7 @@ def score(task, final=False):
         for s in (0, -1, 1):
             path = answer_path(task, key, s)
             if not path.exists():
-                if final and (s == 0 or s in ARMS[task]):
+                if final:
                     raise ValueError(f'Missing {path}')
                 continue
             row = read(path)
@@ -229,7 +229,7 @@ def score(task, final=False):
     for order in spec.get('orders', ['']):
         for a, b in [(0, 1), (0, -1), (1, -1)]:
             matched = [key for key, (_, o) in spec['items'].items()
-                       if o == order and (key, a) in scores and (key, b) in scores]
+                       if o == order and all((key, s) in scores for s in (0, -1, 1))]
             if not matched:
                 continue
             for name in scores[matched[0], a]:
@@ -253,11 +253,13 @@ def report(results):
               f"({r['gain_pp']:+.2f} pp){flips} p={pv}")
 
 
-def summary():
+def summary(only=None):
     selection = OUT/'selection.json'
     label = f"L{read(selection)['layer']:02d}" if selection.exists() else 'awaiting follow-up'
     print(f'Spoken Qwen2.5 · terrified {label} · 1024 tokens · unadjusted paired tests')
     for task, strengths in ARMS.items():
+        if only and task != only:
+            continue
         folder = OUT/task
         n = TOTAL[task]
         done = sum(1 for s in strengths for _ in (folder/f'x{s:+d}').glob('*.json'))
@@ -270,7 +272,7 @@ def summary():
             report(score(task))
 
 
-def run():
+def run(only=None):
     import torch
     bank, groups, hashes = sweep.plan()
     if read(sweep.OUT/'protocol.json') != sweep.protocol(groups, torch.__version__):
@@ -281,9 +283,10 @@ def run():
                                      selection=digest(sweep.OUT/'neutral/selection.json')))
     env = os.environ.copy()
     env.pop('PYTHONPATH', None)
-    tasks = [task for task in ARMS if not (OUT/task/'paired.json').exists()]
+    requested = (only,) if only else ARMS
+    tasks = [task for task in requested if not (OUT/task/'paired.json').exists()]
     if not tasks:
-        print(f'All three L{winner:02d} tasks already scored.')
+        print(f'Requested L{winner:02d} steering already scored.')
         return
     with gpu(), torch.inference_mode():
         seed()
@@ -301,7 +304,7 @@ if __name__ == '__main__':
     parser.add_argument('task', nargs='?', choices=list(ARMS))
     args = parser.parse_args()
     if args.action == 'run':
-        run()
+        run(args.task)
     elif args.action == 'check':
         _, groups, hashes = sweep.plan()
         sweep.verified_clips({'test': groups['test']}, hashes)
@@ -310,4 +313,4 @@ if __name__ == '__main__':
     elif args.action == 'score':
         report(score(args.task, final=True))
     else:
-        summary()
+        summary(args.task)
