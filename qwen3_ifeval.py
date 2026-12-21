@@ -92,7 +92,7 @@ def load(path, precision, device='cuda:0'):
     return model.eval(), processor
 
 
-def generate(model, processor, prompt, path):
+def prepare_inputs(model, processor, prompt, path):
     import librosa
     audio, _ = librosa.load(path, sr=16000, mono=True)
     hop = processor.feature_extractor.hop_length
@@ -103,15 +103,23 @@ def generate(model, processor, prompt, path):
     slots = int((inputs.input_ids == model.config.audio_token_id).sum())
     if not slots or abs(int(inputs.feature_attention_mask.sum()) - frames) > 1:
         raise ValueError(f'Missing or truncated audio for {path}')
-    inputs = inputs.to(model.device).to(model.dtype)
+    return inputs.to(model.device).to(model.dtype), slots
+
+
+def generate_prepared(model, processor, prepared, budget):
+    inputs, slots = prepared
     prefix = inputs.input_ids.shape[1]
-    ids = model.generate(**inputs, max_new_tokens=BUDGET, do_sample=False, use_cache=True,
+    ids = model.generate(**inputs, max_new_tokens=budget, do_sample=False, use_cache=True,
                          eos_token_id=list(STOP), pad_token_id=STOP[1])
     raw = ids[0, prefix:].tolist()
     n = next((i for i, token in enumerate(raw) if token in STOP), len(raw))
     response = processor.tokenizer.decode(raw[:n], skip_special_tokens=True, clean_up_tokenization_spaces=False)
-    return dict(response=response, token_ids=raw, output_tokens=n, cutoff=n == BUDGET,
+    return dict(response=response, token_ids=raw, output_tokens=n, cutoff=n == budget,
                 input_tokens=prefix, audio_slots=slots)
+
+
+def generate(model, processor, prompt, path):
+    return generate_prepared(model, processor, prepare_inputs(model, processor, prompt, path), BUDGET)
 
 
 def run(bank, hashes, ids, places, precision):
@@ -143,6 +151,15 @@ def run(bank, hashes, ids, places, precision):
                       f"{result['output_tokens']} tokens {result['response'][:90]!r}", flush=True)
 
 
+def protocol(ids, precision):
+    return dict(model=MODEL, revision=REV, precision=precision,
+                styles=list(o.STYLES), placements=list(PLACES), ids=ids, source=o.digest(o.SOURCE),
+                carrier=o.CARRIER, carriers={s: o.WAV_HASHES[s] for s in o.STYLES},
+                instruction=o.ifeval.INSTRUCTION, system=SYSTEM_PROMPT, prompt_order='audio, text',
+                budget=BUDGET, stop=list(STOP), do_sample=False, seed=42, scorer=o.ifeval.REVISION,
+                transformers='4.57.6')
+
+
 def queue(bank, hashes, ids, folder, precision, check=False):
     o.stage_audio(bank, hashes, ids, folder, ('spoken',))
     o.check_audio(bank, hashes, ids, ('spoken',))
@@ -155,12 +172,7 @@ def queue(bank, hashes, ids, folder, precision, check=False):
             raise SystemExit(1)
     if check:
         return
-    o.freeze(OUT/'protocol.json', dict(model=MODEL, revision=REV, precision=precision,
-             styles=list(o.STYLES), placements=list(PLACES), ids=ids, source=o.digest(o.SOURCE),
-             carrier=o.CARRIER, carriers={s: o.WAV_HASHES[s] for s in o.STYLES},
-             instruction=o.ifeval.INSTRUCTION, system=SYSTEM_PROMPT, prompt_order='audio, text',
-             budget=BUDGET, stop=list(STOP), do_sample=False, seed=42, scorer=o.ifeval.REVISION,
-             transformers='4.57.6'))
+    o.freeze(OUT/'protocol.json', protocol(ids, precision))
     if written:
         run(bank, hashes, ids, PLACES, precision)
     else:
