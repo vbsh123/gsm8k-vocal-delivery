@@ -52,7 +52,7 @@ def prepare_inputs(model, processor, path, rendered_prompt):
     return inputs
 
 
-def generate_prepared(model, processor, inputs, budget):
+def generate_tokens(model, processor, inputs, budget):
     import torch
 
     with torch.inference_mode():
@@ -61,7 +61,12 @@ def generate_prepared(model, processor, inputs, budget):
     suffix = ids[:, inputs.input_ids.shape[1]:]
     text = processor.batch_decode(suffix, skip_special_tokens=True,
                                   clean_up_tokenization_spaces=False)[0].strip()
-    return text, suffix.shape[1]
+    return text, suffix[0].tolist()
+
+
+def generate_prepared(model, processor, inputs, budget):
+    text, tokens = generate_tokens(model, processor, inputs, budget)
+    return text, len(tokens)
 
 
 def generate_text(model, processor, path, rendered_prompt, budget):
