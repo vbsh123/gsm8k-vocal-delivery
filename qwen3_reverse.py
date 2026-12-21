@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 import fcntl
 import os
 from pathlib import Path
+import random
 from statistics import mean
 import subprocess
 import sys
@@ -13,7 +14,8 @@ from qwen3_ifeval import o
 from kimi_ifeval_aligned_fit import partition, read, SPLIT
 from v2.experiment import save_tensor
 
-OUT = natural.OUT/'reverse-spoken'
+DEV_SIZE = 128
+OUT = natural.OUT/f'reverse-spoken-dev{DEV_SIZE}'
 LAYERS = tuple(range(48))
 STYLES = ('neutral', 'angry')
 
@@ -28,6 +30,10 @@ def plan():
     groups = partition(split)
     if split['official_revision'] != o.ifeval.REVISION or set(sum(groups.values(), [])) != set(ids):
         raise ValueError('Unexpected spoken IFEval split')
+    # Extend the original 64-item dev set without touching any held-out ID.
+    extra = set(random.Random(42).sample(groups['fit'], DEV_SIZE - len(groups['dev'])))
+    groups['fit'] = [q for q in groups['fit'] if q not in extra]
+    groups['dev'] = sorted(extra.union(groups['dev']))
     return bank, hashes, groups, mode
 
 
@@ -294,9 +300,18 @@ def start(args):
     n = len(LAYERS) * (len(groups['test']) if args.all_test else len(groups['dev']))
     if not args.all_test:
         n += len(groups['test'])
+    print(f"Fit {len(groups['fit'])} · dev {len(groups['dev'])} · test {len(groups['test'])}")
     print(f"Spoken IFEval · {mode} · angry minus neutral ×−1 · input {args.input} · "
           f"{n * (2 if args.input == 'both' else 1)} planned edits.")
     OUT.mkdir(exist_ok=True, parents=True)
+    # The previous launcher may still be waiting behind the natural queue.
+    legacy = natural.OUT/'reverse-spoken/worker.lock'
+    if legacy.exists():
+        try:
+            with o.lock(legacy):
+                pass
+        except BlockingIOError:
+            raise SystemExit('The 64-prompt reverse worker is still queued or running. No second sweep started.')
     with (OUT/'worker.lock').open('a') as lease, (OUT/'run.log').open('a') as log:
         try:
             fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)

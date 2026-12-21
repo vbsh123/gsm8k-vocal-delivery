@@ -28,7 +28,12 @@ class ReverseSweep(unittest.TestCase):
         bank, hashes, ids = r.o.plan()
         r.o.write_json(self.root/'protocol.json', r.natural.protocol(ids, 'nf4'))
         _, _, groups, mode = r.plan()
-        self.assertEqual([len(groups[k]) for k in ('fit', 'dev', 'test')], [190, 64, 254])
+        self.assertEqual([len(groups[k]) for k in ('fit', 'dev', 'test')], [126, 128, 254])
+        old = r.partition(r.read(r.SPLIT))
+        self.assertTrue(set(old['dev']) < set(groups['dev']))
+        self.assertEqual(old['test'], groups['test'])
+        self.assertEqual(len(set(sum(groups.values(), []))), 508)
+        self.assertEqual(groups, r.plan()[2])
         self.assertEqual(mode, 'nf4')
         q = groups['fit'][0]
         with self.assertRaisesRegex(ValueError, 'Incomplete spoken'):
@@ -43,6 +48,18 @@ class ReverseSweep(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Saved settings'):
             r.controls(bank, hashes, {'fit': [q]}, mode)
 
+    def test_legacy_worker_blocks_duplicate_sweep(self):
+        from types import SimpleNamespace
+        _, _, ids = r.o.plan()
+        r.o.write_json(self.root/'protocol.json', r.natural.protocol(ids, 'nf4'))
+        deps = self.root/'packages-v1'
+        deps.mkdir()
+        (deps/'nf4.ready').touch()
+        with r.o.lock(self.root/'reverse-spoken/worker.lock'), redirect_stdout(io.StringIO()), \
+                patch.object(r.subprocess, 'Popen') as launch, self.assertRaisesRegex(SystemExit, '64-prompt'):
+            r.start(SimpleNamespace(input='neutral', all_test=False))
+        launch.assert_not_called()
+
     def test_first_difference_includes_stop(self):
         stop = r.natural.STOP[0]
         self.assertEqual(r.first_difference([stop], [3, stop]), 0)
@@ -53,12 +70,12 @@ class ReverseSweep(unittest.TestCase):
 
     def test_dev_ranking(self):
         def result(a, b):
-            return {f'{m}_prompt': dict(n=64, steered_correct=x)
+            return {f'{m}_prompt': dict(n=128, steered_correct=x)
                     for m, x in [('strict', a), ('loose', b)]}
         with self.assertRaises(ValueError):
-            r.select({0: result(1, 2)}, 64)
-        self.assertEqual(r.select({0: result(3, 3), 1: result(2, 5)}, 64), 0)
-        self.assertEqual(r.select({0: result(3, 3), 1: result(3, 5)}, 64), 1)
+            r.select({0: result(1, 2)}, 128)
+        self.assertEqual(r.select({0: result(3, 3), 1: result(2, 5)}, 128), 0)
+        self.assertEqual(r.select({0: result(3, 3), 1: result(3, 5)}, 128), 1)
 
     @unittest.skipIf(torch is None, 'torch required')
     def test_fit_sign_identical_exclusion_and_resume(self):
