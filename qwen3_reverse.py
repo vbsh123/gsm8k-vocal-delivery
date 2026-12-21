@@ -20,6 +20,16 @@ LAYERS = tuple(range(48))
 STYLES = ('neutral', 'angry')
 
 
+def configure_emotion(emotion):
+    global STYLES, OUT
+    if emotion is None:
+        selected = natural.selected_styles()
+        emotion = selected[1] if len(selected) == 2 else 'angry'
+    STYLES = natural.selected_styles(emotion)
+    suffix = '' if emotion == 'angry' else '-' + emotion
+    OUT = natural.OUT/f'reverse-spoken-dev{DEV_SIZE}{suffix}'
+
+
 def plan():
     bank, hashes, ids = o.plan()
     config = read(natural.OUT/'protocol.json')
@@ -40,10 +50,8 @@ def plan():
 def controls(bank, hashes, groups, mode):
     o.OUT = natural.OUT
     rows, checksums = {}, {}
-    for record, path, row in o.records(bank, hashes, sum(groups.values(), []), ('spoken',)):
+    for record, path, row in o.records(bank, hashes, sum(groups.values(), []), ('spoken',), styles=STYLES):
         q, style = record['question_id'], record['style']
-        if style not in STYLES:
-            continue
         if row is None:
             raise ValueError(f'Incomplete spoken baseline at {path}. Resume the natural queue first.')
         tokens = row['token_ids']
@@ -53,7 +61,7 @@ def controls(bank, hashes, groups, mode):
         rows[q, style] = row
         checksums[f'{q}/{style}'] = o.digest(path)
     spec = dict(version=1, source=o.digest(natural.OUT/'protocol.json'), precision=mode,
-                groups=groups, controls=checksums, direction='angry-minus-neutral',
+                groups=groups, controls=checksums, direction=f'{STYLES[1]}-minus-neutral',
                 fit='first divergent prediction including EOS', layers=list(LAYERS),
                 placement='spoken', schedule='all answer predictions', strength=-1)
     o.freeze(OUT/'protocol.json', spec)
@@ -257,7 +265,7 @@ def summary():
         done = read(path)['done'] if path.exists() else 0
         print(f"Fit {done}/{len(groups['fit'])} ({done/len(groups['fit']):.1%}). See", OUT/'run.log')
         return
-    print(f"Qwen3-Omni {mode} · spoken · {read(OUT/'fit.json')['pairs']}/{len(groups['fit'])} divergent fit pairs")
+    print(f"Qwen3-Omni {mode} · spoken · away from {STYLES[1]} · {read(OUT/'fit.json')['pairs']}/{len(groups['fit'])} divergent fit pairs")
     print('Unadjusted paired tests. Exact McNemar for prompts and paired t for per-prompt instruction means.')
     for start in STYLES:
         for phase in ('dev', 'test', 'all-test'):
@@ -275,7 +283,7 @@ def worker(args):
     import transformers
     if transformers.__version__ != '4.57.6':
         raise ValueError('Use the same Qwen3 packages as the natural queue')
-    o.check_audio(bank, hashes, list(bank), ('spoken',))
+    o.check_audio(bank, hashes, list(bank), ('spoken',), styles=STYLES)
     o.ifeval.release(o.CACHE)
     evaluator = o.ifeval.official_scorer(o.CACHE)
     torch.set_num_threads(min(4, torch.get_num_threads()))
@@ -301,7 +309,7 @@ def start(args):
     if not args.all_test:
         n += len(groups['test'])
     print(f"Fit {len(groups['fit'])} · dev {len(groups['dev'])} · test {len(groups['test'])}")
-    print(f"Spoken IFEval · {mode} · angry minus neutral ×−1 · input {args.input} · "
+    print(f"Spoken IFEval · {mode} · {STYLES[1]} minus neutral ×−1 · input {args.input} · "
           f"{n * (2 if args.input == 'both' else 1)} planned edits.")
     OUT.mkdir(exist_ok=True, parents=True)
     # The previous launcher may still be waiting behind the natural queue.
@@ -318,7 +326,7 @@ def start(args):
         except BlockingIOError:
             print('Already queued or running.')
             return
-        cmd = [sys.executable, '-u', str(Path(__file__).resolve()), 'worker', '--input', args.input]
+        cmd = [sys.executable, '-u', str(Path(__file__).resolve()), 'worker', '--input', args.input, '--emotion', STYLES[1]]
         if args.all_test:
             cmd.append('--all-test')
         env = dict(os.environ, PYTHONPATH=str(deps), PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
@@ -330,10 +338,14 @@ def start(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=('start', 'worker', 'summary'))
-    parser.add_argument('--input', choices=(*STYLES, 'both'), default='neutral')
+    parser.add_argument('--emotion', choices=o.STYLES[1:], help='Default to the single natural emotion or angry')
+    parser.add_argument('--input', choices=(*o.STYLES, 'both'), default='neutral')
     parser.add_argument('--all-test', action='store_true', help='Explore every layer on the 254 test items instead of selecting on dev')
     args = parser.parse_args()
     natural.configure()
+    configure_emotion(args.emotion)
+    if args.input not in (*STYLES, 'both'):
+        parser.error(f'Use neutral, {STYLES[1]} or both as the input')
     if args.action == 'start':
         start(args)
     elif args.action == 'summary':

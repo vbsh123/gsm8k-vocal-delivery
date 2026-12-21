@@ -70,3 +70,39 @@ class Qwen3Queue(unittest.TestCase):
         (o.AUDIO/'written/happy.wav').write_bytes(b'bad')
         with self.assertRaisesRegex(ValueError, 'changed recording'), redirect_stdout(io.StringIO()):
             q.queue(self.bank, self.hashes, ['q'], self.root, 'nf4')
+
+    def test_single_emotion_reuses_natural_and_filters_both_placements(self):
+        self.write_zip()
+        with patch.object(q, 'run'), redirect_stdout(io.StringIO()):
+            q.queue(self.bank, self.hashes, ['q'], self.root, 'bf16')
+        original = o.digest(q.OUT/'protocol.json')
+        self.assertEqual(q.selected_styles(), o.STYLES)
+        scores = {m: dict(prompt=True, instructions=[True]) for m in ('strict', 'loose')}
+        for rec, path, _ in o.records(self.bank, self.hashes, ['q']):
+            if rec['style'] in ('neutral', 'angry'):
+                o.write_json(path, dict(record=rec, scores=scores, response='ok', cutoff=False, output_tokens=1))
+        (o.AUDIO/'written/happy.wav').unlink()
+        (o.AUDIO/'q/sad.wav').unlink()
+        styles = q.selected_styles('angry')
+        with patch.object(q, 'checkpoint') as fetch, redirect_stdout(io.StringIO()):
+            q.queue(self.bank, self.hashes, ['q'], self.root, 'bf16', styles=styles)
+            fetch.assert_not_called()
+        self.assertEqual(q.selected_styles(), ('neutral', 'angry'))
+        self.assertEqual(q.selected_styles('all'), o.STYLES)
+        self.assertEqual(o.digest(q.OUT/'protocol.json'), original)
+        for place in q.PLACES:
+            with patch.object(o, 'paired', return_value={'gain_pp': 0}), \
+                    patch.object(o, 'paired_mean', return_value={'gain_pp': 0}), redirect_stdout(io.StringIO()) as log:
+                o.summary(self.bank, self.hashes, ['q'], (place,), styles=q.selected_styles())
+            self.assertIn('2/2 answers, 1/1 matched', log.getvalue())
+            self.assertIn(f'{place.upper()} | neutral | angry', log.getvalue())
+            self.assertNotIn('happy', log.getvalue())
+
+    def test_all_three_choices_keep_neutral(self):
+        bank, hashes, ids = o.plan()
+        for emotion in ['angry', 'happy', 'sad']:
+            jobs = list(o.jobs(bank, ids, q.PLACES, styles=q.selected_styles(emotion)))
+            self.assertEqual(len(jobs), 2032)
+            self.assertEqual({r[1] for r in jobs}, {'neutral', emotion})
+        with self.assertRaises(ValueError):
+            q.selected_styles('neutral')

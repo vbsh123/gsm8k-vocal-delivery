@@ -1,6 +1,7 @@
 """Natural Qwen3-Omni IFEval on paired Jenny spoken and written requests."""
 import argparse
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import shutil
@@ -20,10 +21,21 @@ STOP = (151645, 151643)
 BUDGET = 1024
 
 
-def stage_written(folder, hashes):
+def selected_styles(emotion=None):
+    path = OUT/'selection.json'
+    if emotion is None:
+        emotion = json.loads(path.read_text())['emotion'] if path.is_file() else 'all'
+    if emotion == 'all':
+        return o.STYLES
+    if emotion not in o.STYLES[1:]:
+        raise ValueError(f'Unknown Qwen3 emotion {emotion!r}')
+    return ('neutral', emotion)
+
+
+def stage_written(folder, hashes, styles=o.STYLES):
     """Only import the default-rate long carrier. The short flip kit is a different phrase."""
     wanted = {}
-    for style in o.STYLES:
+    for style in styles:
         clip = f'written/{style}.wav'
         if not (o.AUDIO / clip).exists():
             wanted[hashes[clip]] = clip
@@ -122,9 +134,9 @@ def generate(model, processor, prompt, path):
     return generate_prepared(model, processor, prepare_inputs(model, processor, prompt, path), BUDGET)
 
 
-def run(bank, hashes, ids, places, precision):
-    total = len(ids) * len(o.STYLES) * len(places)
-    todo = [(r, path) for r, path, row in o.records(bank, hashes, ids, places) if row is None]
+def run(bank, hashes, ids, places, precision, styles=o.STYLES):
+    total = len(ids) * len(styles) * len(places)
+    todo = [(r, path) for r, path, row in o.records(bank, hashes, ids, places, styles=styles) if row is None]
     print(f'{len(todo)}/{total} answers pending for {", ".join(places)}.')
     if not todo:
         return
@@ -160,49 +172,100 @@ def protocol(ids, precision):
                 transformers='4.57.6')
 
 
-def queue(bank, hashes, ids, folder, precision, check=False):
-    o.stage_audio(bank, hashes, ids, folder, ('spoken',))
-    o.check_audio(bank, hashes, ids, ('spoken',))
-    written = stage_written(folder, hashes)
+def queue(bank, hashes, ids, folder, precision, check=False, styles=o.STYLES):
+    o.stage_audio(bank, hashes, ids, folder, ('spoken',), styles=styles)
+    o.check_audio(bank, hashes, ids, ('spoken',), styles=styles)
+    written = stage_written(folder, hashes, styles)
     if written:
-        o.check_audio(bank, hashes, ids, ('written',))
+        o.check_audio(bank, hashes, ids, ('written',), styles=styles)
     else:
         print(f'Missing verified written clips. Upload omni-written.zip or kimi-pbif-inputs.zip to {folder}.')
         if check:
             raise SystemExit(1)
     if check:
         return
+    # The frozen protocol describes every supported condition. Selection filters
+    # pending jobs only, so switching never invalidates existing scored answers.
     o.freeze(OUT/'protocol.json', protocol(ids, precision))
+    o.write_json(OUT/'selection.json', dict(emotion=styles[1] if len(styles) == 2 else 'all'))
     if written:
-        run(bank, hashes, ids, PLACES, precision)
+        run(bank, hashes, ids, PLACES, precision, styles=styles)
     else:
         print('Starting spoken first. Written will follow once its clips are available.')
-        run(bank, hashes, ids, ('spoken',), precision)
+        run(bank, hashes, ids, ('spoken',), precision, styles=styles)
         print('Spoken complete. Waiting for written clips without holding the GPU lock.')
-        while not stage_written(folder, hashes):
+        while not stage_written(folder, hashes, styles):
             time.sleep(30)
-        o.check_audio(bank, hashes, ids, ('written',))
-        run(bank, hashes, ids, ('written',), precision)
+        o.check_audio(bank, hashes, ids, ('written',), styles=styles)
+        run(bank, hashes, ids, ('written',), precision, styles=styles)
+
+
+def stop_natural():
+    """Only replace the natural launcher in this checkout, never another GPU job."""
+    import signal
+    lock = OUT/'worker.lock'
+
+    def matches(proc):
+        if (proc/'cwd').resolve() != o.ROOT:
+            return False
+        cmd = (proc/'cmdline').read_bytes().split(b'\0')
+        return cmd[1:5] == [b'-u', b'qwen3_ifeval.py', b'run', b'--precision'] and any(
+            fd.resolve() == lock for fd in (proc/'fd').iterdir())
+
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if not matches(proc):
+                continue
+            pid = int(proc.name)
+            if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
+                handle = os.pidfd_open(pid)
+                try:
+                    if not matches(proc):
+                        continue
+                    signal.pidfd_send_signal(handle, signal.SIGTERM)
+                finally:
+                    os.close(handle)
+            else:
+                # Some Python builds omit pidfd support.
+                stat = proc/'stat'
+                started = stat.read_text().rsplit(')', 1)[1].split()[19]
+                if not matches(proc) or stat.read_text().rsplit(')', 1)[1].split()[19] != started:
+                    continue
+                os.kill(pid, signal.SIGTERM)
+            print(f'Restarting natural worker {pid}. The unfinished answer will be retried.')
+            return
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('run', 'check', 'summary', 'examples'))
+    parser.add_argument('action', choices=('run', 'check', 'summary', 'examples', 'switch'))
     parser.add_argument('--archives', type=Path, default=Path('/workspace'))
     parser.add_argument('--precision', choices=('bf16', 'nf4'))
+    parser.add_argument('--emotion', choices=('all', *o.STYLES[1:]))
     args = parser.parse_args()
     configure()
     o.OUT = OUT
     bank, hashes, ids = o.plan()
+    styles = selected_styles(args.emotion)
+    print(f'Qwen3-Omni · {", ".join(styles)} · {len(ids)*len(PLACES)*len(styles)} planned answers')
+    if args.action == 'switch':
+        if not args.emotion:
+            parser.error('Specify --emotion before switching')
+        # Check the requested WAVs before interrupting the existing worker.
+        queue(bank, hashes, ids, args.archives, None, True, styles)
+        stop_natural()
+        return
     if args.action in ('run', 'check'):
         if args.action == 'run' and not args.precision:
             parser.error('Use bash setup_qwen3_ifeval.sh start to select precision for this GPU.')
         with o.lock(OUT/'worker.lock'):
-            queue(bank, hashes, ids, args.archives, args.precision, args.action == 'check')
+            queue(bank, hashes, ids, args.archives, args.precision, args.action == 'check', styles)
         if args.action == 'check':
             return
     for place in PLACES:
-        o.summary(bank, hashes, ids, (place,), show=args.action == 'examples')
+        o.summary(bank, hashes, ids, (place,), show=args.action == 'examples', styles=styles)
 
 
 if __name__ == '__main__':

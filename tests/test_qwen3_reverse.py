@@ -106,3 +106,15 @@ class ReverseSweep(unittest.TestCase):
                 self.assertEqual(calls, [3, 1])
                 raise RuntimeError('test failure')
         self.assertTrue(torch.equal(x, block(x)))
+
+    def test_reverse_targets_selected_natural_style_and_preserves_angry_path(self):
+        with patch.object(r, 'STYLES', r.STYLES):
+            r.configure_emotion(None)
+            self.assertEqual(r.STYLES, ('neutral', 'angry'))
+            angry = r.OUT
+            r.o.write_json(self.root/'selection.json', dict(emotion='happy'))
+            r.configure_emotion(None)
+            self.assertEqual(r.STYLES, ('neutral', 'happy'))
+            self.assertNotEqual(angry, r.OUT)
+            r.configure_emotion('angry')
+            self.assertEqual(r.OUT, angry)

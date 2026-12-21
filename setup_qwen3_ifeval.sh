@@ -8,25 +8,40 @@ export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 out="$PWD/outputs/qwen3-omni-ifeval-1024"
 py=.venv-omni/bin/python
 mkdir -p "$out"
-case "${1:-start}" in
-    check) exec python3 -u qwen3_ifeval.py check ;;
+action="${1:-start}"
+if (( $# )); then shift; fi
+if (( $# )) && [[ $# != 2 || "$1" != --emotion || ! "${2:-}" =~ ^(all|angry|happy|sad)$ ]]; then
+    echo 'Use --emotion angry, happy, sad or all.'
+    exit 2
+fi
+case "$action" in
+    check) exec python3 -u qwen3_ifeval.py check "$@" ;;
     summary|examples)
         if [[ -f "$out/run.log" ]]; then
             tail -n 2 "$out/run.log"
         fi
-        exec "$py" -u qwen3_ifeval.py "$1" ;;
-    start|run) ;;
+        exec "$py" -u qwen3_ifeval.py "$action" "$@" ;;
+    start|run|switch) ;;
     worker) flock -n 9 || exit 1 ;;
-    *) echo 'Usage: bash setup_qwen3_ifeval.sh start|run|check|summary|examples'; exit 2 ;;
+    *) echo 'Usage: bash setup_qwen3_ifeval.sh start|run|switch|check|summary|examples [--emotion angry|happy|sad|all]'; exit 2 ;;
 esac
 [[ -x "$py" ]] || { echo 'Missing .venv-omni. Use the machine with the working Dynin environment.'; exit 1; }
-if [[ "${1:-start}" != worker ]]; then
+if [[ "$action" != worker ]]; then
     exec 9>"$out/launch.lock"
-    flock -n 9 || { echo "Qwen3 is already queued. See $out/run.log"; exit 1; }
+    if [[ "$action" == switch ]]; then
+        exec 8>"$out/switch.lock"
+        flock -n 8 || { echo 'An emotion switch is already in progress.'; exit 1; }
+        "$py" -u qwen3_ifeval.py switch "$@"
+        flock -w 60 9 || { echo 'Launch lock still busy. Check run.log.'; exit 1; }
+        exec 8>&-
+        action=start
+    else
+        flock -n 9 || { echo "Qwen3 is already queued. See $out/run.log"; exit 1; }
+    fi
 fi
-if [[ "${1:-start}" == start ]]; then
+if [[ "$action" == start ]]; then
     # Pass the open lock to the detached worker, including dependency setup.
-    nohup bash "$script" worker </dev/null >>"$out/run.log" 2>&1 &
+    nohup bash "$script" worker "$@" </dev/null >>"$out/run.log" 2>&1 &
     echo "Qwen3 launcher PID $! · $out/run.log"
     exit
 fi
@@ -41,7 +56,7 @@ else
     echo 'Insufficient VRAM. Use a 24 GiB or larger GPU.'
     exit 1
 fi
-echo "Qwen3-Omni IFEval · $mode · shared-memory checkpoint cache · 508 prompts × 4 styles × 2 placements"
+echo "Qwen3-Omni IFEval · $mode · shared-memory checkpoint cache · 508 prompts × 2 placements"
 deps="$out/packages-v1"
 export PYTHONPATH="$deps"
 if [[ ! -f "$deps/$mode.ready" ]]; then
@@ -65,4 +80,4 @@ if [[ ! -f "$deps/$mode.ready" ]]; then
     "$py" -c 'from transformers import Qwen3OmniMoeProcessor, Qwen3OmniMoeThinkerForConditionalGeneration; import librosa, accelerate, torchvision'
     touch "$deps/$mode.ready"
 fi
-exec "$py" -u qwen3_ifeval.py run --precision "$mode"
+exec "$py" -u qwen3_ifeval.py run --precision "$mode" "$@"

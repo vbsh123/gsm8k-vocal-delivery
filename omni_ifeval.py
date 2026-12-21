@@ -46,9 +46,9 @@ def plan():
     return bank, hashes, ids
 
 
-def jobs(bank, ids, places=PLACES):
+def jobs(bank, ids, places=PLACES, *, styles=STYLES):
     for q in ids:
-        for style in STYLES:
+        for style in styles:
             for place in places:
                 spoken = place == 'spoken'
                 clip = f'{q if spoken else "written"}/{style}.wav'
@@ -95,9 +95,9 @@ def recordings(source):
                 yield z.read(entry)
 
 
-def stage_audio(bank, hashes, ids, folder, places=PLACES):
+def stage_audio(bank, hashes, ids, folder, places=PLACES, *, styles=STYLES):
     """Match by digest. ZIP member names are never used as destination paths."""
-    wanted = {hashes[clip]: clip for _, _, _, clip, _ in jobs(bank, ids, places)
+    wanted = {hashes[clip]: clip for _, _, _, clip, _ in jobs(bank, ids, places, styles=styles)
               if not (AUDIO / clip).exists()}
     if not wanted:
         return
@@ -119,7 +119,7 @@ def stage_audio(bank, hashes, ids, folder, places=PLACES):
             needed.add('kimi-pbif-inputs.zip')
         else:
             needed.add('jenny-six-datasets-audio-*.zip')
-    for style in STYLES:
+    for style in styles:
         count = sum(f'{q}/{style}.wav' in missing for q in ids)
         carrier = 'missing' if f'written/{style}.wav' in missing else 'present'
         coverage = {'spoken': f'spoken {len(ids)-count}/{len(ids)}', 'written': f'written clip {carrier}'}
@@ -127,13 +127,13 @@ def stage_audio(bank, hashes, ids, folder, places=PLACES):
     raise SystemExit(f'Missing {len(missing)} verified clips. Check {folder} for {sorted(needed)}.')
 
 
-def check_audio(bank, hashes, ids, places=PLACES):
-    files = {clip for _, _, _, clip, _ in jobs(bank, ids, places)}
+def check_audio(bank, hashes, ids, places=PLACES, *, styles=STYLES):
+    files = {clip for _, _, _, clip, _ in jobs(bank, ids, places, styles=styles)}
     for clip in sorted(files):
         path = AUDIO / clip
         if not path.is_file() or digest(path) != hashes[clip]:
             raise ValueError(f'Missing or changed recording at {path}')
-    print(f"Verified {len(files)} WAVs for {len(ids)} prompts ({', '.join(places)}) across {', '.join(STYLES)}.")
+    print(f"Verified {len(files)} WAVs for {len(ids)} prompts ({', '.join(places)}) across {', '.join(styles)}.")
 
 
 def model_files():
@@ -243,8 +243,8 @@ def result_path(q, style, place):
     return OUT / place / q / (style + '.json')
 
 
-def records(bank, hashes, ids, places=PLACES):
-    for q, style, place, clip, prompt in jobs(bank, ids, places):
+def records(bank, hashes, ids, places=PLACES, *, styles=STYLES):
+    for q, style, place, clip, prompt in jobs(bank, ids, places, styles=styles):
         receipt = dict(question_id=q, style=style, placement=place, clip=clip,
                        audio_sha256=hashes[clip], prompt=prompt)
         path = result_path(q, style, place)
@@ -284,9 +284,9 @@ def run(bank, hashes, ids, places=PLACES):
                   f"{result['output_tokens']} tokens {elapsed:.1f}s", flush=True)
 
 
-def summary(bank, hashes, ids, places=PLACES, show=False):
+def summary(bank, hashes, ids, places=PLACES, show=False, *, styles=STYLES):
     rows = {}
-    for r, path, row in records(bank, hashes, ids, places):
+    for r, path, row in records(bank, hashes, ids, places, styles=styles):
         if row is None:
             continue
         q, style, place = r['question_id'], r['style'], r['placement']
@@ -295,30 +295,34 @@ def summary(bank, hashes, ids, places=PLACES, show=False):
             if style == 'neutral' and place == places[0]:
                 print(f"\n{q}  {bank[q]['prompt'][:400]}")
             print(f"{place} {style} ({row['output_tokens']} tokens) {row['response'][:250]!r}")
-    matched = [q for q in ids if all((q,s,p) in rows for s in STYLES for p in places)]
-    total = len(ids) * len(STYLES) * len(places)
+    matched = [q for q in ids if all((q,s,p) in rows for s in styles for p in places)]
+    total = len(ids) * len(styles) * len(places)
     print(f"{len(rows)}/{total} answers, {len(matched)}/{len(ids)} matched ({', '.join(places)}).")
     if not matched:
         return
     print('Percent, changes vs neutral in pp, unadjusted McNemar (prompt) or paired t (instructions).')
     for place in places:
-        print(f"\n{place.upper()} | " + " | ".join(STYLES))
+        print(f"\n{place.upper()} | " + " | ".join(styles))
         for mode in ('strict', 'loose'):
             for kind in ('prompt', 'instructions'):
                 values = {}
-                for s in STYLES:
+                for s in styles:
                     a = [rows[q,s,place]['scores'][mode][kind] for q in matched]
                     values[s] = a if kind == 'prompt' else list(map(mean, a))
                 base = values['neutral']
                 cells = [f'{mean(base):.1%}']
-                for s in STYLES[1:]:
+                for s in styles[1:]:
                     pairs = list(zip(base, values[s], strict=True))
                     stats = paired(pairs) if kind == 'prompt' else paired_mean([b-a for a,b in pairs])
                     p = stats.get('p', stats.get('mcnemar_exact_p'))
                     label = f'{p:.4g}' if p is not None else 'n/a'
                     cells.append(f"{mean(values[s]):.1%} ({stats['gain_pp']:+.2f}, p={label})")
                 print(f'{mode} {kind} | ' + ' | '.join(cells))
-        sample = [rows[q,s,place] for q in matched for s in STYLES]
+        sample = [rows[q,s,place] for q in matched for s in styles]
+        if all('seconds' in x for x in sample):
+            average = mean(x['seconds'] for x in sample)
+            left = len(ids)*len(styles) - sum(key[2] == place for key in rows)
+            print(f'{average:.1f} s/answer · estimated {average*left/3600:.1f} GPU hours left for {place}')
         print('Empty', sum(not x['response'].strip() for x in sample),
               'at limit', sum(x['cutoff'] for x in sample),
               'mean tokens', round(mean(x['output_tokens'] for x in sample), 1))
