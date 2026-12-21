@@ -25,7 +25,7 @@ if [[ "$action" != worker ]]; then
     "$py" -u qwen25_reverse.py check
     if [[ "$action" == start ]]; then
         nohup bash setup_qwen25_reverse.sh worker </dev/null >>"$out/run.log" 2>&1 &
-        echo "Qwen2.5 launcher PID $! · $out/run.log"
+        echo "Qwen2.5 launcher PID $! · stops Kimi after preflight, no automatic restart · $out/run.log"
         exit
     fi
 else

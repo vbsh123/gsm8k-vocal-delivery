@@ -10,6 +10,7 @@ import qwen_ifeval as natural
 import qwen_ifeval_layer_sweep as old
 import qwen_ifeval_selected as selected
 import qwen_omni_text as qwen
+from run_queues.qwen25_priority import priority
 from v2 import reverse_ifeval as scoring
 from v2.benchmarks import ifeval
 from v2.experiment import save_tensor
@@ -215,8 +216,8 @@ def run(bank, groups, paths):
         cache = OUT/'release'
         ifeval.release(cache)
         evaluator = ifeval.official_scorer(cache)
-        print('Waiting for the shared GPU lock.')
-        with gpu(), torch.inference_mode():
+        print('Taking GPU priority over Kimi after preflight.')
+        with priority(), gpu(), torch.inference_mode():
             seed()
             model, processor = qwen.load_model()
             if len(model.thinker.model.layers) != len(LAYERS):
