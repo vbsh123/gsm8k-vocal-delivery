@@ -39,7 +39,7 @@ def plan():
     return bank, groups, {(q, style): h for q, order, style, h, _ in ref['clips'] if not order}
 
 
-def verified_clips(groups, hashes):
+def verified_clips(groups, hashes, *, extra_audio=None):
     # Both the original Kimi bank and the 200-question Qwen subset use hashed names.
     clips = {}
     for root in (natural.SPOKEN, old.SOURCE/'audio'):
@@ -56,6 +56,8 @@ def verified_clips(groups, hashes):
                 key = q, style
                 candidates = [OUT/'audio'/q/(style+'.wav'), *clips.get(key, []),
                               ROOT/'outputs/omni-ifeval/audio'/q/(style+'.wav')]
+                if extra_audio is not None:
+                    candidates.append(extra_audio/q/(style+'.wav'))
                 path = next((p for p in candidates if p.is_file() and digest(p) == hashes[key]), None)
                 if path is None:
                     missing.append(key)
@@ -157,20 +159,25 @@ def control(q, receipt):
         return row
 
 
-def phase_results(folder, receipt):
+def phase_results(folder, receipt, *, out=None):
+    out = OUT if out is None else out
     rows = {(q, 'neutral'): control(q, receipt) for q in scoring.read(folder/'settings.json')['ids']}
-    data = scoring.results(folder, rows, OUT/'fit.json')
+    data = scoring.results(folder, rows, out/'fit.json')
     scoring.report(folder, data)
     return data
 
 
-def sweep(model, processor, inputs, bank, evaluator, vectors, receipt, phase, ids, layers):
-    folder = OUT/'neutral'/phase
-    checksum = digest(OUT/'fit.json')
+def sweep(model, processor, inputs, bank, evaluator, vectors, receipt, phase, ids, layers, *, out=None):
+    # A new fit can share the original neutral controls, but never its edited answers.
+    out = OUT if out is None else out
+    folder = out/'neutral'/phase
+    checksum = digest(out/'fit.json')
     freeze(folder/'settings.json', dict(fit=checksum, start='neutral', ids=ids, layers=list(layers)))
     for j, q in enumerate(ids, 1):
         pending = [i for i in layers if not (folder/f'L{i:02d}'/f'{q}.json').exists()]
         base = control(q, receipt)
+        if base is None and out != OUT:
+            raise ValueError(f'Missing original control for {q}')
         if base is not None and not pending:
             continue
         x = inputs(q, 'neutral')
@@ -188,7 +195,7 @@ def sweep(model, processor, inputs, bank, evaluator, vectors, receipt, phase, id
                 row = answer()
             write_json(folder/f'L{i:02d}'/f'{q}.json', dict(fit=checksum, layer=i, **row))
             print(f'{phase} {j}/{len(ids)} · {q} L{i:02d} · {len(row["token_ids"])} tokens')
-    data = phase_results(folder, receipt)
+    data = phase_results(folder, receipt, out=out)
     if set(data) != set(layers) or any(r['strict_prompt']['n'] != len(ids) for r in data.values()):
         raise ValueError(f'Incomplete {phase} scores')
     write_json(folder/'paired.json', data)

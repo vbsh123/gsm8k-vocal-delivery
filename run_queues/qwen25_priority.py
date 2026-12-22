@@ -111,13 +111,23 @@ def priority(timeout=180):
 
 def pause_reverse(out, proc_root=Path('/proc')):
     """Interrupt only this checkout's held-out reverse generator after preflight."""
+    _pause(out, 'qwen25_reverse.py', 'run', proc_root)
+
+
+def pause_old_sweeps(layers, double, proc_root=Path('/proc')):
+    # Stop the queued layer worker first, so it cannot take over when ×2 exits.
+    _pause(layers, 'qwen25_layers.py', 'layers', proc_root)
+    _pause(double, 'qwen25_l20.py', 'x2', proc_root)
+
+
+def _pause(out, script, action, proc_root):
     def matches(proc):
         cmd = args(proc)
-        return (len(cmd) == 4 and cmd[1] == '-u' and cmd[3] == 'run'
+        return (len(cmd) == 4 and cmd[1] == '-u' and cmd[3] == action
                 and (proc/'cwd').resolve() == ROOT
-                and (ROOT/cmd[2]).resolve() == ROOT/'qwen25_reverse.py'
+                and (ROOT/cmd[2]).resolve() == ROOT/script
                 and owns(proc, out/'worker.lock')
-                and owns(proc, ROOT/'outputs/jenny-task-vectors.lock'))
+                and (action == 'layers' or owns(proc, ROOT/'outputs/jenny-task-vectors.lock')))
 
     for proc in proc_root.glob('[0-9]*'):
         try:
@@ -135,11 +145,11 @@ def pause_reverse(out, proc_root=Path('/proc')):
                     signal.pidfd_send_signal(handle, signal.SIGTERM)
                 else:
                     os.kill(pid, signal.SIGTERM)
-                print(f'Pausing Qwen2.5 −1 PID {pid}. Completed answers retained.', flush=True)
+                print(f'Pausing Qwen2.5 {script} {action} PID {pid}. Completed answers retained.', flush=True)
                 return
             finally:
                 if handle is not None:
                     os.close(handle)
         except (FileNotFoundError, ProcessLookupError, PermissionError, NotADirectoryError):
             continue
-    print('No active Qwen2.5 reverse generator found. Checking sweep locks.', flush=True)
+    print(f'No active {script} {action} found. Checking sweep locks.', flush=True)

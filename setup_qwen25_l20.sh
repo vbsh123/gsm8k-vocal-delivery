@@ -11,6 +11,9 @@ job="steering at the frozen IFEval winner"
 out="$PWD/outputs/qwen25-spoken-1024-terrified-winner"
 natural="$PWD/outputs/qwen25-spoken-1024-natural-terrified"
 case "$action" in
+    refit|refit-check|refit-summary)
+        script=qwen25_refit.py
+        out="$PWD/outputs/qwen25-spoken-ifeval-1024-reverse-fit254" ;;
     layers|layers-check|layers-summary)
         script=qwen25_layers.py
         out="$base/neutral/exploratory-layers" ;;
@@ -28,9 +31,9 @@ py="${QWEN25_PYTHON:-/venv/kimi-audio/bin/python}"
 if [[ ! -x "$py" && -z "${QWEN25_PYTHON:-}" ]]; then py=.venv-omni/bin/python; fi
 export NLTK_DATA="$base/nltk"
 case "$action" in
-    layers-summary)
+    layers-summary|refit-summary)
         if [[ -f "$out/run.log" ]]; then tail -n 2 "$out/run.log"; fi
-        exec "$py" -u "$script" layers-summary ;;
+        exec "$py" -u "$script" "$action" ;;
     x2-summary)
         if [[ -f "$out/x2/run.log" ]]; then tail -n 2 "$out/x2/run.log"; fi
         exec .venv-diffa/bin/python -u "$script" x2-summary ;;
@@ -42,16 +45,20 @@ case "$action" in
         if [[ -f "$out/run.log" ]]; then tail -n 2 "$out/run.log"; fi
         exec .venv-diffa/bin/python -u "$script" summary ;;
     check) exec python3 -u "$script" check ;;
-    layers|layers-check|x2|x2-check|start|worker|review|review-worker|priority|priority-worker) ;;
-    *) echo 'Usage: bash setup_qwen25_l20.sh start|check|summary|priority|review|review-summary|natural|natural-check|natural-summary|x2|x2-check|x2-summary|layers|layers-check|layers-summary'; exit 2 ;;
+    refit|refit-check|layers|layers-check|x2|x2-check|start|worker|review|review-worker|priority|priority-worker) ;;
+    *) echo 'Usage: bash setup_qwen25_l20.sh start|check|summary|priority|review|review-summary|natural|natural-check|natural-summary|x2|x2-check|x2-summary|layers|layers-check|layers-summary|refit|refit-check|refit-summary'; exit 2 ;;
 esac
 [[ -x "$py" && -x .venv-diffa/bin/python && -f "$base/protocol.json" ]] || {
     echo 'Use the host with the active or completed Qwen2.5 sweep and .venv-diffa scorer.'; exit 1;
 }
 mkdir -p "$out"
-if [[ "$action" == x2* || "$action" == layers* ]]; then
+if [[ "$action" == x2* || "$action" == layers* || "$action" == refit* ]]; then
     mode="${action%-check}"
-    if [[ "$mode" == x2 ]]; then
+    preflight="$mode-check"
+    if [[ "$mode" == refit ]]; then
+        job="refit 254, exploratory IFEval ×−1 on 254 across 28 layers"
+        if [[ "$action" == refit ]]; then preflight=refit-prepare; fi
+    elif [[ "$mode" == x2 ]]; then
         out="$out/x2"
         job="L08 ×−2 and ×+2"
     else
@@ -63,7 +70,7 @@ if [[ "$action" == x2* || "$action" == layers* ]]; then
     unset HF_HUB_OFFLINE TRANSFORMERS_OFFLINE TRANSFORMERS_CACHE HUGGINGFACE_HUB_CACHE
     export HF_HUB_CACHE="${QWEN25_CACHE:-/dev/shm/qwen25-omni-$UID/hub}" HF_HUB_DISABLE_XET=1
     export PYTHONPATH="$base/packages-v1"
-    "$py" -u "$script" "$mode-check"
+    "$py" -u "$script" "$preflight"
     if [[ "$action" == "$mode" ]]; then
         nohup "$py" -u "$script" "$mode" </dev/null >>"$out/run.log" 2>&1 &
         echo "Qwen2.5 $job PID $! · $out/run.log"

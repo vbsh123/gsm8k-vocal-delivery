@@ -112,3 +112,32 @@ time.sleep(6)
             self.assertIsNone(worker.poll())
             handoff.pause_reverse(base)
             self.assertEqual(worker.wait(timeout=2), -15)
+
+    def test_refit_stops_old_layers_and_double_only(self):
+        layers = self.root/'layers'
+        double = self.root/'x2'
+        for folder, script, action in ((layers, 'qwen25_layers.py', 'layers'), (double, 'qwen25_l20.py', 'x2')):
+            folder.mkdir()
+            (self.root/'outputs').mkdir(exist_ok=True)
+            path = self.root/script
+            path.write_text("""
+import fcntl, sys, time
+from pathlib import Path
+action = sys.argv[1]
+lease = open(action + '/worker.lock', 'a')
+fcntl.flock(lease, fcntl.LOCK_EX)
+if action == 'x2':
+    gpu = open('outputs/jenny-task-vectors.lock', 'a')
+    fcntl.flock(gpu, fcntl.LOCK_EX)
+Path(action, 'ready').touch()
+time.sleep(5)
+""")
+            with subprocess.Popen([sys.executable, '-u', path.name, action], cwd=self.root) as worker:
+                deadline = time.monotonic() + 3
+                while not (folder/'ready').exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+                self.assertTrue((folder/'ready').exists())
+                handoff.pause_old_sweeps(double, layers)
+                self.assertIsNone(worker.poll())
+                handoff.pause_old_sweeps(layers, double)
+                self.assertEqual(worker.wait(timeout=2), -15)
