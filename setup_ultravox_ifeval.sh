@@ -13,6 +13,22 @@ action="${1:-start}"
 mkdir -p "$out"
 [[ -x "$py" ]] || { echo 'Use the Voxtral machine with .venv-omni.'; exit 1; }
 case "$action" in
+    steer|steer-check|steer-summary)
+        sweep="$out/spoken-angry-reverse-dev128"
+        export PYTHONPATH="$deps"
+        if [[ "$action" == steer-summary ]]; then
+            if [[ -f "$sweep/run.log" ]]; then tail -n 3 "$sweep/run.log"; fi
+            exec "$py" -u ultravox_reverse.py summary
+        fi
+        [[ -f "$deps/ready" && -f "$out/protocol.json" ]] || { echo 'Use the completed Ultravox screen machine.'; exit 1; }
+        mkdir -p "$sweep"
+        exec 9>"$sweep/launch.lock"
+        flock -n 9 || { echo "Ultravox steering already queued. See $sweep/run.log"; exit 0; }
+        "$py" -u ultravox_reverse.py check --archives "${OMNI_ARCHIVES:-/workspace}"
+        if [[ "$action" == steer-check ]]; then exit 0; fi
+        nohup "$py" -u ultravox_reverse.py run --archives "${OMNI_ARCHIVES:-/workspace}" </dev/null >>"$sweep/run.log" 2>&1 &
+        echo "Spoken Ultravox angry ×−1 sweep PID $! · $sweep/run.log"
+        exit ;;
     summary|examples)
         if [[ -f "$out/run.log" ]]; then tail -n 3 "$out/run.log"; fi
         exec "$py" -u ultravox_ifeval.py "$action" ;;
@@ -27,7 +43,7 @@ case "$action" in
             exit
         fi ;;
     worker) flock -n 9 || exit 1 ;;
-    *) echo 'Usage: bash setup_ultravox_ifeval.sh start|check|run|summary|examples'; exit 2 ;;
+    *) echo 'Usage: bash setup_ultravox_ifeval.sh start|check|run|summary|examples|steer|steer-check|steer-summary'; exit 2 ;;
 esac
 df -h . /dev/shm
 if [[ ! -f "$deps/ready" ]]; then

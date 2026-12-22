@@ -107,6 +107,10 @@ def prepare(processor, prompt, path):
 
 def generate(model, processor, prompt, path, budget=BUDGET):
     batch = prepare(processor, prompt, path).to(model.device)
+    return generate_batch(model, processor, batch, budget)
+
+
+def generate_batch(model, processor, batch, budget=BUDGET):
     prefix = batch.input_ids.shape[1]
     ids = model.generate(**batch, max_new_tokens=budget, do_sample=False, use_cache=True)
     raw = ids[0, prefix:].tolist()
@@ -116,11 +120,15 @@ def generate(model, processor, prompt, path, budget=BUDGET):
                 input_tokens=prefix, audio_slots=int(batch.audio_token_len.sum()))
 
 
+def protocol(ids):
+    return dict(model=MODEL, revision=REV, bundle=BUNDLE, bundle_revision=BUNDLE_REV,
+                ids=ids, places=list(PLACES), styles=list(o.STYLES), max_new_tokens=BUDGET, do_sample=False,
+                seed=42, audio_first=True, dtype='bfloat16', carrier=o.CARRIER)
+
+
 def run(bank, hashes, ids):
     import torch
-    o.freeze(OUT/'protocol.json', dict(model=MODEL, revision=REV, bundle=BUNDLE, bundle_revision=BUNDLE_REV,
-             ids=ids, places=list(PLACES), styles=list(o.STYLES), max_new_tokens=BUDGET, do_sample=False,
-             seed=42, audio_first=True, dtype='bfloat16', carrier=o.CARRIER))
+    o.freeze(OUT/'protocol.json', protocol(ids))
     total = len(ids)*len(PLACES)*len(o.STYLES)
     todo = [(r, path) for r, path, row in o.records(bank, hashes, ids, PLACES) if row is None]
     print(f'{len(todo)}/{total} answers pending.')
