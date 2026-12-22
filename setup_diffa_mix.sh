@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# On the original DIFFA machine, pack once. Elsewhere extract the resulting ZIP in its own directory.
+set -euo pipefail
+cd "$(dirname "$0")"
+out="$PWD/outputs/diffa-mix-1024"
+mkdir -p "$out"
+action=${1:-plan}
+if (($#)); then shift; fi
+unset PYTHONPATH PYTHONHOME HF_HUB_OFFLINE TRANSFORMERS_OFFLINE TRANSFORMERS_CACHE HUGGINGFACE_HUB_CACHE
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PIP_NO_CACHE_DIR=1
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 HF_HUB_DOWNLOAD_TIMEOUT=180 HF_HUB_DISABLE_XET=1
+# Keep the portable copy separate from the Ultravox checkout and use the
+# same queue lock as the original one-line launcher.
+portable="$(dirname "$PWD")/diffa-mix"
+portable_out="$portable/outputs/diffa-mix-1024"
+case "$action" in
+    vox)
+        mkdir -p "$portable_out"
+        exec 8>"$portable/queue.lock"
+        flock -n 8 || { echo "Already queued. See $portable_out/run.log"; exit 0; }
+        nohup bash "$PWD/setup_diffa_mix.sh" vox-worker </dev/null >>"$portable_out/run.log" 2>&1 &
+        echo "DIFFA mix 2/2 queue PID $! · $portable_out/run.log"
+        exit ;;
+    vox-worker)
+        flock -n 8 || exit 1
+        archive="$(dirname "$PWD")/diffa-mix.zip"
+        echo "Waiting for $archive"
+        until python3 -m zipfile -t "$archive" >/dev/null 2>&1; do sleep 30; done
+        sweep="$PWD/outputs/ultravox-ifeval-128/spoken-angry-reverse-dev128"
+        if [[ -d "$sweep" ]]; then
+            echo 'Waiting for Ultravox to release the GPU.'
+            flock "$sweep/launch.lock" true
+        fi
+        exec 9>"$portable_out/launch.lock"
+        flock -n 9 || { echo 'DIFFA mix already started.'; exit 0; }
+        python3 -m zipfile -e "$archive" "$portable"
+        exec bash "$portable/setup_diffa_mix.sh" worker all 2/2 ;;
+    vox-summary)
+        if [[ -f "$portable_out/run.log" ]]; then tail -n 6 "$portable_out/run.log"; fi
+        if [[ -s "$portable_out/inputs.json" ]]; then
+            exec python3 "$portable/diffa_mix.py" summary all 2/2 "$@"
+        fi
+        echo "Waiting for inputs in $portable_out"
+        exit ;;
+    pack) exec .venv-diffa/bin/python -u diffa_mix.py pack "$@" ;;
+    plan) exec python3 diffa_mix.py plan "$@" ;;
+    summary)
+        if [[ -f "$out/run.log" ]]; then tail -n 3 "$out/run.log"; fi
+        exec python3 diffa_mix.py summary "$@" ;;
+    start|check|run)
+        [[ -s "$out/inputs.json" ]] || { echo 'Run pack on the DIFFA host or extract diffa-mix.zip first.'; exit 1; }
+        python3 diffa_mix.py plan "$@" | tail -n 1
+        exec 9>"$out/launch.lock"
+        flock -n 9 || { echo "Already queued here. See $out/run.log"; exit 0; }
+        if [[ "$action" == start ]]; then
+            nohup bash "$PWD/setup_diffa_mix.sh" worker "$@" </dev/null >>"$out/run.log" 2>&1 &
+            echo "DIFFA mix PID $! · $out/run.log"
+            exit
+        fi ;;
+    worker) action=run ;;
+    *) echo "Usage: bash setup_diffa_mix.sh pack|plan|check|start|summary|vox|vox-summary [all|transfer|compose] [1/2]"; exit 2 ;;
+esac
+echo "DIFFA mix $action $* · $(date -u)"
+base=/workspace/gsm8k-vocal-delivery
+py="$PWD/.venv-diffa/bin/python"
+source_dir="$PWD/external/DIFFA"
+rev=0a87594e110984fbaf00ebf5bfe5840c212e4438
+export NLTK_DATA="$out/nltk:$base/outputs/omni-ifeval/nltk:${NLTK_DATA:-}"
+if [[ -d "$PWD/outputs/v2/diffa-flipped-1024-followup" || -d /workspace/.hf_home/hub/models--zhoujiaming777--DIFFA-2 ]]; then
+    cache=/workspace/.hf_home
+elif [[ -w /dev/shm && $(df -Pk /dev/shm | awk 'END {print $4}') -gt 52428800 || -d /dev/shm/diffa-mix/hub ]]; then
+    cache=/dev/shm/diffa-mix
+else
+    cache=/workspace/.hf_home
+fi
+export HF_HOME="${MIX_HF_HOME:-$cache}"
+export HF_HUB_CACHE="$HF_HOME/hub"
+mkdir -p "$HF_HOME" "$out/nltk"
+echo "Model cache at $HF_HOME"
+df -h "$PWD" "$HF_HOME"
+if [[ ! -x "$py" && -x "$base/.venv-diffa/bin/python" ]]; then
+    py="$base/.venv-diffa/bin/python"
+    source_dir="$base/external/DIFFA"
+fi
+if [[ -x "$py" && ! -e "$out/new-env" ]]; then
+    echo 'Using existing DIFFA environment.'
+else
+    # Only the small, disk-limited Omni host reuses its CUDA runtime.
+    if [[ ! -e "$out/new-env" && -x "$base/.venv-omni/bin/python" ]]; then
+        py="$base/.venv-omni/bin/python"
+        deps="$out/diffa-packages"
+        if [[ ! -f "$deps/ready" ]]; then
+            echo 'Installing isolated DIFFA packages over the Omni CUDA runtime.'
+            "$py" -m pip install --no-compile --target "$deps" --upgrade --no-deps \
+                -r requirements-diffa.txt pylatexenc==2.10 antlr4-python3-runtime==4.11.1
+            touch "$deps/ready"
+        fi
+        export PYTHONPATH="$deps"
+    else
+        touch "$out/new-env"
+    fi
+    if [[ ! -d "$source_dir/.git" ]]; then
+        git init -q "$source_dir"
+    fi
+    if ! git -C "$source_dir" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "$source_dir" fetch --depth=1 https://github.com/NKU-HLT/DIFFA.git "$rev"
+        git -C "$source_dir" checkout --detach "$rev"
+    fi
+    if [[ -e "$out/new-env" && ! -e "$out/env-ready" ]]; then
+        bash setup_diffa.sh
+        "$py" -m pip install absl-py langdetect immutabledict nltk==3.9.2 scipy==1.15.3 \
+            pylatexenc==2.10 antlr4-python3-runtime==4.11.1
+        touch "$out/env-ready"
+    fi
+fi
+if [[ -d "$source_dir/.git" && $(git -C "$source_dir" rev-parse HEAD) != "$rev" ]]; then
+    echo 'Unexpected DIFFA source revision.' >&2
+    exit 1
+fi
+export PYTHONPATH="$source_dir/DIFFA-2${PYTHONPATH:+:$PYTHONPATH}"
+"$py" - "$out/nltk" <<'PY'
+import nltk, sys
+try:
+    nltk.word_tokenize("Test.")
+except LookupError:
+    nltk.download('punkt_tab', download_dir=sys.argv[1], raise_on_error=True)
+    nltk.word_tokenize("Test.")
+from src.dataloader import build_chat_prompt
+from src.modeling_DIFFA import DIFFAModel
+from src.fast_dllm.model.modeling_llada import LLaDAModelLM
+from peft import get_peft_model
+PY
+exec "$py" -u diffa_mix.py "$action" "$@"
