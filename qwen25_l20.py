@@ -97,11 +97,10 @@ def test_setup(groups, *, partial=False):
     return selected
 
 
-def ifeval_data(model, groups, receipt, winner, *, partial=False):
-    root = sweep.OUT
+def load_vectors(root, receipt, count):
     state = read(root/'fit.json')
-    if state['protocol'] != receipt or len(state['steps']) != len(groups['fit']) or not (root/'fit.pt').exists():
-        raise ValueError('Incomplete IFEval fit')
+    if state['protocol'] != receipt or len(state['steps']) != count or not (root/'fit.pt').exists():
+        raise ValueError('Incomplete fit')
     # Reconstruct from the frozen sum. No inference or changes to the original fit.
     import torch
     saved = torch.load(root/'fit.pt', map_location='cpu', weights_only=True)
@@ -109,9 +108,17 @@ def ifeval_data(model, groups, receipt, winner, *, partial=False):
             or state['pairs'] != sum(step is not None for step in saved['steps']) or not state['pairs']):
         raise ValueError('Mismatched sweep checkpoint')
     vectors = (saved['total'] / state['pairs']).float()
-    if (vectors.shape != (len(sweep.LAYERS), model.thinker.config.text_config.hidden_size)
+    if (vectors.ndim != 2 or vectors.shape[0] != len(sweep.LAYERS)
             or sweep.sha256(vectors.numpy().tobytes()).hexdigest() != state['sha256']):
-        raise ValueError('Changed IFEval direction')
+        raise ValueError('Changed IFEval direction' if root == sweep.OUT else f'Changed {root.name} direction')
+    return vectors
+
+
+def ifeval_data(model, groups, receipt, winner, *, partial=False):
+    root = sweep.OUT
+    vectors = load_vectors(root, receipt, len(groups['fit']))
+    if vectors.shape[1] != model.thinker.config.text_config.hidden_size:
+        raise ValueError('Changed IFEval direction width')
     checksum = digest(root/'fit.json')
     controls = {}
     for q in groups['test']:
@@ -133,9 +140,11 @@ def answer_path(task, key, strength):
     return OUT/task/f'x{strength:+d}'/f'{key}.json'
 
 
-def generate(task, model, processor, inputs, test, vector, receipt, winner, bank=None, scorer=None, *, control_receipt=None):
+def generate(task, model, processor, inputs, test, vector, receipt, winner, bank=None, scorer=None,
+             *, control_receipt=None, strengths=None):
     layer = model.thinker.model.layers[winner]
-    strengths = (0, *ARMS[task]) if task != 'ifeval' or control_receipt else ARMS[task]
+    if strengths is None:
+        strengths = (0, *ARMS[task]) if task != 'ifeval' or control_receipt else ARMS[task]
     for j, (key, (q, order)) in enumerate(test.items(), 1):
         x = None
         for strength in strengths:
@@ -214,22 +223,29 @@ def metrics(task, rows):
                              [dict(question_id=r['q'], response=r['response']) for r in rows])
 
 
-def score(task, final=False, *, positive=False):
+def score(task, final=False, *, positive=False, magnitude=1):
     folder = OUT/task
     spec = read(folder/'protocol.json')
     if read(folder/'vector.json')['protocol'] != digest(folder/'protocol.json'):
         raise ValueError(f'Changed {task} protocol')
     token = digest(folder/'vector.json')
+    if magnitude not in (1, 2) or (positive and magnitude != 1):
+        raise ValueError('Unsupported comparison')
+    receipt = token
+    arms = (0, -magnitude, magnitude)
+    if magnitude == 2:
+        receipt = double_receipt(task, token)
     rows, keys = [], []
     for key, (q, order) in spec['items'].items():
-        for s in (0, -1, 1):
+        for s in arms:
             path = answer_path(task, key, s)
             if not path.exists():
                 if final and not (positive and s == -1):
                     raise ValueError(f'Missing {path}')
                 continue
             row = read(path)
-            if (row['protocol'], row['key'], row['q'], row['order'], row['strength']) != (token, key, q, order, s):
+            if (row['protocol'], row['key'], row['q'], row['order'], row['strength']) != (
+                    receipt if s else token, key, q, order, s):
                 raise ValueError(f'Incompatible answer at {path}')
             rows.append(row)
             keys.append((key, s))
@@ -245,9 +261,9 @@ def score(task, final=False, *, positive=False):
                 values = [[scores[k, s][metric] for k in matched] for s in (0, 1)]
                 results[f'All available 0 → +1 {metric}'] = compare(*values, binary=isinstance(values[0][0], bool))
     for order in spec.get('orders', ['']):
-        for a, b in [(0, 1), (0, -1), (1, -1)]:
+        for a, b in [(0, magnitude), (0, -magnitude), (magnitude, -magnitude)]:
             matched = [key for key, (_, o) in spec['items'].items()
-                       if o == order and all((key, s) in scores for s in (0, -1, 1))]
+                       if o == order and all((key, s) in scores for s in arms)]
             if not matched:
                 continue
             for name in scores[matched[0], a]:
@@ -257,7 +273,8 @@ def score(task, final=False, *, positive=False):
                 label = f'{order} {a:+d} → {b:+d} {name}'.strip()
                 results[label] = compare(*values, binary=isinstance(values[0][0], bool))
     if final:
-        write_json(folder/('positive.json' if positive else 'paired.json'), dict(protocol=token, results=results,
+        target = (folder/'x2' if magnitude == 2 else folder)/('positive.json' if positive else 'paired.json')
+        write_json(target, dict(protocol=receipt, results=results,
                    scores=[dict(key=k, strength=s, metrics=m) for (k,s),m in scores.items()]))
     return results
 
@@ -324,12 +341,128 @@ def run(only=None, *, partial=False):
             subprocess.run([old.SCORER, '-u', __file__, action, task], env=env, check=True)
 
 
+DOUBLE = (-2, 2)
+
+
+def double_receipt(task, token, *, prepare=False):
+    path = OUT/task/'x2/protocol.json'
+    spec = dict(vector=token, strengths=list(DOUBLE), layer=8, baseline=0,
+                paired=digest(OUT/task/'paired.json'))
+    if prepare:
+        freeze(path, spec)
+    elif read(path) != spec:
+        raise ValueError(f'Changed {task} ×2 protocol')
+    return digest(path)
+
+
+def prepare_double(task, groups, hashes, parent, layer):
+    """Read the exact finished ×1 run. Never fit or regenerate a baseline here."""
+    folder = OUT/task
+    spec = read(folder/'protocol.json')
+    if task == 'ifeval':
+        root = sweep.OUT
+        expected = dict(benchmark=task, original_fit=digest(root/'fit.json'))
+        items = {q: [q, ''] for q in groups['test']}
+        paths = sweep.verified_clips({'test': groups['test']}, hashes)
+        count = len(groups['fit'])
+    else:
+        root = folder
+        expected, splits, paths = source(task)
+        items = splits['test']
+        count = len(splits['fit'])
+    expected.update(parent=parent, layer=layer, direction='terrified-minus-neutral', fit_at='first divergence',
+                    schedule='all answer predictions', strengths=list(ARMS[task]), items=items)
+    if spec != expected or len(items) != TOTAL[task] or layer != 8:
+        raise ValueError(f'Unexpected {task} layer, inputs or steering protocol')
+    receipt = digest(folder/'protocol.json')
+    vectors = load_vectors(root, parent if task == 'ifeval' else receipt, count)
+    vector = vectors[layer]
+    if read(folder/'vector.json') != dict(protocol=receipt, sha256=sweep.sha256(vector.numpy().tobytes()).hexdigest()):
+        raise ValueError(f'Changed {task} L08 vector')
+    token = digest(folder/'vector.json')
+    previous_run = read(folder/'paired.json')
+    expected_keys = {(key, s) for key in items for s in (-1, 0, 1)}
+    if (previous_run['protocol'] != token or
+            {(x['key'], x['strength']) for x in previous_run['scores']} != expected_keys):
+        raise ValueError(f'Incomplete {task} ×1 results')
+    double = double_receipt(task, token, prepare=True)
+    pending = 0
+    for key, (q, order) in items.items():
+        for s in (0, *DOUBLE):
+            path = answer_path(task, key, s)
+            if s and not path.exists():
+                pending += 1
+                continue
+            row = read(path)
+            if (row['protocol'], row['key'], row['q'], row['order'], row['strength']) != (
+                    double if s else token, key, q, order, s):
+                raise ValueError(f'Incompatible answer at {path}')
+    print(f'{task} L08 · {count} fit inputs reused · {len(items)} neutral answers reused · {pending} edits pending')
+    return items, paths, vector, double, pending
+
+
+def run_double(check=False):
+    import torch
+    bank, groups, hashes = sweep.plan()
+    if read(sweep.OUT/'protocol.json') != sweep.protocol(groups, torch.__version__):
+        raise ValueError('Incompatible Qwen2.5 sweep protocol')
+    parent = digest(sweep.OUT/'protocol.json')
+    layer = test_setup(groups)
+    if read(OUT/'selection.json') != dict(layer=layer, parent=parent,
+                                         selection=digest(sweep.OUT/'neutral/selection.json')):
+        raise ValueError('Changed Qwen2.5 selection')
+    plans = {task: prepare_double(task, groups, hashes, parent, layer) for task in ARMS}
+    if check:
+        return
+    if all(not plan[-1] and (OUT/task/'x2/paired.json').is_file() for task, plan in plans.items()):
+        print('All ×±2 edits already scored.')
+        return
+    env = os.environ.copy()
+    env.pop('PYTHONPATH', None)
+    with gpu(), torch.inference_mode():
+        seed()
+        model = None
+        for task, (items, paths, vector, receipt, pending) in plans.items():
+            if pending:
+                if model is None:
+                    model, processor = qwen.load_model()
+                    prompt = processor.apply_chat_template(qwen.conversation(ifeval.INSTRUCTION),
+                                                           tokenize=False, add_generation_prompt=True)
+                if vector.numel() != model.thinker.config.text_config.hidden_size:
+                    raise ValueError('Direction dimension differs from decoder width')
+
+                def inputs(key, style):
+                    return qwen.prepare_inputs(model, processor, paths[key, style], prompt)
+
+                scorer = ifeval.official_scorer(sweep.OUT/'release') if task == 'ifeval' else None
+                generate(task, model, processor, inputs, items, vector.to(model.device), receipt,
+                         layer, bank, scorer, strengths=DOUBLE)
+            subprocess.run([old.SCORER, '-u', __file__, 'x2-score', task], env=env, check=True)
+
+
+def double_summary():
+    print('Spoken Qwen2.5 · terrified L08 ×−2 and ×+2 · unadjusted tests on matched triples')
+    for task, n in TOTAL.items():
+        folder = OUT/task
+        counts = [len(list((folder/f'x{s:+d}').glob('*.json'))) for s in DOUBLE]
+        print(f'{task} ×−2 {counts[0]}/{n} · ×+2 {counts[1]}/{n} ({sum(counts)/(2*n):.1%})')
+        if sum(counts):
+            report(score(task, magnitude=2))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['run', 'summary', 'check', 'score', 'positive', 'score-positive', 'pause-reverse'])
+    parser.add_argument('action', choices=['run', 'summary', 'check', 'score', 'positive', 'score-positive', 'pause-reverse',
+                                           'x2', 'x2-check', 'x2-summary', 'x2-score'])
     parser.add_argument('task', nargs='?', choices=list(ARMS))
     args = parser.parse_args()
-    if args.action == 'pause-reverse':
+    if args.action in ('x2', 'x2-check'):
+        run_double(check=args.action == 'x2-check')
+    elif args.action == 'x2-summary':
+        double_summary()
+    elif args.action == 'x2-score':
+        report(score(args.task, final=True, magnitude=2))
+    elif args.action == 'pause-reverse':
         import torch
         from run_queues.qwen25_priority import pause_reverse
         _, groups, hashes = sweep.plan()

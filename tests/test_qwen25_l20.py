@@ -164,3 +164,65 @@ class L20(unittest.TestCase):
             l.run_task(*args)
             self.assertEqual(self.calls, [1, 0, 1])
             self.assertEqual(l.score('ifeval', final=True)['+1 → -1 strict_prompt']['n'], 2)
+
+    def test_double_reuses_saved_ifeval_controls_and_restarts_one_sign(self):
+        groups = self.prepare_sweep(8)
+        with (patch.object(sweep, 'verified_clips', return_value={('q', 'neutral'): 'wav'}),
+              patch.object(l.ifeval, 'official_scorer', return_value=None),
+              patch.object(l.qwen, 'prepare_inputs', return_value=self.inputs('q', 'neutral')),
+              patch.object(l.qwen, 'generate_tokens', side_effect=self.generate),
+              patch.object(l, 'instruction_score', side_effect=lambda _, text, __: self.scores(int(text) > 0)),
+              patch.dict(l.TOTAL, ifeval=1)):
+            l.run_task('ifeval', self.model, None, 'prompt', {'q': {}}, groups, {}, 'abc', 8)
+            l.score('ifeval', final=True)
+            root = l.OUT/'ifeval'
+            original = {p: digest(p) for p in root.rglob('*.json')}
+            items, _, vec, receipt, pending = l.prepare_double('ifeval', groups, {}, 'abc', 8)
+            self.assertEqual(pending, 2)
+            args = ('ifeval', self.model, None, self.inputs, items, vec, receipt, 8, {'q': {}})
+            l.generate(*args, strengths=l.DOUBLE)
+            self.assertEqual(self.calls, [1, -2, 2])
+            l.answer_path('ifeval', 'q', -2).unlink()
+            self.assertEqual(l.score('ifeval', magnitude=2), {})
+            self.assertEqual(l.prepare_double('ifeval', groups, {}, 'abc', 8)[-1], 1)
+            l.generate(*args, strengths=l.DOUBLE)
+            self.assertEqual(self.calls, [1, -2, 2, -2])
+            results = l.score('ifeval', final=True, magnitude=2)
+            self.assertEqual(results['+2 → -2 strict_prompt']['gain_pp'], -100)
+            self.assertEqual(results['+0 → -2 strict_instructions']['gain_pp'], 0)
+            self.assertEqual(results['+0 → +2 loose_prompt']['gain_pp'], 100)
+            self.assertEqual(original, {p: digest(p) for p in original})
+
+    def test_double_task_fits_and_orders(self):
+        for task in ('mathif', 'pbif'):
+            orders = ['tau+1', 'tau-1'] if task == 'pbif' else ['']
+            keys = {str(i): ['q', order] for i, order in enumerate(orders)}
+            paths = {(key, 'neutral'): 'wav' for key in keys}
+            def source(name):
+                return dict(benchmark=name, orders=orders), dict(fit={'fit': []}, test=keys), paths
+            def metrics(name, rows):
+                return [dict(constraints=float(row['strength'] < 0), all_seven=False) for row in rows]
+            with (patch.object(l, 'source', side_effect=source),
+                  patch.object(sweep, 'fit_pair', return_value=({}, 1, torch.ones(28, 2))),
+                  patch.object(l.qwen, 'prepare_inputs', return_value=self.inputs('q', 'neutral')),
+                  patch.object(l.qwen, 'generate_tokens', side_effect=self.generate),
+                  patch.object(l, 'metrics', side_effect=metrics), patch.dict(l.TOTAL, {task: len(keys)})):
+                l.run_task(task, self.model, None, 'prompt', {}, {}, {}, 'abc', 8)
+                l.score(task, final=True)
+                with patch.object(sweep, 'fit', side_effect=AssertionError('No refit')):
+                    items, _, vec, receipt, pending = l.prepare_double(task, {}, {}, 'abc', 8)
+                self.assertEqual(pending, 2*len(keys))
+                l.generate(task, self.model, None, self.inputs, items, vec, receipt, 8, strengths=l.DOUBLE)
+                results = l.score(task, final=True, magnitude=2)
+                for order in orders:
+                    label = f'{order} +2 → -2 constraints'.strip()
+                    self.assertEqual(results[label]['gain_pp'], 100)
+                    self.assertEqual(results[label]['n'], 1)
+                with self.assertRaisesRegex(ValueError, 'Unexpected'):
+                    l.prepare_double(task, {}, {}, 'abc', 20)
+                path = l.OUT/task/'fit.pt'
+                checkpoint = torch.load(path, weights_only=True)
+                checkpoint['total'][8] *= 2
+                torch.save(checkpoint, path)
+                with self.assertRaisesRegex(ValueError, 'direction'):
+                    l.prepare_double(task, {}, {}, 'abc', 8)
