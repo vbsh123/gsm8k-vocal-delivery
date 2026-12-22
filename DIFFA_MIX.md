@@ -16,7 +16,9 @@ Pack verifies all 12 directions and 24 signed single-vector controls. It saves t
 
 ## Queue on the Voxtral / Ultravox machine
 
-From the existing checkout, run `bash setup_diffa_mix.sh vox` to queue worker 2 of 2. It can wait in the background before the ZIP arrives. Upload the private `diffa-mix.zip` from the DIFFA host to `/workspace`. The queue waits for the Ultravox launcher to exit, extracts the archive to `/workspace/diffa-mix`, then runs the second half once the GPU is idle. This replaces the manual extraction and start steps for machine 2. Check progress from the checkout with `bash setup_diffa_mix.sh vox-summary`.
+For **transfer only**, use `bash setup_diffa_mix.sh vox-transfer` in the existing checkout and monitor with `bash setup_diffa_mix.sh vox-transfer-summary`. This waits for the same ZIP and GPU, runs all 24 transfer settings (5,432 answers), then exits. On the DIFFA host only run `pack`. The transfer launcher reserves the launch lock before waiting, so a pending `vox` queue will skip its split run. If a DIFFA worker has already acquired the launch lock the command reports that and leaves it running.
+
+For the balanced split, run `bash setup_diffa_mix.sh vox` to queue worker 2 of 2. It can wait in the background before the ZIP arrives. Upload the private `diffa-mix.zip` from the DIFFA host to `/workspace`. The queue waits for the Ultravox launcher to exit, extracts the archive to `/workspace/diffa-mix`, then runs the second half once the GPU is idle. This replaces the manual extraction and start steps for machine 2. Check progress from the checkout with `bash setup_diffa_mix.sh vox-summary`.
 
 ## Second or fresh machine
 

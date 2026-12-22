@@ -14,6 +14,17 @@ export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 HF_HUB_DOWNLOAD_TIMEOUT=180 HF_HUB_DI
 portable="$(dirname "$PWD")/diffa-mix"
 portable_out="$portable/outputs/diffa-mix-1024"
 case "$action" in
+    vox-transfer)
+        mkdir -p "$portable_out"
+        # Reserve the launch slot *before* waiting. A pending legacy vox-worker
+        # will fail its nonblocking launch check and exit without extracting.
+        exec 9>"$portable_out/launch.lock"
+        flock -n 9 || { echo "DIFFA already launching or running. No change. See $portable_out/run.log"; exit 1; }
+        exec 8>"$portable/queue.lock"
+        flock -n 8 || echo 'Reserved transfer only ahead of the pending split queue.'
+        nohup bash "$PWD/setup_diffa_mix.sh" vox-transfer-worker </dev/null >>"$portable_out/run.log" 2>&1 &
+        echo "DIFFA transfer only · 24 settings · 5,432 answers · PID $! · $portable_out/run.log"
+        exit ;;
     vox)
         mkdir -p "$portable_out"
         exec 8>"$portable/queue.lock"
@@ -21,8 +32,15 @@ case "$action" in
         nohup bash "$PWD/setup_diffa_mix.sh" vox-worker </dev/null >>"$portable_out/run.log" 2>&1 &
         echo "DIFFA mix 2/2 queue PID $! · $portable_out/run.log"
         exit ;;
-    vox-worker)
-        flock -n 8 || exit 1
+    vox-worker|vox-transfer-worker)
+        if [[ "$action" == vox-transfer-worker ]]; then
+            flock -n 9 || exit 1
+            set -- transfer 1/1
+        else
+            flock -n 8 || exit 1
+            set -- all 2/2
+        fi
+        echo "Requested DIFFA $*"
         archive="$(dirname "$PWD")/diffa-mix.zip"
         echo "Waiting for $archive"
         until python3 -m zipfile -t "$archive" >/dev/null 2>&1; do sleep 30; done
@@ -31,13 +49,22 @@ case "$action" in
             echo 'Waiting for Ultravox to release the GPU.'
             flock "$sweep/launch.lock" true
         fi
-        exec 9>"$portable_out/launch.lock"
-        flock -n 9 || { echo 'DIFFA mix already started.'; exit 0; }
+        if [[ "$action" == vox-transfer-worker ]]; then
+            # Let a previously queued split worker finish checking the same
+            # ZIP and drop its queue lock before we extract anything.
+            flock 8
+        else
+            exec 9>"$portable_out/launch.lock"
+            flock -n 9 || { echo 'Another DIFFA job reserved the launch slot. Skipping split run.'; exit 0; }
+        fi
         python3 -m zipfile -e "$archive" "$portable"
-        exec bash "$portable/setup_diffa_mix.sh" worker all 2/2 ;;
-    vox-summary)
+        exec bash "$portable/setup_diffa_mix.sh" worker "$@" ;;
+    vox-summary|vox-transfer-summary)
         if [[ -f "$portable_out/run.log" ]]; then tail -n 6 "$portable_out/run.log"; fi
         if [[ -s "$portable_out/inputs.json" ]]; then
+            if [[ "$action" == vox-transfer-summary ]]; then
+                exec python3 "$portable/diffa_mix.py" summary transfer 1/1 "$@"
+            fi
             exec python3 "$portable/diffa_mix.py" summary all 2/2 "$@"
         fi
         echo "Waiting for inputs in $portable_out"
@@ -58,7 +85,7 @@ case "$action" in
             exit
         fi ;;
     worker) action=run ;;
-    *) echo "Usage: bash setup_diffa_mix.sh pack|plan|check|start|summary|vox|vox-summary [all|transfer|compose] [1/2]"; exit 2 ;;
+    *) echo "Usage: bash setup_diffa_mix.sh pack|plan|check|start|summary|vox|vox-summary|vox-transfer|vox-transfer-summary [all|transfer|compose] [1/2]"; exit 2 ;;
 esac
 echo "DIFFA mix $action $* · $(date -u)"
 base=/workspace/gsm8k-vocal-delivery
