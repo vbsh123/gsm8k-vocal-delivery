@@ -56,12 +56,12 @@ class L20(unittest.TestCase):
         self.assertFalse(any(layer._forward_hooks for layer in self.model.thinker.model.layers))
         self.assertEqual(l.read(l.answer_path('mathif', 'abc', -1))['response'], '-1')
 
-    def prepare_sweep(self, winner):
+    def prepare_sweep(self, winner, receipt="abc"):
         pair = ({}, 1, torch.ones(28, 2))
         with patch.object(sweep, 'fit_pair', return_value=pair):
-            sweep.fit(self.model, None, None, ['fit'], 'abc')
+            sweep.fit(self.model, None, None, ['fit'], receipt)
         data = dict(q='q', start='neutral', response='ok', scores=self.scores(False))
-        write_json(sweep.OUT/'neutral/controls/q.json', dict(data, protocol='abc'))
+        write_json(sweep.OUT/'neutral/controls/q.json', dict(data, protocol=receipt))
         dev = sweep.OUT/'neutral/dev/paired.json'
         write_json(dev, {i: {mode: dict(n=128, steered_correct=60 + int(i == winner))
                              for mode in ('strict_prompt', 'loose_prompt')} for i in sweep.LAYERS})
@@ -226,3 +226,63 @@ class L20(unittest.TestCase):
                 torch.save(checkpoint, path)
                 with self.assertRaisesRegex(ValueError, 'direction'):
                     l.prepare_double(task, {}, {}, 'abc', 8)
+
+    def test_exploratory_layers_wait_resume_and_preserve_winner(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import nullcontext, redirect_stdout
+        from io import StringIO
+        from threading import Event
+        import qwen25_layers as layers
+
+        groups = dict(fit=['fit'], dev=list(range(128)), test=['q'])
+        path = sweep.OUT/'protocol.json'
+        write_json(path, sweep.protocol(groups, torch.__version__))
+        receipt = digest(path)
+        self.assertEqual(self.prepare_sweep(8, receipt), groups)
+        original = {p: digest(p) for p in sweep.OUT.rglob('*') if p.is_file()}
+        processor = NS(apply_chat_template=lambda *a, **kw: 'prompt')
+        waiting = Event()
+
+        def wait(path, wait=False):
+            self.assertEqual(path, l.OUT/'x2/worker.lock')
+            self.assertTrue(wait)
+            waiting.set()
+            return sweep.lock(path, wait=wait)
+
+        def generate(model, processor, x, budget):
+            active = [i for i, layer in enumerate(model.thinker.model.layers) if layer._forward_hooks]
+            self.assertEqual(len(active), 1)
+            i = active[0]
+            h, _ = self.model.thinker.model.layers[i](torch.zeros(1, 4, 2))
+            self.assertEqual(h[0, -1, 0].item(), -1)
+            self.calls.append(i)
+            return str(i), [7]
+
+        with (patch.object(sweep, 'plan', return_value=({'q': {}}, groups, {})),
+              patch.object(sweep, 'verified_clips', return_value={('q', 'neutral'): 'wav'}),
+              patch.object(l.ifeval, 'official_scorer', return_value=None),
+              patch.object(layers, 'lock', side_effect=wait),
+              patch.object(layers, 'gpu', side_effect=nullcontext) as gpu,
+              patch.object(layers, 'seed'),
+              patch.object(l.qwen, 'load_model', return_value=(self.model, processor)),
+              patch.object(l.qwen, 'prepare_inputs', return_value=self.inputs('q', 'neutral')),
+              patch.object(l.qwen, 'generate_tokens', side_effect=generate),
+              patch.object(sweep, 'instruction_score', return_value=self.scores(True)),
+              redirect_stdout(StringIO())):
+            layers.run(check=True)
+            folder = sweep.OUT/'neutral'/layers.PHASE
+            write_json(folder/'L00/q.json', dict(l.read(folder/'L08/q.json'), layer=0))
+            with ThreadPoolExecutor(1) as pool:
+                with sweep.lock(l.OUT/'x2/worker.lock'):
+                    worker = pool.submit(layers.run)
+                    self.assertTrue(waiting.wait(5))
+                    gpu.assert_not_called()
+                worker.result(timeout=20)
+            layers.run()
+            gpu.assert_called_once()
+            self.assertEqual(self.calls, [i for i in range(28) if i not in (0, 8)])
+            self.assertEqual(len(l.read(folder/'paired.json')), 28)
+            self.assertEqual(original, {p: digest(p) for p in original})
+            (sweep.OUT/'neutral/controls/q.json').unlink()
+            with self.assertRaisesRegex(ValueError, 'Missing original neutral'):
+                layers.run(check=True)
