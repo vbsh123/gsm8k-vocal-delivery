@@ -20,6 +20,12 @@ For **transfer only**, use `bash setup_diffa_mix.sh vox-transfer` in the existin
 
 For the balanced split, run `bash setup_diffa_mix.sh vox` to queue worker 2 of 2. It can wait in the background before the ZIP arrives. Upload the private `diffa-mix.zip` from the DIFFA host to `/workspace`. The queue waits for the Ultravox launcher to exit, extracts the archive to `/workspace/diffa-mix`, then runs the second half once the GPU is idle. This replaces the manual extraction and start steps for machine 2. Check progress from the checkout with `bash setup_diffa_mix.sh vox-summary`.
 
+## Composition on the Kimi / Qwen2.5 machine
+
+Run `bash setup_diffa_mix.sh kimi-compose` from the existing checkout. This runs DIFFA-2 on this host. Upload the **same** private `diffa-mix.zip` used for Voxtral to `/workspace`. The queue waits for the archive, the Qwen2.5 refit worker and an idle GPU. It reuses the local DIFFA environment when available and downloads missing weights to `/dev/shm` by default. Results persist in `/workspace/diffa-mix/outputs/diffa-mix-1024`.
+
+Check progress with `bash setup_diffa_mix.sh kimi-compose-summary`. Add `--details` for paired comparisons with each signed component. The worker stops after all 54 composition settings (12,222 answers). Use the same launch command to resume. This queue pairs with `vox-transfer`. Running a balanced split as well would duplicate work.
+
 ## Second or fresh machine
 
 ```bash

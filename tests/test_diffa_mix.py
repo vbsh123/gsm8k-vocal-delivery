@@ -35,6 +35,15 @@ class MixTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mix.schedule('all', bad)
 
+    def test_dedicated_hosts_partition(self):
+        transfer = mix.schedule('transfer', '1/1')
+        compose = mix.schedule('compose', '1/1')
+        self.assertTrue(all(a.source != a.target and not a.second for a in transfer))
+        self.assertTrue(all(a.source == a.target and a.second for a in compose))
+        self.assertEqual(len(compose), 54)
+        self.assertEqual(sum(mix.SIZES[a.target] for a in compose), 12222)
+        self.assertCountEqual(transfer + compose, mix.schedule('all', '1/1'))
+
     def test_signs_and_sources(self):
         data = {t: dict(vectors={'angry': dict(values=[v] * 4096), 'happy': dict(values=[1] * 4096)})
                 for t, v in [('ifeval', 3), ('mathif', 4)]}
