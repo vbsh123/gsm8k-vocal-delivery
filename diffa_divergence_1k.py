@@ -96,8 +96,9 @@ def cohort(task):
     return Cohort(task, run, plan, settings, ref, paths, records, orders, control)
 
 
-def collect(model, decoder, data, emotion, receipt):
-    root = folder(data.task, emotion)
+def collect(model, decoder, data, emotion, receipt, *, root=None):
+    if root is None:
+        root = folder(data.task, emotion)
     pairs = data.rows('collection_ids')
     events, grouped = {}, {}
     for i, r in enumerate(pairs, 1):
