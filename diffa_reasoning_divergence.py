@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 import os
+import random
 
 import torch
 
@@ -17,21 +18,40 @@ from v2.utils import ROOT, atomic_bytes, digest, freeze, gpu, lock, write_json
 OUT = ROOT / 'outputs/diffa-reasoning-written-512-divergence'
 ORIGINAL = ROOT / 'outputs/diffa-happy-winners'
 EXPORT = ROOT.parent / 'diffa-original-cohorts.json'
-SIZES = dict(gsm8k=(425, 718), multiarith=(290, 290), bbh3=(125, 125), bbh5=(125, 125))
+SIZES = dict(gsm8k=(659, 660), multiarith=(290, 290), bbh3=(125, 125), bbh5=(125, 125))
 EMOTIONS = ('angry', 'happy', 'sad', 'terrified')
 JOBS = [(t, e) for e in EMOTIONS for t in SIZES]
 BENCH = dict(gsm8k=gsm8k, multiarith=multiarith, bbh3=bbh, bbh5=bbh)
 OBJECTS = dict(bbh3='three', bbh5='five')
 # Ordered fit questions, then held-out questions and their scoring references.
 EXPECTED = {
-    'gsm8k': '780df90f721a9df4774a01529ad96e0cb237e1135f4c18645cda677241873a85',
+    'gsm8k': '0268fb0bedf7dfc6bcd105a5feb3105dc3e54284cb735137a511df7fffa3b741',
     'multiarith': '93ece0892903e6ff951dd2ecb44a3c980e0f6e1bf3ef15c71712abb694b0480a',
     'bbh3': '32c0a3047de7543d27406251db9012c600b88d4a6e4cd990f28810eeb9d8e955',
     'bbh5': '0e6fa4d24f3b9ad220c5e867f4215077cc2b86db60e3e68797bffd614bbaa3f1',
 }
 
 
+def task_root(task):
+    # Keep the original 425/718 run intact, including its controls and fitted vectors.
+    return OUT / ('gsm8k-full-659-660' if task == 'gsm8k' else task)
+
+
+def full_gsm8k():
+    rows = (read(ROOT / 'data/jenny_math_question_supplement.json')['gsm8k']
+            + read(ROOT / 'kimi_gsm8k_questions.json')['questions'])
+    bank = {r['question_id']: r for r in rows}
+    if len(rows) != 1319 or set(bank) != {f'gsm8k_test_{i:05d}' for i in range(1319)}:
+        raise ValueError('Expected the full GSM8K test split')
+    ids = sorted(bank)
+    random.Random(42).shuffle(ids)
+    half = len(ids) // 2
+    return dict(collection_ids=ids[:half], test_ids=ids[half:], bank=bank)
+
+
 def original(task):
+    if task == 'gsm8k':
+        return full_gsm8k()
     path = ORIGINAL / task / 'run_config.json'
     if path.exists():
         cfg = read(path)
@@ -75,7 +95,7 @@ class Run:
 
     @property
     def root(self):
-        return OUT / self.task
+        return task_root(self.task)
 
     def rows(self, split):
         return [dict(question_id=q, order='', style='neutral',
@@ -144,7 +164,7 @@ def prepare():
     settings = dict(reference.settings, budget=512)
     runs = {}
     for task in SIZES:
-        path = OUT / task / 'plan.json'
+        path = task_root(task) / 'plan.json'
         source = read(path) if path.exists() else original(task)
         plan = make_plan(task, source, settings, reference.paths)
         freeze(path, plan)
@@ -190,7 +210,7 @@ def summary():
             print(status, '·', ''.join(deque(f, maxlen=2)).strip())
     done = total = 0
     for task, (fit, test) in SIZES.items():
-        root = OUT / task
+        root = task_root(task)
         print(f"{task} neutral {len(list((root/'neutral/answers').glob('*.json')))}/{test}")
         for emotion in EMOTIONS:
             folder = root / emotion
@@ -220,6 +240,7 @@ if __name__ == '__main__':
         summary()
     elif action == 'start':
         prepare()
+        print('GSM8K full split · 659 fit / 660 held out · seed 42')
         divergence.pilot.start(OUT, __file__, 'DIFFA written reasoning L31 ×+1')
     else:
         worker()

@@ -32,7 +32,20 @@ class ReasoningTests(TestCase):
         self.assertEqual(set(run.SIZES), {'gsm8k', 'multiarith', 'bbh3', 'bbh5'})
         self.assertEqual(set(run.EMOTIONS), {'angry', 'happy', 'sad', 'terrified'})
         self.assertEqual(len(set(run.JOBS)), 16)
-        self.assertEqual(sum(run.SIZES[t][1] for t, e in run.JOBS), 5032)
+        self.assertEqual(sum(run.SIZES[t][1] for t, e in run.JOBS), 4800)
+
+    def test_full_gsm8k_split_and_isolated_resume(self):
+        source = run.original('gsm8k')
+        fit, test = source['collection_ids'], source['test_ids']
+        self.assertEqual((len(fit), len(test)), (659, 660))
+        self.assertEqual(set(fit + test), {f'gsm8k_test_{i:05d}' for i in range(1319)})
+        self.assertEqual(len({' '.join(r['question'].split()) for r in source['bank'].values()}), 1319)
+        self.assertEqual(fit, run.full_gsm8k()['collection_ids'])
+        plan = run.make_plan('gsm8k', source, {}, self.paths)
+        self.assertEqual(plan, run.make_plan('gsm8k', plan, {}, self.paths))
+        self.assertNotEqual(run.Run('gsm8k', plan, self.paths).root, run.OUT / 'gsm8k')
+        for task in ('multiarith', 'bbh3', 'bbh5'):
+            self.assertEqual(run.task_root(task), run.OUT / task)
 
     def plan(self, task):
         b = self.source['bank']['b']
