@@ -102,6 +102,10 @@ class Run:
                      prompt=self.plan['instruction'] + '\n\n' + self.plan['bank'][q]['question'])
                 for q in self.plan[split]]
 
+    def treatment(self, arm):
+        # Input audio style and optional direction fitted against neutral.
+        return 'neutral', None if arm == 'neutral' else arm
+
     def score(self, answers, live=False):
         rows = [dict(a['record'], response=a['response']) for a in answers]
         cache = self.root / ('live-release' if live else 'release')
@@ -110,15 +114,17 @@ class Run:
     def answers(self, arm, model=None, live=False):
         folder = self.root / arm
         receipt = digest(folder / 'protocol.json')
-        vector = None if arm == 'neutral' else digest(folder / 'direction.pt')
+        style, emotion = self.treatment(arm)
+        vector = digest(folder / 'direction.pt') if emotion else None
         rows = self.rows('test_ids')
         saved = []
         for i, r in enumerate(rows, 1):
+            r = dict(r, style=style)
             path = folder / 'answers' / (row_id(r) + '.json')
             if not path.exists():
                 if live:
                     continue
-                result = model.generate(self.paths['neutral'], r['prompt'])
+                result = model.generate(self.paths[style], r['prompt'])
                 write_json(path, dict(record=r, protocol=receipt, vector=vector, **result))
                 if i % 10 == 0 or i == len(rows):
                     print(f'{self.task} {arm} {i}/{len(rows)} ({i/len(rows):.1%})')
@@ -147,11 +153,12 @@ class Run:
     def generate(self, model, decoder, arm):
         folder = self.root / arm
         protocol = folder / 'protocol.json'
+        _, emotion = self.treatment(arm)
         freeze(protocol, dict(plan=digest(self.root / 'plan.json'), arm=arm,
-                              sign=None if arm == 'neutral' else arm + '-neutral'))
+                              sign=emotion + '-neutral' if emotion else None))
         steering = nullcontext()
-        if arm != 'neutral':
-            direction = divergence.collect(model, decoder, self, arm, digest(protocol), root=folder)
+        if emotion:
+            direction = divergence.collect(model, decoder, self, emotion, digest(protocol), root=folder)
             steering = model.steer(31, direction, 1.0)
         with steering:
             answers = self.answers(arm, model)
