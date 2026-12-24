@@ -34,6 +34,33 @@ class ExtraReasoningTests(TestCase):
         with self.assertRaisesRegex(ValueError, 'Conflicting'):
             extra.split('asdiv', data.replace('5 (pens)', '6 (pens)', 1))
 
+    def test_gsm1k_arrow_split(self):
+        import pyarrow as pa
+        table = pa.table({'question': ['one?', 'two?', 'three?'], 'answer': [1, 2, 3]})
+        buf = pa.BufferOutputStream()
+        with pa.ipc.new_stream(buf, table.schema) as writer:
+            writer.write_table(table)
+        data = buf.getvalue().to_pybytes()
+        result = extra.split('gsm1k', data)
+        self.assertEqual(result, extra.split('gsm1k', data))
+        self.assertEqual(len(result['test_ids']), 2)
+        self.assertEqual(result['bank'][result['collection_ids'][0]], {'question': 'two?'})
+        for q in result['test_ids']:
+            self.assertEqual(result['bank'][q]['answer'], str(1 + int(q.split('_')[-1])))
+
+    def test_math500_all_answers_without_solutions(self):
+        rows = [('one', '-2'), ('two', '0'), ('three', r'\frac{3}{5}'), ('four [asy]x[/asy]', '5')]
+        data = '\n'.join(json.dumps(dict(problem=q, answer=a, solution='hidden')) for q, a in rows)
+        result = extra.split('math500', data.encode())
+        self.assertFalse(result['excluded'])
+        self.assertEqual(len(result['test_ids']), 2)
+        for i, (question, gold) in enumerate(rows):
+            q = f'math500_{i:04d}'
+            expected = dict(question=question)
+            if q in result['test_ids']:
+                expected['answer'] = gold
+            self.assertEqual(result['bank'][q], expected)
+
     def test_signed_bbh_split(self):
         data = json.dumps(dict(examples=[dict(input=f'(-{i} * 2) =', target=str(-2*i))
                                          for i in range(1, 251)]))

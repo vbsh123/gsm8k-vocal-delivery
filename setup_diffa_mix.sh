@@ -15,6 +15,30 @@ base=/workspace/gsm8k-vocal-delivery
 portable="$(dirname "$PWD")/diffa-mix"
 portable_out="$portable/outputs/diffa-mix-1024"
 case "$action" in
+    kimi-pilot-summary|kimi-pilot-plan)
+        if [[ "$action" == kimi-pilot-summary ]]; then
+            if [[ -f "$portable_out/ifeval-pilot100/run.log" ]]; then tail -3 "$portable_out/ifeval-pilot100/run.log"; fi
+            exec python3 diffa_ifeval_pilots.py summary "$@"
+        fi
+        exec python3 diffa_ifeval_pilots.py plan ;;
+    kimi-pilot)
+        pilot="$portable_out/ifeval-pilot100"
+        mkdir -p "$pilot"
+        exec 7>"$pilot/launch.lock"
+        flock -n 7 || { echo "Already queued. See $pilot/run.log"; exit 0; }
+        python3 diffa_ifeval_pilots.py switch
+        nohup bash "$PWD/setup_diffa_mix.sh" kimi-pilot-worker </dev/null >>"$pilot/run.log" 2>&1 &
+        echo "DIFFA IFEval pilots PID $! · $pilot/run.log"
+        exit ;;
+    kimi-pilot-worker)
+        flock -n 7 || exit 1
+        exec 9>"$portable_out/launch.lock"
+        flock 9
+        base="$PWD"
+        cd "$portable"
+        out="$portable_out"
+        export MIX_HF_HOME="${MIX_HF_HOME:-/dev/shm/diffa-mix-$UID}"
+        export NLTK_DATA="$base/outputs/qwen25-spoken-ifeval-1024-reverse-dev128/nltk:${NLTK_DATA:-}" ;;
     vox-transfer|kimi-compose)
         mkdir -p "$portable_out"
         # Reserve the launch slot *before* waiting. A pending legacy vox-worker
@@ -106,7 +130,7 @@ case "$action" in
             exit
         fi ;;
     worker) action=run ;;
-    *) echo "Usage: bash setup_diffa_mix.sh pack|plan|check|start|summary|vox|vox-summary|vox-transfer|vox-transfer-summary|kimi-compose|kimi-compose-summary [all|transfer|compose] [1/2]"; exit 2 ;;
+    *) echo "Usage: bash setup_diffa_mix.sh pack|plan|check|start|summary|vox|vox-summary|vox-transfer|vox-transfer-summary|kimi-compose|kimi-compose-summary|kimi-pilot|kimi-pilot-plan|kimi-pilot-summary [all|transfer|compose] [1/2]"; exit 2 ;;
 esac
 echo "DIFFA mix $action $* · $(date -u)"
 py="$PWD/.venv-diffa/bin/python"
@@ -181,4 +205,7 @@ from src.modeling_DIFFA import DIFFAModel
 from src.fast_dllm.model.modeling_llada import LLaDAModelLM
 from peft import get_peft_model
 PY
+if [[ "$action" == kimi-pilot-worker ]]; then
+    exec "$py" -u "$base/diffa_ifeval_pilots.py" run
+fi
 exec "$py" -u diffa_mix.py "$action" "$@"
