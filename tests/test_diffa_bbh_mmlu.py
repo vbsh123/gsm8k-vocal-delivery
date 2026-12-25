@@ -109,3 +109,59 @@ class AlternatingTests(TestCase):
             self.assertEqual([c.args[0] for c in model.generate.call_args_list],['n','a','n'])
             self.assertTrue(all('Test\nOptions:' in c.args[1] for c in model.generate.call_args_list))
             self.assertEqual(model.steer.call_args.args[::2],(31,1.0))
+
+    def test_emotions_use_matching_audio_and_same_task_neutral_without_rerunning_controls(self):
+        with TemporaryDirectory() as tmp, patch.object(m, 'ROUND2', Path(tmp)/'round2'), \
+                patch.object(m, 'FOLLOWUP', Path(tmp)/'new'), patch.object(m, 'OUT', Path(tmp)/'new'), \
+                patch.object(m.divergence, 'cohort') as cohort, patch.object(m, 'original_plan') as plan, \
+                patch.object(m.divergence.pilot, 'measure', return_value=dict(step=1, delta=torch.ones(4096))) as measure, \
+                redirect_stdout(StringIO()) as output:
+            ref = cohort.return_value
+            ref.paths = {e: Path(tmp)/e for e in ('neutral', *m.STYLES)}
+            for style, path in ref.paths.items():
+                path.write_text(style)
+            plan.side_effect = lambda task, *_: dict(task=task, instruction=m.CHOICE, collection_ids=['fit'],
+                test_ids=['test'], excluded={}, bank={'fit': dict(question='Fit'),
+                'test': dict(question='Test\nOptions:\n(A) red\n(B) blue\n(C) grey\n(D) green', answer='(A)')})
+            neutral = {'test': {'strict-match': False, 'flexible-extract': False, 'format-compliant': True}}
+            with patch.object(m, 'OUT', m.ROUND2):
+                for task in m.TASKS:
+                    old = m.AlternatingRun(task, plan(task), ref.paths)
+                    m.freeze(old.root/'plan.json', old.plan)
+                    m.freeze(old.root/'scorer.json', {})
+                    m.freeze(old.root/'neutral/metrics.json', neutral)
+                    protocol = old.root/'neutral/protocol.json'
+                    m.freeze(protocol, dict(plan=m.digest(old.root/'plan.json'), arm='neutral', sign=None))
+                    row = old.rows('test_ids')[0]
+                    (old.root/'neutral/scores.jsonl').write_text(json.dumps(
+                        dict(record=row, response='The answer is (B).', protocol=m.digest(protocol),
+                             vector=None, metrics=neutral['test'])))
+            runs = m.prepare()
+            self.assertEqual([(r.task, r.plan['emotion']) for r in runs],
+                             [(t,e) for e in ('happy','sad','terrified') for t in
+                              ('tracking_shuffled_objects_three_objects','philosophy')])
+            for r in runs:
+                style = r.plan['emotion']
+                self.assertEqual(r.jobs, ['natural-'+style, 'steered-'+style])
+                self.assertEqual(m.read(r.root/'neutral/metrics.json'), neutral)
+                self.assertEqual(r.treatment(r.jobs[0]), [style, None])
+                self.assertEqual(r.treatment(r.jobs[1]), ['neutral', style])
+            model = MagicMock()
+            model.generate.return_value = dict(response='The answer is (A).')
+            for r in runs[1::2]:
+                for arm in r.jobs:
+                    r.generate(model, None, arm)
+                summary = m.read(r.root/r.jobs[1]/'paired-summary.json')
+                self.assertEqual(set(summary), {'neutral', r.jobs[0]})
+                self.assertEqual(summary['neutral']['strict-match']['wins'], 1)
+                self.assertEqual(summary[r.jobs[0]]['strict-match']['wins'], 0)
+                r.generate(model, None, r.jobs[1])
+            self.assertEqual([c.args[-1] for c in measure.call_args_list], list(m.STYLES))
+            self.assertEqual([c.args[0].name for c in model.generate.call_args_list],
+                             ['happy','neutral','sad','neutral','terrified','neutral'])
+            m.summary()
+            self.assertIn('6/12 answers (50.0%), 6 settings scored', output.getvalue())
+            bad = m.ROUND2/'philosophy/neutral/scores.jsonl'
+            bad.write_text(bad.read_text().replace('Test', 'Changed'))
+            with self.assertRaisesRegex(ValueError, 'Incompatible neutral'):
+                m.prepare()

@@ -141,8 +141,12 @@ class ExtraRun(Run):
     def root(self):
         return OUT / self.task
 
+    @property
+    def arms(self):
+        return self.plan.get('arms', ARMS)
+
     def treatment(self, arm):
-        return ARMS[arm]
+        return self.arms[arm]
 
     def score(self, answers, live=False):
         cache = self.root / ('live-release' if live else 'release')
@@ -163,7 +167,7 @@ class ExtraRun(Run):
                 json.dumps(dict(a, metrics=m)) + '\n' for a, m in zip(answers, metrics, strict=True)).encode())
             freeze(folder / 'metrics.json', scores)
         stats = {}
-        for ref in ARMS:
+        for ref in self.arms:
             if ref == arm:
                 break
             # Audio styles have different row hashes. Pair on the frozen question ID.

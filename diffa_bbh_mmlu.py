@@ -14,6 +14,10 @@ from v2.scoring import HarnessTaskScorer
 from v2.utils import ROOT, digest, freeze, gpu, lock, release_file
 
 OUT = ROOT / 'outputs/diffa-bbh-mmlu-written-512'
+ROUND2 = ROOT / 'outputs/diffa-bbh-mmlu-round2-written-512'
+FOLLOWUP = ROOT / 'outputs/diffa-bbh-mmlu-emotions-written-512'
+TASKS = ('tracking_shuffled_objects_three_objects', 'philosophy')
+STYLES = ('happy', 'sad', 'terrified')
 MMLU_REV = 'c30699e8356da336a370243923dbaf21066bb9fe'
 BBH = {
     'tracking_shuffled_objects_five_objects': (250, '2063a46a4fb484236ed4310523606543a3e1dd4a4dc34eda65d407910ece25a5'),
@@ -178,7 +182,13 @@ class AlternatingRun(ExtraRun):
 
     @property
     def root(self):
+        if 'emotion' in self.plan:
+            return FOLLOWUP/self.plan['emotion']/self.task
         return OUT/self.task
+
+    @property
+    def jobs(self):
+        return [arm for arm in self.arms if arm != 'neutral' or 'emotion' not in self.plan]
 
     def score(self, answers, live=False):
         items = [self.plan['bank'][a['record']['question_id']] for a in answers]
@@ -191,24 +201,72 @@ class AlternatingRun(ExtraRun):
                  'format-compliant': format_ok(self.task, items[i], s)} for i, s in enumerate(responses)]
 
 
+def original_plan(task, ref, folder):
+    url, name, _, checksum = source(task)
+    data = release_file(folder/'sources'/name, url, checksum)
+    return dict(**split(task, data), task=task, source=url, sha256=checksum,
+                instruction=YES_NO.get(task, CHOICE),
+                placement='flipped', seed=42, settings=dict(ref.settings, budget=512),
+                audio={s: digest(ref.paths[s]) for s in ('neutral','angry')},
+                arms={a: list(spec) for a,spec in ARMS.items()},
+                fit='first-eligible-proposal-difference-v1', history='neutral',
+                group='answer', schedule='all', layer=31, strength=1, scorer='bbh-harness-mmlu-generated-v1')
+
+
+def controls(task, ref):
+    """Reconstruct the round-two protocol and check the exact neutral test records."""
+    plan = original_plan(task, ref, ROUND2)
+    source = ROUND2/task
+    if read(source/'plan.json') != plan:
+        raise ValueError(f'Round-two split, prompts, recordings or settings changed for {task}')
+    protocol = source/'neutral/protocol.json'
+    if read(protocol) != dict(plan=digest(source/'plan.json'), arm='neutral', sign=None):
+        raise ValueError(f'Unexpected neutral protocol for {task}')
+    receipt = digest(protocol)
+    rows = AlternatingRun(task, plan, ref.paths).rows('test_ids')
+    scores = {}
+    with (source/'neutral/scores.jsonl').open() as f:
+        for r, line in zip(rows, f, strict=True):
+            answer = json.loads(line)
+            if (answer['record'] != r or answer['protocol'] != receipt or answer['vector'] is not None
+                    or not isinstance(answer['response'], str)):
+                raise ValueError(f'Incompatible neutral record for {task} {r["question_id"]}')
+            scores[r['question_id']] = answer['metrics']
+    if scores != read(source/'neutral/metrics.json'):
+        raise ValueError(f'Neutral scores changed for {task}')
+    return plan, scores
+
+
+def followup_runs(ref):
+    originals = {t: controls(t, ref) for t in TASKS}
+    for emotion in STYLES:
+        for task in TASKS:
+            original, scores = originals[task]
+            arms = {'neutral': ['neutral', None], 'natural-'+emotion: [emotion, None],
+                    'steered-'+emotion: ['neutral', emotion]}
+            plan = dict(original, emotion=emotion, arms=arms,
+                        audio={s: digest(ref.paths[s]) for s in ('neutral', emotion)},
+                        neutral_source=digest(ROUND2/task/'neutral/scores.jsonl'))
+            run = AlternatingRun(task, plan, ref.paths)
+            freeze(run.root/'neutral/metrics.json', scores)
+            if task in ALL_BBH:
+                freeze(run.root/'scorer.json', read(ROUND2/task/'scorer.json'))
+            yield run
+
+
 def prepare():
     ref = divergence.cohort('ifeval')
-    runs = []
-    for task in ORDER:
-        url, name, _, checksum = source(task)
-        data = release_file(OUT/'sources'/name, url, checksum)
-        plan = dict(**split(task, data), task=task, source=url, sha256=checksum,
-                    instruction=YES_NO.get(task, CHOICE),
-                    placement='flipped', seed=42, settings=dict(ref.settings, budget=512),
-                    audio={s: digest(ref.paths[s]) for s in ('neutral','angry')},
-                    arms={a: list(spec) for a,spec in ARMS.items()},
-                    fit='first-eligible-proposal-difference-v1', history='neutral',
-                    group='answer', schedule='all', layer=31, strength=1, scorer='bbh-harness-mmlu-generated-v1')
-        run = AlternatingRun(task, plan, ref.paths)
-        freeze(run.root/'plan.json',plan)
-        print(f"{task}: {len(plan['collection_ids'])} fit / {len(plan['test_ids'])} test, "
-              f"{len(plan['excluded'])} duplicates removed")
-        runs.append(run)
+    if OUT == FOLLOWUP:
+        runs = list(followup_runs(ref))
+    else:
+        runs = [AlternatingRun(t, original_plan(t, ref, OUT), ref.paths) for t in ORDER]
+    for run in runs:
+        plan = run.plan
+        freeze(run.root/'plan.json', plan)
+        print(f"{run.task} {plan.get('emotion', 'angry')}: {len(plan['collection_ids'])} fit / "
+              f"{len(plan['test_ids'])} test, {len(plan['excluded'])} duplicates removed")
+    if OUT == FOLLOWUP:
+        print('Reusing round-two neutral scores. Only natural audio and +1 steering will run.')
     return runs
 
 
@@ -223,12 +281,12 @@ def worker():
             result, = run.score([dict(record=row, response=f'The answer is {gold}.')])
             if not all(result.values()):
                 raise ValueError(f'Scorer failed on {run.task}: {result}')
-        pending = [(run, arm) for run in runs for arm in ARMS
+        pending = [(run, arm) for run in runs for arm in run.jobs
                    if not (run.root/arm/'paired-summary.json').exists()
                    or not (run.root/arm/'metrics.json').exists()
                    or len(run.answers(arm, live=True)) != len(run.plan['test_ids'])]
         if not pending:
-            print(f'All {len(runs)} benchmarks complete.')
+            print(f'All {len(runs)} task/emotion pairs complete.')
             return
         print('Scorers ready. Waiting for GPU.')
         with gpu(), torch.inference_mode():
@@ -238,11 +296,12 @@ def worker():
                     raise ValueError('DIFFA decoder or checkpoint mismatch')
                 print(run.task, arm)
                 run.generate(model, decoder, arm)
-        print(f'All {len(runs)} benchmarks complete.')
+        print(f'All {len(runs)} task/emotion pairs complete.')
 
 
 def summary():
-    print('DIFFA-2 written · Angry L31 ×+1 · 512 tokens · seed 42 · unadjusted paired McNemar')
+    label = ', '.join(STYLES) if OUT == FOLLOWUP else 'Angry'
+    print(f'DIFFA-2 written · {label} L31 ×+1 · 512 tokens · seed 42 · unadjusted paired McNemar')
     log = OUT/'run.log'
     if log.exists():
         with log.open(errors='replace') as f:
@@ -250,38 +309,53 @@ def summary():
             tail = [line for line in deque(f, maxlen=2) if not line.startswith('  vs ')]
             if tail:
                 print(''.join(tail).strip())
-    for task in ORDER:
-        path = OUT/task/'plan.json'
+    if OUT == FOLLOWUP:
+        plans = [(t, OUT/e/t/'plan.json') for e in STYLES for t in TASKS]
+    else:
+        plans = [(t, OUT/t/'plan.json') for t in ORDER]
+    total = done = scored = 0
+    for task, path in plans:
         if not path.exists():
             print(task, 'not prepared')
             continue
         run = AlternatingRun(task, read(path), {})
         n = len(run.plan['test_ids'])
-        for arm in ARMS:
+        for arm in run.jobs:
             folder = run.root/arm
             count = len(list((folder/'answers').glob('*.json')))
-            if arm == 'steered-angry':
+            total += n
+            done += count
+            if arm.startswith('steered-'):
                 print(f"  fit {len(list((folder/'pairs').glob('*.pt')))}/{len(run.plan['collection_ids'])}")
             print(f'{task} {arm} {count}/{n}')
             marker = folder/'paired-summary.json'
             if marker.exists() and count == n:
+                scored += 1
                 run.report(read(marker))
             elif count and arm != 'neutral':
                 run.evaluate(arm, run.answers(arm, live=True), live=True)
+    if total:
+        print(f'{done}/{total} answers ({done/total:.1%}), {scored} settings scored')
     print('Log:', log)
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['prepare','start','run','summary'])
-    parser.add_argument('--round2', action='store_true', help='Run only the six follow-up benchmarks')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--emotions', action='store_true', help='Happy, Sad and Terrified on Tracking 3 and Philosophy')
+    group.add_argument('--round2', action='store_true', help='Run only the six follow-up benchmarks')
     args = parser.parse_args()
     action = args.action
     label = 'DIFFA alternating BBH and MMLU'
     # The detached launcher invokes the script with just "run".
-    if args.round2 or (action == 'run' and os.environ.get('DIFFA_BBH_MMLU_ROUND2') == '1'):
+    if args.emotions or (action == 'run' and os.environ.get('DIFFA_BBH_MMLU_EMOTIONS') == '1'):
+        os.environ['DIFFA_BBH_MMLU_EMOTIONS'] = '1'
+        OUT = FOLLOWUP
+        label = 'DIFFA Tracking 3 and Philosophy emotions'
+    elif args.round2 or (action == 'run' and os.environ.get('DIFFA_BBH_MMLU_ROUND2') == '1'):
         os.environ['DIFFA_BBH_MMLU_ROUND2'] = '1'
-        OUT = ROOT / 'outputs/diffa-bbh-mmlu-round2-written-512'
+        OUT = ROUND2
         ORDER = ORDER2
         label += ' round 2'
     os.chdir(ROOT)
