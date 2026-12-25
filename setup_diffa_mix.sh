@@ -15,6 +15,34 @@ base=/workspace/gsm8k-vocal-delivery
 portable="$(dirname "$PWD")/diffa-mix"
 portable_out="$portable/outputs/diffa-mix-1024"
 case "$action" in
+    kimi-full-summary|kimi-full-plan)
+        if [[ "$action" == kimi-full-summary ]]; then
+            for log in "$portable_out"/{ifeval-pilot100,ifeval-full271}/run.log; do
+                if [[ -f "$log" ]]; then tail -3 "$log"; fi
+            done
+        fi
+        exec python3 diffa_ifeval_pilots.py "${action#kimi-}" "$@" ;;
+    kimi-full)
+        full="$portable_out/ifeval-full271"
+        mkdir -p "$full"
+        exec 6>"$full/launch.lock"
+        flock -n 6 || { echo "Full run already queued. See $full/run.log"; exit 0; }
+        python3 diffa_ifeval_pilots.py full-plan
+        nohup bash "$PWD/setup_diffa_mix.sh" kimi-full-worker </dev/null >>"$full/run.log" 2>&1 &
+        echo "DIFFA held-out IFEval PID $! · $full/run.log"
+        exit ;;
+    kimi-full-worker)
+        flock -n 6 || exit 1
+        echo 'Waiting for the 100-prompt pilot including text-only.'
+        exec 7>"$portable_out/ifeval-pilot100/launch.lock"
+        flock 7
+        exec 9>"$portable_out/launch.lock"
+        flock 9
+        base="$PWD"
+        cd "$portable"
+        out="$portable_out"
+        export MIX_HF_HOME="${MIX_HF_HOME:-/dev/shm/diffa-mix-$UID}"
+        export NLTK_DATA="$base/outputs/qwen25-spoken-ifeval-1024-reverse-dev128/nltk:${NLTK_DATA:-}" ;;
     kimi-pilot-summary|kimi-pilot-plan)
         if [[ "$action" == kimi-pilot-summary ]]; then
             if [[ -f "$portable_out/ifeval-pilot100/run.log" ]]; then tail -3 "$portable_out/ifeval-pilot100/run.log"; fi
@@ -207,5 +235,8 @@ from peft import get_peft_model
 PY
 if [[ "$action" == kimi-pilot-worker ]]; then
     exec "$py" -u "$base/diffa_ifeval_pilots.py" run
+fi
+if [[ "$action" == kimi-full-worker ]]; then
+    exec "$py" -u "$base/diffa_ifeval_pilots.py" full
 fi
 exec "$py" -u diffa_mix.py "$action" "$@"

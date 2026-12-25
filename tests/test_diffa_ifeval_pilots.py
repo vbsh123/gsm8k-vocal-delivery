@@ -84,3 +84,36 @@ class Pilots(unittest.TestCase):
             self.assertTrue(pilot.old_worker(proc))
             (proc/'cmdline').write_bytes(cmd.replace(b'compose', b'transfer'))
             self.assertFalse(pilot.old_worker(proc))
+
+    def test_full_coverage(self):
+        jobs = list(pilot.full_trials())
+        self.assertEqual(len(jobs), 34)
+        self.assertEqual(len({t.name for t in jobs}), 34)
+        self.assertEqual(set(jobs[:30]), {t for t in pilot.trials() if t.audio})
+        self.assertTrue(all(t.name.startswith('minus-') for t in jobs[:12]))
+        self.assertEqual({(t.audio, t.terms) for t in jobs[30:]},
+                         {(s, ((s, 1),)) for s in pilot.mix.STYLES})
+
+    def test_full_reindexes_by_test_index_and_scores_outside_pilot(self):
+        t = next(t for t in pilot.full_trials() if t.name == 'audio-angry+happy')
+        rows = [dict(question_id=q, order='', prompt=q, style='neutral') for q in ('a','b','c')]
+        metrics = [dict(strict_prompt=x) for x in (True, False, True)]
+        data = dict(rows=rows, vectors={'happy':dict(values=[1]*4096)},
+                    controls={k: metrics for k in (*t.controls, *('+'+s for s in pilot.mix.STYLES))})
+        model = Mock()
+        model.steer.side_effect = lambda *_: nullcontext()
+        model.generate.return_value = {'response': 'new'}
+        with TemporaryDirectory() as tmp, patch.object(pilot, 'OLD', Path(tmp)), \
+                patch.object(pilot, 'OUT', Path(tmp)/'pilot'), patch.object(pilot, 'FULL', Path(tmp)/'full'), \
+                patch.object(pilot, 'score', return_value=metrics) as score:
+            src = pilot.OUT/t.name/'answers/001.json'
+            row = dict(rows[2], style='angry', clip=pilot.WAV_HASHES['angry'])
+            pilot.write_json(src, dict(arm=t.name, record=row, response='pilot', protocol='p'))
+            for _ in range(2):
+                pilot.run_trial(t, model, {'angry':'a.wav'}, data, [0,1,2], 'old', 'full', ('p',{2:1},{t.name}))
+            score.assert_called_once_with(data, ['new', 'new', 'pilot'])
+            self.assertEqual(model.generate.call_count, 2)
+            import json
+            result = json.loads((pilot.FULL/t.name/'paired-summary.json').read_text())
+            self.assertEqual(result['outside_pilot']['neutral'][0]['n'], 2)
+            self.assertEqual(result['comparisons']['neutral'][0]['n'], 3)
