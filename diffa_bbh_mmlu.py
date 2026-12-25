@@ -44,7 +44,10 @@ MMLU2 = {
 }
 ORDER2 = tuple(t for pair in zip(BBH2, MMLU2, strict=True) for t in pair)
 ALL_BBH = BBH | BBH2
-ALL_MMLU = MMLU | MMLU2
+CS_TASK = 'high_school_computer_science'
+ALL_MMLU = MMLU | MMLU2 | {
+    CS_TASK: (100, '6e1b210896afc60f2ea3a1b011733b86dedd74690adce6ff0893346089f83252'),
+}
 CHOICE = ('Solve the problem below. Give concise step-by-step reasoning. End with exactly one '
           'plain-text line in this format: The answer is (<letter>). Replace <letter> with the '
           'correct option letter.')
@@ -344,12 +347,18 @@ if __name__ == '__main__':
     parser.add_argument('action', choices=['prepare','start','run','summary'])
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--emotions', action='store_true', help='Happy, Sad and Terrified on Tracking 3 and Philosophy')
+    group.add_argument('--cs', action='store_true', help='Only MMLU High School Computer Science, Angry')
     group.add_argument('--round2', action='store_true', help='Run only the six follow-up benchmarks')
     args = parser.parse_args()
     action = args.action
     label = 'DIFFA alternating BBH and MMLU'
     # The detached launcher invokes the script with just "run".
-    if args.emotions or (action == 'run' and os.environ.get('DIFFA_BBH_MMLU_EMOTIONS') == '1'):
+    if args.cs or (action == 'run' and os.environ.get('DIFFA_MMLU_CS') == '1'):
+        os.environ['DIFFA_MMLU_CS'] = '1'
+        OUT = ROOT / 'outputs/diffa-mmlu-cs-written-512'
+        ORDER = (CS_TASK,)
+        label = 'DIFFA MMLU High School Computer Science'
+    elif args.emotions or (action == 'run' and os.environ.get('DIFFA_BBH_MMLU_EMOTIONS') == '1'):
         os.environ['DIFFA_BBH_MMLU_EMOTIONS'] = '1'
         OUT = FOLLOWUP
         label = 'DIFFA Tracking 3 and Philosophy emotions'
