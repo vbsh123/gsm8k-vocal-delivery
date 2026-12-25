@@ -17,6 +17,39 @@ class AlternatingTests(TestCase):
         self.assertEqual(len(set(m.ORDER)), 8)
         self.assertEqual(list(m.ARMS), ['neutral', 'natural-angry', 'steered-angry'])
 
+    def test_second_round(self):
+        self.assertEqual(m.ORDER2, (
+            'web_of_lies', 'professional_psychology', 'tracking_shuffled_objects_three_objects',
+            'philosophy', 'disambiguation_qa', 'high_school_psychology'))
+        self.assertTrue(set(m.ORDER).isdisjoint(m.ORDER2))
+        self.assertEqual([m.source(t)[2] for t in m.ORDER2], [250, 609, 250, 311, 250, 534])
+        self.assertEqual(m.ORDER2[::2], tuple(m.BBH2))
+        self.assertEqual(m.ORDER2[1::2], tuple(m.MMLU2))
+
+    def test_web_of_lies_labels(self):
+        task = 'web_of_lies'
+        raw = json.dumps(dict(examples=[dict(input=f'Question {i}', target=g)
+                                        for i, g in enumerate(('Yes', 'No'))]))
+        self.assertEqual([g for _, _, g in m.examples(task, raw)], ['yes', 'no'])
+        self.assertTrue(m.format_ok(task, {}, 'Reasoning.\nThe answer is yes.'))
+        self.assertFalse(m.format_ok(task, {}, 'The answer is (A).'))
+        with self.assertRaisesRegex(ValueError, 'Invalid yes/no'):
+            list(m.examples(task, raw.replace('Yes', 'Maybe')))
+
+    def test_psychology_punctuation_duplicates(self):
+        task = 'professional_psychology'
+        rows = [(str(i), f'Question {i}\nOptions:\n(A) It’s true.\n(B) No.', '(A)') for i in range(609)]
+        rows.append(('copy', "Question 0\nOptions:\n(A) It's true\n(B) No.", '(A)'))
+        with patch.object(m, 'examples', return_value=rows):
+            plan = m.split(task, None)
+            self.assertEqual(plan['excluded'], {'copy': '0'})
+            self.assertEqual(plan['bank']['0']['question'], rows[0][1])
+            self.assertEqual(len(plan['test_ids']), 305)
+            self.assertEqual(len(plan['collection_ids']), 304)
+            rows[-1] = ('copy', rows[-1][1], '(B)')
+            with self.assertRaisesRegex(ValueError, 'Conflicting'):
+                m.split(task, None)
+
     def test_split_and_sports_duplicates(self):
         sports = 'sports_understanding'
         rows = [dict(input=f'Q{i}', target='yes') for i in range(248)]

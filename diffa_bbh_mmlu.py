@@ -28,28 +28,47 @@ MMLU = {
     'professional_law': (1534, '81cfdb63639fe7839da36aa1156e3f772a4521d532027d2c56f1db8fb30c6c7c'),
 }
 ORDER = tuple(t for pair in zip(BBH, MMLU, strict=True) for t in pair)
+BBH2 = {
+    'web_of_lies': (250, '3e60323f8514a107fdb4edf35f8832a9171c5a09c0eaa47823559de905e8ab8b'),
+    'tracking_shuffled_objects_three_objects': (250, '546cc7bf10c6a01a6a4c17ae28a4966485f21f29fd5d111f37858ec78e354f6b'),
+    'disambiguation_qa': (250, 'cf06df9ebf911b883671cb1b35d3fbd1a1c306b19b9e9a012407e596c85fe8c6'),
+}
+MMLU2 = {
+    'professional_psychology': (609, '91529edc6760dbe5bfa41e9190021041499a15f332f5af8d9bffc9fb252116b9'),
+    'philosophy': (311, '51a6715bca767d89652f782825610b7acd22dd5feb9331dce53cb52a772e4d22'),
+    'high_school_psychology': (534, '9df4a744eb6faa12bb359df1f808c0461c055f240b998a9ec9d97b1c4e49a958'),
+}
+ORDER2 = tuple(t for pair in zip(BBH2, MMLU2, strict=True) for t in pair)
+ALL_BBH = BBH | BBH2
+ALL_MMLU = MMLU | MMLU2
 CHOICE = ('Solve the problem below. Give concise step-by-step reasoning. End with exactly one '
           'plain-text line in this format: The answer is (<letter>). Replace <letter> with the '
           'correct option letter.')
 SPORTS = ('Decide whether the sentence below is plausible. Give concise step-by-step reasoning. '
           'End with exactly one plain-text line: The answer is yes. or The answer is no.')
+YES_NO = {
+    'sports_understanding': SPORTS,
+    'web_of_lies': ('Solve the problem below. Give concise step-by-step reasoning. '
+                    'End with exactly one plain-text line: The answer is yes. or The answer is no.'),
+}
 
 
 def source(task):
-    if task in BBH:
+    if task in ALL_BBH:
         url = f'https://raw.githubusercontent.com/suzgunmirac/BIG-Bench-Hard/{REVISION}/bbh/{task}.json'
-        return url, task+'.json', *BBH[task]
+        return url, task+'.json', *ALL_BBH[task]
     url = f'https://huggingface.co/datasets/cais/mmlu/resolve/{MMLU_REV}/{task}/test-00000-of-00001.parquet'
-    return url, task+'.parquet', *MMLU[task]
+    return url, task+'.parquet', *ALL_MMLU[task]
 
 
 def examples(task, data):
-    if task in BBH:
+    if task in ALL_BBH:
         for i, row in enumerate(json.loads(data)['examples']):
             text, gold = row['input'], row['target']
-            if task == 'sports_understanding':
+            if task in YES_NO:
+                gold = gold.lower()
                 if gold not in ('yes', 'no'):
-                    raise ValueError('Invalid sports label')
+                    raise ValueError(f'Invalid yes/no label on {task} row {i}')
             else:
                 options = text.rsplit('\nOptions:\n', 1)[1]
                 labels = re.findall(r'^\([A-Z]\)', options, re.M)
@@ -72,6 +91,11 @@ def split(task, data):
     bank, seen, excluded = {}, {}, {}
     for q, question, gold in examples(task, data):
         key = ' '.join(question.casefold().split())
+        if task in MMLU2:
+            # Some psychology items differ only in apostrophes or final periods.
+            # Normalize for duplicate detection only, preserving the released prompt.
+            key = '\n'.join(' '.join(line.casefold().split()).replace('’', "'").rstrip('.')
+                            for line in question.splitlines())
         if key in seen:
             if bank[seen[key]]['answer'] != gold:
                 raise ValueError(f'Conflicting answers at {q}')
@@ -100,7 +124,7 @@ def last_line(response):
 
 def format_ok(task, item, response):
     line = last_line(response)
-    if task == 'sports_understanding':
+    if task in YES_NO:
         return line in ('The answer is yes.', 'The answer is no.')
     match = re.fullmatch(r'The answer is (\([A-Z]\))\.', line)
     return bool(match and '\n'+match[1]+' ' in item['question'])
@@ -152,7 +176,7 @@ class AlternatingRun(ExtraRun):
     def score(self, answers, live=False):
         items = [self.plan['bank'][a['record']['question_id']] for a in answers]
         responses = [a['response'] for a in answers]
-        if self.task in MMLU:
+        if self.task in ALL_MMLU:
             return [mmlu_score(item, s) for item, s in zip(items, responses, strict=True)]
         docs = [dict(input=item['question'], target=item['answer']) for item in items]
         scores = BBHScorer(self.task, self.root).score(responses, docs)
@@ -167,7 +191,7 @@ def prepare():
         url, name, _, checksum = source(task)
         data = release_file(OUT/'sources'/name, url, checksum)
         plan = dict(**split(task, data), task=task, source=url, sha256=checksum,
-                    instruction=SPORTS if task == 'sports_understanding' else CHOICE,
+                    instruction=YES_NO.get(task, CHOICE),
                     placement='flipped', seed=42, settings=dict(ref.settings, budget=512),
                     audio={s: digest(ref.paths[s]) for s in ('neutral','angry')},
                     arms={a: list(spec) for a,spec in ARMS.items()},
@@ -197,7 +221,7 @@ def worker():
                    or not (run.root/arm/'metrics.json').exists()
                    or len(run.answers(arm, live=True)) != len(run.plan['test_ids'])]
         if not pending:
-            print('All eight benchmarks complete.')
+            print(f'All {len(runs)} benchmarks complete.')
             return
         print('Scorers ready. Waiting for GPU.')
         with gpu(), torch.inference_mode():
@@ -207,7 +231,7 @@ def worker():
                     raise ValueError('DIFFA decoder or checkpoint mismatch')
                 print(run.task, arm)
                 run.generate(model, decoder, arm)
-        print('All eight benchmarks complete.')
+        print(f'All {len(runs)} benchmarks complete.')
 
 
 def summary():
@@ -240,7 +264,16 @@ def summary():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['prepare','start','run','summary'])
-    action = parser.parse_args().action
+    parser.add_argument('--round2', action='store_true', help='Run only the six follow-up benchmarks')
+    args = parser.parse_args()
+    action = args.action
+    label = 'DIFFA alternating BBH and MMLU'
+    # The detached launcher invokes the script with just "run".
+    if args.round2 or (action == 'run' and os.environ.get('DIFFA_BBH_MMLU_ROUND2') == '1'):
+        os.environ['DIFFA_BBH_MMLU_ROUND2'] = '1'
+        OUT = ROOT / 'outputs/diffa-bbh-mmlu-round2-written-512'
+        ORDER = ORDER2
+        label += ' round 2'
     os.chdir(ROOT)
     if (ROOT.parent/'.hf_home/hub').is_dir():
         os.environ.setdefault('HF_HOME', str(ROOT.parent/'.hf_home'))
@@ -251,4 +284,4 @@ if __name__ == '__main__':
     else:
         prepare()
         if action == 'start':
-            divergence.pilot.start(OUT, __file__, 'DIFFA alternating BBH and MMLU')
+            divergence.pilot.start(OUT, __file__, label)
