@@ -171,7 +171,7 @@ def evaluate(task, data, responses):
     return module.score(OUT / 'release' / task, data['bank'], rows)
 
 
-def run_arm(arm, tasks, receipt, model):
+def run_arm(arm, tasks, receipt, model, *, exclude=None):
     data = tasks[arm.target]
     folder = OUT / arm.name
     outputs = []
@@ -188,7 +188,16 @@ def run_arm(arm, tasks, receipt, model):
                 raise ValueError(f'Incompatible answer at {path}')
             outputs.append(saved)
     metrics = evaluate(arm.target, data, [s['response'] for s in outputs])
-    comparisons = {label: compare(data['rows'], data['controls'][label], metrics) for label in arm.controls}
+    labels = arm.controls
+    if exclude is not None:
+        # The six-task run has no within-task baseline for some of the new directions.
+        labels = ['neutral'] + [x for x in labels[1:] if x in data['controls']]
+    comparisons = {label: compare(data['rows'], data['controls'][label], metrics) for label in labels}
+    if exclude:
+        def clean(items):
+            return [x for r, x in zip(data['rows'], items, strict=True) if r['question_id'] not in exclude]
+        for label in labels:
+            comparisons[label+'-disjoint'] = compare(clean(data['rows']), clean(data['controls'][label]), clean(metrics))
     atomic_bytes(folder / 'scores.jsonl', ''.join(json.dumps(dict(r, metrics=m)) + '\n'
                  for r, m in zip(outputs, metrics, strict=True)).encode())
     write_json(folder / 'paired-summary.json', dict(arm=arm.name, protocol=receipt, comparisons=comparisons))
@@ -214,7 +223,7 @@ def progress(jobs, receipt, show=False, details=False):
             raise ValueError(f'Incompatible results at {marker}')
         if show:
             for label, stats in result['comparisons'].items():
-                if label != 'neutral' and not details:
+                if label not in ('neutral', 'neutral-disjoint') and not details:
                     continue
                 for r in stats:
                     if r['metric'] in ('instructions_mean_per_prompt', 'all_seven') and not details:

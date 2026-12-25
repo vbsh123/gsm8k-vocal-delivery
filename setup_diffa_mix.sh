@@ -15,6 +15,30 @@ base=/workspace/gsm8k-vocal-delivery
 portable="$(dirname "$PWD")/diffa-mix"
 portable_out="$portable/outputs/diffa-mix-1024"
 case "$action" in
+    six-pack) exec .venv-diffa/bin/python -u diffa_transfer_six.py pack ;;
+    vox-six-plan) exec python3 diffa_transfer_six.py plan ;;
+    vox-six-summary)
+        if [[ -f "$portable_out/six-task/run.log" ]]; then tail -5 "$portable_out/six-task/run.log"; fi
+        exec python3 diffa_transfer_six.py summary "$@" ;;
+    vox-six)
+        [[ -s "$portable_out/inputs.json" ]] || { echo 'Use the Vox host with the finished IF transfers.'; exit 1; }
+        six="$portable_out/six-task"
+        mkdir -p "$six"
+        exec 6>"$six/launch.lock"
+        flock -n 6 || { echo "Already queued. See $six/run.log"; exit 0; }
+        nohup bash "$PWD/setup_diffa_mix.sh" vox-six-worker </dev/null >>"$six/run.log" 2>&1 &
+        echo "DIFFA six-task transfer PID $! · $six/run.log"
+        exit ;;
+    vox-six-worker)
+        flock -n 6 || exit 1
+        archive="$(dirname "$PWD")/diffa-reasoning-transfer.zip"
+        echo "Waiting for $archive"
+        until python3 -m zipfile -t "$archive" >/dev/null 2>&1; do sleep 30; done
+        exec 9>"$portable_out/launch.lock"
+        flock 9
+        base="$PWD"
+        cd "$portable"
+        out="$portable_out" ;;
     kimi-full-summary|kimi-full-plan)
         if [[ "$action" == kimi-full-summary ]]; then
             for log in "$portable_out"/{ifeval-pilot100,ifeval-full271}/run.log; do
@@ -235,6 +259,9 @@ from peft import get_peft_model
 PY
 if [[ "$action" == kimi-pilot-worker ]]; then
     exec "$py" -u "$base/diffa_ifeval_pilots.py" run
+fi
+if [[ "$action" == vox-six-worker ]]; then
+    exec "$py" -u "$base/diffa_transfer_six.py" run
 fi
 if [[ "$action" == kimi-full-worker ]]; then
     exec "$py" -u "$base/diffa_ifeval_pilots.py" full
