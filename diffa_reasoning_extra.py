@@ -134,6 +134,9 @@ def math_grades(pairs):
 
 
 class ExtraRun(Run):
+    def report(self, stats):
+        show(stats)
+
     @property
     def root(self):
         return OUT / self.task
@@ -170,7 +173,7 @@ class ExtraRun(Run):
             stats[ref] = {k: paired([(base[q][k], scores[q][k]) for q in ids]) for k in metrics[0]}
         if not live:
             write_json(folder / 'paired-summary.json', stats)
-        show(stats)
+        self.report(stats)
 
 
 def prepare():
@@ -246,7 +249,7 @@ def summary():
             print(f'{task} {arm} {count}/{n} ({count/n:.1%})')
             marker = folder / 'paired-summary.json'
             if count == n and marker.exists():
-                show(read(marker))
+                run.report(read(marker))
             elif count and arm != 'neutral':
                 run.evaluate(arm, run.answers(arm, live=True), live=True)
     print(f'Log at {log}')

@@ -11,6 +11,19 @@ import diffa_bbh_mmlu as m
 
 
 class AlternatingTests(TestCase):
+    def test_bbh_reports_only_harness_accuracy_without_mutating_saved_metrics(self):
+        result = dict(pairs=1, ci95_gain_pp=[0, 0], baseline_correct=1,
+                      steered_correct=1, gain_pp=0, wins=0, losses=0, mcnemar_exact_p=1)
+        metrics = dict.fromkeys(('strict-match', 'flexible-extract', 'format-compliant'), result)
+        for task in ('temporal_sequences', 'tracking_shuffled_objects_three_objects', 'philosophy'):
+            with redirect_stdout(StringIO()) as output:
+                m.AlternatingRun(task, {}, {}).report({'neutral': metrics, 'natural-angry': metrics})
+            for ref in ('neutral', 'natural-angry'):
+                self.assertIn(f'vs {ref} strict-match', output.getvalue())
+                self.assertIn(f'vs {ref} flexible-extract', output.getvalue())
+            self.assertEqual('format-compliant' in output.getvalue(), task == 'philosophy')
+            self.assertIn('format-compliant', metrics)
+
     def test_order(self):
         self.assertEqual(m.ORDER[::2], tuple(m.BBH))
         self.assertEqual(m.ORDER[1::2], tuple(m.MMLU))

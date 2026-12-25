@@ -8,7 +8,7 @@ import random
 import re
 import string
 
-from diffa_reasoning_extra import ARMS, ExtraRun, divergence, read, show
+from diffa_reasoning_extra import ARMS, ExtraRun, divergence, read
 from v2.benchmarks.bbh import REVISION
 from v2.scoring import HarnessTaskScorer
 from v2.utils import ROOT, digest, freeze, gpu, lock, release_file
@@ -169,6 +169,13 @@ class BBHScorer(HarnessTaskScorer):
 
 
 class AlternatingRun(ExtraRun):
+    def report(self, stats):
+        # Retain the standalone-line diagnostic in saved records for audits and resume.
+        if self.task in ALL_BBH:
+            stats = {ref: {key: value for key, value in scores.items() if key != 'format-compliant'}
+                     for ref, scores in stats.items()}
+        super().report(stats)
+
     @property
     def root(self):
         return OUT/self.task
@@ -239,7 +246,10 @@ def summary():
     log = OUT/'run.log'
     if log.exists():
         with log.open(errors='replace') as f:
-            print(''.join(deque(f, maxlen=2)).strip())
+            # Old worker logs can contain unfiltered comparisons. Report them below instead.
+            tail = [line for line in deque(f, maxlen=2) if not line.startswith('  vs ')]
+            if tail:
+                print(''.join(tail).strip())
     for task in ORDER:
         path = OUT/task/'plan.json'
         if not path.exists():
@@ -255,7 +265,7 @@ def summary():
             print(f'{task} {arm} {count}/{n}')
             marker = folder/'paired-summary.json'
             if marker.exists() and count == n:
-                show(read(marker))
+                run.report(read(marker))
             elif count and arm != 'neutral':
                 run.evaluate(arm, run.answers(arm, live=True), live=True)
     print('Log:', log)
