@@ -181,3 +181,24 @@ class AlternatingTests(TestCase):
         row = run.rows('test_ids')[0]
         self.assertTrue(row['prompt'].startswith(m.CHOICE))
         self.assertTrue(all(run.score([dict(record=row, response='The answer is (B).')])[0].values()))
+
+    def test_priority_preflight_before_interrupt_and_scoped_restart(self):
+        import os
+        with TemporaryDirectory() as tmp, patch.object(m, 'CS_OUT', Path(tmp)/'cs'), \
+                patch.object(m.divergence.pilot, 'start') as start, \
+                patch('diffa_ifeval_active_2k.stop_session', return_value=True) as stop, \
+                patch.object(m, 'uses_gpu_queue') as ready, \
+                patch.dict(os.environ, {'DIFFA_MMLU_CS': '1'}), redirect_stdout(StringIO()):
+            # No competing follow-up, or CS exited before needing the GPU.
+            ready.side_effect = [False, True, False]
+            m.prioritize_cs('CS')
+            m.prioritize_cs('CS')
+            stop.assert_not_called()
+            self.assertEqual(start.call_count, 2)
+            ready.side_effect = [True, True, True]
+            m.prioritize_cs('CS')
+            stop.assert_called_once_with(m.FOLLOWUP, ['-u', str(Path(m.__file__).resolve()), 'run'])
+            self.assertEqual(start.call_args.args[0], m.FOLLOWUP)
+            self.assertNotIn('DIFFA_MMLU_CS', os.environ)
+            self.assertEqual(os.environ['DIFFA_BBH_MMLU_EMOTIONS'], '1')
+            self.assertEqual(os.environ['DIFFA_WAIT_FOR_CS'], '1')

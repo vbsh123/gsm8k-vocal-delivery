@@ -7,6 +7,7 @@ import os
 import random
 import re
 import string
+import time
 
 from diffa_reasoning_extra import ARMS, ExtraRun, divergence, read
 from v2.benchmarks.bbh import REVISION
@@ -14,6 +15,7 @@ from v2.scoring import HarnessTaskScorer
 from v2.utils import ROOT, digest, freeze, gpu, lock, release_file
 
 OUT = ROOT / 'outputs/diffa-bbh-mmlu-written-512'
+CS_OUT = ROOT / 'outputs/diffa-mmlu-cs-written-512'
 ROUND2 = ROOT / 'outputs/diffa-bbh-mmlu-round2-written-512'
 FOLLOWUP = ROOT / 'outputs/diffa-bbh-mmlu-emotions-written-512'
 TASKS = ('tracking_shuffled_objects_three_objects', 'philosophy')
@@ -273,10 +275,60 @@ def prepare():
     return runs
 
 
+def uses_gpu_queue(folder):
+    """The worker opens the GPU lock only after preflight, even when blocked on flock."""
+    expected = [b'-u', os.fsencode(Path(__file__).resolve()), b'run']
+    required = {folder/'start.lock', folder/'worker.lock', ROOT/'outputs/jenny-task-vectors.lock'}
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            args = (proc/'cmdline').read_bytes().rstrip(b'\0').split(b'\0')
+            if args[1:] != expected or (proc/'cwd').resolve() != ROOT:
+                continue
+            if required.issubset(fd.resolve() for fd in (proc/'fd').iterdir()):
+                return True
+        except (FileNotFoundError, ProcessLookupError, PermissionError, NotADirectoryError):
+            continue
+    return False
+
+
+def prioritize_cs(label):
+    """Promote a new or already waiting CS job over this checkout's emotion follow-up."""
+    from diffa_ifeval_active_2k import stop_session
+    script = str(Path(__file__).resolve())
+    with lock(CS_OUT/'priority.lock'):
+        divergence.pilot.start(CS_OUT, script, label)
+        if not uses_gpu_queue(FOLLOWUP):
+            print('No Tracking 3 / Philosophy GPU worker to interrupt.')
+            return
+        deadline = time.monotonic() + 120
+        while not uses_gpu_queue(CS_OUT):
+            try:
+                with lock(CS_OUT/'start.lock'):
+                    print(f'CS exited before requesting the GPU. Check {CS_OUT}/run.log')
+                    return
+            except BlockingIOError:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError('CS has not finished preflight. No interruption. Retry priority --cs.')
+            time.sleep(0.5)
+        if uses_gpu_queue(FOLLOWUP) and stop_session(FOLLOWUP, ['-u', script, 'run']):
+            # The restarted child inherits the experiment selection. Wait on the CS launch
+            # lock before requesting the GPU, even if the CS worker fails or exits early.
+            os.environ.pop('DIFFA_MMLU_CS', None)
+            os.environ['DIFFA_BBH_MMLU_EMOTIONS'] = '1'
+            os.environ['DIFFA_WAIT_FOR_CS'] = '1'
+            divergence.pilot.start(FOLLOWUP, script, 'Resume Tracking 3 and Philosophy after CS')
+            print('CS has priority over the emotion follow-up. Saved work retained.')
+
+
 def worker():
     import torch
     from src.fast_dllm import diffa_generate as decoder
     with lock(OUT/'worker.lock'):
+        if OUT == FOLLOWUP and os.environ.get('DIFFA_WAIT_FOR_CS') == '1':
+            print('Waiting for the CS worker to exit before resuming saved emotion results.')
+            with lock(CS_OUT/'start.lock', wait=True):
+                pass
         runs = prepare()
         for run in runs:
             row = run.rows('test_ids')[0]
@@ -344,18 +396,20 @@ def summary():
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['prepare','start','run','summary'])
+    parser.add_argument('action', choices=['prepare','start','priority','run','summary'])
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--emotions', action='store_true', help='Happy, Sad and Terrified on Tracking 3 and Philosophy')
     group.add_argument('--cs', action='store_true', help='Only MMLU High School Computer Science, Angry')
     group.add_argument('--round2', action='store_true', help='Run only the six follow-up benchmarks')
     args = parser.parse_args()
     action = args.action
+    if action == 'priority' and not args.cs:
+        parser.error('priority requires --cs')
     label = 'DIFFA alternating BBH and MMLU'
     # The detached launcher invokes the script with just "run".
     if args.cs or (action == 'run' and os.environ.get('DIFFA_MMLU_CS') == '1'):
         os.environ['DIFFA_MMLU_CS'] = '1'
-        OUT = ROOT / 'outputs/diffa-mmlu-cs-written-512'
+        OUT = CS_OUT
         ORDER = (CS_TASK,)
         label = 'DIFFA MMLU High School Computer Science'
     elif args.emotions or (action == 'run' and os.environ.get('DIFFA_BBH_MMLU_EMOTIONS') == '1'):
@@ -376,5 +430,7 @@ if __name__ == '__main__':
         worker()
     else:
         prepare()
-        if action == 'start':
+        if action == 'priority':
+            prioritize_cs(label)
+        elif action == 'start':
             divergence.pilot.start(OUT, __file__, label)
