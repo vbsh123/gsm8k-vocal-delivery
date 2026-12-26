@@ -48,10 +48,12 @@ ALL_BBH = BBH | BBH2
 CS_TASK = 'high_school_computer_science'
 COLLEGE_CS_TASK = 'college_computer_science'
 PHYSICS_TASK = 'conceptual_physics'
+EE_TASK = 'electrical_engineering'
 SCREENS = {
     'cs': (CS_TASK, 'High School Computer Science'),
     'college-cs': (COLLEGE_CS_TASK, 'College Computer Science'),
     'physics': (PHYSICS_TASK, 'Conceptual Physics'),
+    'ee': (EE_TASK, 'Electrical Engineering'),
 }
 
 
@@ -60,6 +62,7 @@ def screen_out(screen):
 
 
 ALL_MMLU = MMLU | MMLU2 | {
+    EE_TASK: (145, '3df176cabbd13a1315d7312f37ffec139f1cf51fc4ea3407b5293a00ac325570'),
     PHYSICS_TASK: (232, 'c66a861048a25f96baa59517b613c3ed1a26abf4d7717ae5aab2da29bac7fa70'),
     COLLEGE_CS_TASK: (100, '08b79916057e75938a2a0d5ceb10c517cf923580e6058af48b1b7b3f7a52c5b8'),
     CS_TASK: (100, '6e1b210896afc60f2ea3a1b011733b86dedd74690adce6ff0893346089f83252'),
@@ -103,8 +106,11 @@ def examples(task, data):
         import pyarrow.parquet as pq
         for i, row in enumerate(pq.read_table(pa.BufferReader(data)).to_pylist()):
             choices = row['choices']
+            # The pinned EE split repeats one distractor in a fit-only question.
+            repeated_distractor = (task == EE_TASK and i == 21 and row['answer'] == 1
+                                   and choices == ['0.015 joule.', '0.15 joule.', '0.015 joule.', '1.15 joule.'])
             if (row['subject'] != task or len(choices) != 4 or row['answer'] not in range(4)
-                    or len(set(choices)) != 4 or not all(c.strip() for c in choices)):
+                    or (len(set(choices)) != 4 and not repeated_distractor) or not all(c.strip() for c in choices)):
                 raise ValueError(f'Invalid MMLU row {task} {i}')
             options = '\n'.join(f'({c}) {s}' for c, s in zip('ABCD', choices, strict=True))
             yield f"mmlu_{task}_{i:04d}", row['question']+'\nOptions:\n'+options, '('+'ABCD'[row['answer']]+')'

@@ -166,19 +166,36 @@ class AlternatingTests(TestCase):
             with self.assertRaisesRegex(ValueError, 'Incompatible neutral'):
                 m.prepare()
 
-    def test_cs_independent_angry_screen(self):
-        self.assertNotEqual(m.screen_out('cs'), m.screen_out('college-cs'))
-        for flag, task in [('cs', 'high_school_computer_science'), ('college-cs', 'college_computer_science')]:
+    def test_ee_repeated_distractor_preserves_original_options(self):
+        import pyarrow.parquet as pq
+        row = dict(subject=m.EE_TASK, question='Energy?', answer=1,
+                   choices=['0.015 joule.', '0.15 joule.', '0.015 joule.', '1.15 joule.'])
+        valid = dict(row, choices=list('ABCD'))
+        with patch.object(pq, 'read_table') as read:
+            read.return_value.to_pylist.return_value = [valid] * 21 + [row]
+            q, prompt, gold = list(m.examples(m.EE_TASK, b''))[-1]
+            self.assertEqual(q, 'mmlu_electrical_engineering_0021')
+            self.assertIn('(C) 0.015 joule.', prompt)
+            self.assertEqual(gold, '(B)')
+            row['answer'] = 0
+            with self.assertRaisesRegex(ValueError, 'Invalid MMLU row'):
+                list(m.examples(m.EE_TASK, b''))
+
+    def test_independent_angry_screens(self):
+        self.assertEqual(len({m.screen_out(flag) for flag in m.SCREENS}), len(m.SCREENS))
+        for flag, task, size in [('cs', 'high_school_computer_science', 100),
+                                 ('college-cs', 'college_computer_science', 100),
+                                 ('ee', 'electrical_engineering', 145)]:
             with self.subTest(flag=flag):
                 self.assertEqual(m.SCREENS[flag][0], task)
                 self.assertIn('/'+task+'/', m.source(task)[0])
                 self.assertNotIn(task, m.ORDER + m.ORDER2 + m.TASKS)
-                self.assertEqual(m.source(task)[2], 100)
+                self.assertEqual(m.source(task)[2], size)
                 rows = [(str(i), f'Question {i}\nOptions:\n(A) one\n(B) two\n(C) three\n(D) four', '(B)')
-                        for i in range(100)]
+                        for i in range(size)]
                 with patch.object(m, 'examples', return_value=rows):
                     plan = m.split(task, b'')
-                self.assertEqual((len(plan['collection_ids']), len(plan['test_ids'])), (50, 50))
+                self.assertEqual((len(plan['collection_ids']), len(plan['test_ids'])), (size // 2, size - size // 2))
                 self.assertFalse(set(plan['collection_ids']) & set(plan['test_ids']))
                 run = m.AlternatingRun(task, dict(plan, instruction=m.CHOICE), {})
                 self.assertEqual(run.jobs, ['neutral', 'natural-angry', 'steered-angry'])
