@@ -46,9 +46,11 @@ MMLU2 = {
 ORDER2 = tuple(t for pair in zip(BBH2, MMLU2, strict=True) for t in pair)
 ALL_BBH = BBH | BBH2
 CS_TASK = 'high_school_computer_science'
+COLLEGE_CS_TASK = 'college_computer_science'
 PHYSICS_TASK = 'conceptual_physics'
 SCREENS = {
     'cs': (CS_TASK, 'High School Computer Science'),
+    'college-cs': (COLLEGE_CS_TASK, 'College Computer Science'),
     'physics': (PHYSICS_TASK, 'Conceptual Physics'),
 }
 
@@ -59,6 +61,7 @@ def screen_out(screen):
 
 ALL_MMLU = MMLU | MMLU2 | {
     PHYSICS_TASK: (232, 'c66a861048a25f96baa59517b613c3ed1a26abf4d7717ae5aab2da29bac7fa70'),
+    COLLEGE_CS_TASK: (100, '08b79916057e75938a2a0d5ceb10c517cf923580e6058af48b1b7b3f7a52c5b8'),
     CS_TASK: (100, '6e1b210896afc60f2ea3a1b011733b86dedd74690adce6ff0893346089f83252'),
 }
 CHOICE = ('Solve the problem below. Give concise step-by-step reasoning. End with exactly one '
@@ -427,7 +430,7 @@ if __name__ == '__main__':
     args = parser.parse_args()
     action = args.action
     if action == 'priority' and not args.screen:
-        parser.error('priority requires --cs or --physics')
+        parser.error('priority requires one of ' + ', '.join('--'+flag for flag in SCREENS))
     label = 'DIFFA alternating BBH and MMLU'
     # The detached launcher invokes the script with just "run".
     screen = args.screen

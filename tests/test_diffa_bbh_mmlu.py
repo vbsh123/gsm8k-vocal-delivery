@@ -167,20 +167,24 @@ class AlternatingTests(TestCase):
                 m.prepare()
 
     def test_cs_independent_angry_screen(self):
-        task = m.CS_TASK
-        self.assertNotIn(task, m.ORDER + m.ORDER2 + m.TASKS)
-        self.assertEqual(m.source(task)[2], 100)
-        rows = [(str(i), f'Question {i}\nOptions:\n(A) one\n(B) two\n(C) three\n(D) four', '(B)')
-                for i in range(100)]
-        with patch.object(m, 'examples', return_value=rows):
-            plan = m.split(task, b'')
-        self.assertEqual((len(plan['collection_ids']), len(plan['test_ids'])), (50, 50))
-        self.assertFalse(set(plan['collection_ids']) & set(plan['test_ids']))
-        run = m.AlternatingRun(task, dict(plan, instruction=m.CHOICE), {})
-        self.assertEqual(run.jobs, ['neutral', 'natural-angry', 'steered-angry'])
-        row = run.rows('test_ids')[0]
-        self.assertTrue(row['prompt'].startswith(m.CHOICE))
-        self.assertTrue(all(run.score([dict(record=row, response='The answer is (B).')])[0].values()))
+        self.assertNotEqual(m.screen_out('cs'), m.screen_out('college-cs'))
+        for flag, task in [('cs', 'high_school_computer_science'), ('college-cs', 'college_computer_science')]:
+            with self.subTest(flag=flag):
+                self.assertEqual(m.SCREENS[flag][0], task)
+                self.assertIn('/'+task+'/', m.source(task)[0])
+                self.assertNotIn(task, m.ORDER + m.ORDER2 + m.TASKS)
+                self.assertEqual(m.source(task)[2], 100)
+                rows = [(str(i), f'Question {i}\nOptions:\n(A) one\n(B) two\n(C) three\n(D) four', '(B)')
+                        for i in range(100)]
+                with patch.object(m, 'examples', return_value=rows):
+                    plan = m.split(task, b'')
+                self.assertEqual((len(plan['collection_ids']), len(plan['test_ids'])), (50, 50))
+                self.assertFalse(set(plan['collection_ids']) & set(plan['test_ids']))
+                run = m.AlternatingRun(task, dict(plan, instruction=m.CHOICE), {})
+                self.assertEqual(run.jobs, ['neutral', 'natural-angry', 'steered-angry'])
+                row = run.rows('test_ids')[0]
+                self.assertTrue(row['prompt'].startswith(m.CHOICE))
+                self.assertTrue(all(run.score([dict(record=row, response='The answer is (B).')])[0].values()))
 
     def test_priority_preflight_before_interrupt_and_scoped_restart(self):
         import os
