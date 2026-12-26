@@ -15,7 +15,6 @@ from v2.scoring import HarnessTaskScorer
 from v2.utils import ROOT, digest, freeze, gpu, lock, release_file
 
 OUT = ROOT / 'outputs/diffa-bbh-mmlu-written-512'
-CS_OUT = ROOT / 'outputs/diffa-mmlu-cs-written-512'
 ROUND2 = ROOT / 'outputs/diffa-bbh-mmlu-round2-written-512'
 FOLLOWUP = ROOT / 'outputs/diffa-bbh-mmlu-emotions-written-512'
 TASKS = ('tracking_shuffled_objects_three_objects', 'philosophy')
@@ -47,7 +46,19 @@ MMLU2 = {
 ORDER2 = tuple(t for pair in zip(BBH2, MMLU2, strict=True) for t in pair)
 ALL_BBH = BBH | BBH2
 CS_TASK = 'high_school_computer_science'
+PHYSICS_TASK = 'conceptual_physics'
+SCREENS = {
+    'cs': (CS_TASK, 'High School Computer Science'),
+    'physics': (PHYSICS_TASK, 'Conceptual Physics'),
+}
+
+
+def screen_out(screen):
+    return ROOT / f'outputs/diffa-mmlu-{screen}-written-512'
+
+
 ALL_MMLU = MMLU | MMLU2 | {
+    PHYSICS_TASK: (232, 'c66a861048a25f96baa59517b613c3ed1a26abf4d7717ae5aab2da29bac7fa70'),
     CS_TASK: (100, '6e1b210896afc60f2ea3a1b011733b86dedd74690adce6ff0893346089f83252'),
 }
 CHOICE = ('Solve the problem below. Give concise step-by-step reasoning. End with exactly one '
@@ -97,7 +108,7 @@ def examples(task, data):
 
 
 def split(task, data):
-    bank, seen, excluded = {}, {}, {}
+    bank, seen, excluded, targets = {}, {}, {}, {}
     for q, question, gold in examples(task, data):
         key = ' '.join(question.casefold().split())
         if task in MMLU2:
@@ -105,12 +116,20 @@ def split(task, data):
             # Normalize for duplicate detection only, preserving the released prompt.
             key = '\n'.join(' '.join(line.casefold().split()).replace('’', "'").rstrip('.')
                             for line in question.splitlines())
+        target = gold
+        if task == PHYSICS_TASK:
+            # Three stems recur. One repeats the answer at a different letter.
+            stem, options = question.rsplit('\nOptions:\n', 1)
+            key = ' '.join(stem.casefold().split()).rstrip('.')
+            choice = options.split('\n(')[ord(gold[1]) - ord('A')].split(') ', 1)[1]
+            target = ' '.join(choice.casefold().split()).rstrip('.')
         if key in seen:
-            if bank[seen[key]]['answer'] != gold:
+            if targets[key] != target:
                 raise ValueError(f'Conflicting answers at {q}')
             excluded[q] = seen[key]
             continue
         seen[key] = q
+        targets[key] = target
         bank[q] = dict(question=question, answer=gold)
     if len(bank) != source(task)[2]:
         raise ValueError(f'Wrong size for {task}')
@@ -291,43 +310,45 @@ def uses_gpu_queue(folder):
     return False
 
 
-def prioritize_cs(label):
-    """Promote a new or already waiting CS job over this checkout's emotion follow-up."""
+def prioritize_screen(screen, label):
+    """Promote a new or already waiting MMLU job over this checkout's emotion follow-up."""
     from diffa_ifeval_active_2k import stop_session
     script = str(Path(__file__).resolve())
-    with lock(CS_OUT/'priority.lock'):
-        divergence.pilot.start(CS_OUT, script, label)
+    folder = screen_out(screen)
+    with lock(folder/'priority.lock'):
+        divergence.pilot.start(folder, script, label)
         if not uses_gpu_queue(FOLLOWUP):
             print('No Tracking 3 / Philosophy GPU worker to interrupt.')
             return
         deadline = time.monotonic() + 120
-        while not uses_gpu_queue(CS_OUT):
+        while not uses_gpu_queue(folder):
             try:
-                with lock(CS_OUT/'start.lock'):
-                    print(f'CS exited before requesting the GPU. Check {CS_OUT}/run.log')
+                with lock(folder/'start.lock'):
+                    print(f'{label} exited before requesting the GPU. Check {folder}/run.log')
                     return
             except BlockingIOError:
                 pass
             if time.monotonic() >= deadline:
-                raise TimeoutError('CS has not finished preflight. No interruption. Retry priority --cs.')
+                raise TimeoutError(f'Preflight incomplete. No interruption. Retry priority --{screen}.')
             time.sleep(0.5)
         if uses_gpu_queue(FOLLOWUP) and stop_session(FOLLOWUP, ['-u', script, 'run']):
-            # The restarted child inherits the experiment selection. Wait on the CS launch
-            # lock before requesting the GPU, even if the CS worker fails or exits early.
-            os.environ.pop('DIFFA_MMLU_CS', None)
+            # The restarted child inherits the experiment selection. Wait on the screen's launch
+            # lock before requesting the GPU, even if the screen worker fails or exits early.
+            os.environ.pop('DIFFA_MMLU_SCREEN', None)
             os.environ['DIFFA_BBH_MMLU_EMOTIONS'] = '1'
-            os.environ['DIFFA_WAIT_FOR_CS'] = '1'
-            divergence.pilot.start(FOLLOWUP, script, 'Resume Tracking 3 and Philosophy after CS')
-            print('CS has priority over the emotion follow-up. Saved work retained.')
+            os.environ['DIFFA_WAIT_FOR_SCREEN'] = screen
+            divergence.pilot.start(FOLLOWUP, script, f'Resume Tracking 3 and Philosophy after {label}')
+            print(f'{label} has priority over the emotion follow-up. Saved work retained.')
 
 
 def worker():
     import torch
     from src.fast_dllm import diffa_generate as decoder
     with lock(OUT/'worker.lock'):
-        if OUT == FOLLOWUP and os.environ.get('DIFFA_WAIT_FOR_CS') == '1':
-            print('Waiting for the CS worker to exit before resuming saved emotion results.')
-            with lock(CS_OUT/'start.lock', wait=True):
+        waiting = os.environ.get('DIFFA_WAIT_FOR_SCREEN')
+        if OUT == FOLLOWUP and waiting in SCREENS:
+            print('Waiting for the screen worker to exit before resuming saved emotion results.')
+            with lock(screen_out(waiting)/'start.lock', wait=True):
                 pass
         runs = prepare()
         for run in runs:
@@ -399,19 +420,25 @@ if __name__ == '__main__':
     parser.add_argument('action', choices=['prepare','start','priority','run','summary'])
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--emotions', action='store_true', help='Happy, Sad and Terrified on Tracking 3 and Philosophy')
-    group.add_argument('--cs', action='store_true', help='Only MMLU High School Computer Science, Angry')
+    for flag, (_, name) in SCREENS.items():
+        group.add_argument('--'+flag, dest='screen', action='store_const', const=flag,
+                           help=f'Only MMLU {name}, Angry')
     group.add_argument('--round2', action='store_true', help='Run only the six follow-up benchmarks')
     args = parser.parse_args()
     action = args.action
-    if action == 'priority' and not args.cs:
-        parser.error('priority requires --cs')
+    if action == 'priority' and not args.screen:
+        parser.error('priority requires --cs or --physics')
     label = 'DIFFA alternating BBH and MMLU'
     # The detached launcher invokes the script with just "run".
-    if args.cs or (action == 'run' and os.environ.get('DIFFA_MMLU_CS') == '1'):
-        os.environ['DIFFA_MMLU_CS'] = '1'
-        OUT = CS_OUT
-        ORDER = (CS_TASK,)
-        label = 'DIFFA MMLU High School Computer Science'
+    screen = args.screen
+    if action == 'run' and not screen and not args.emotions and not args.round2:
+        screen = os.environ.get('DIFFA_MMLU_SCREEN')
+    if screen:
+        task, name = SCREENS[screen]
+        os.environ['DIFFA_MMLU_SCREEN'] = screen
+        OUT = screen_out(screen)
+        ORDER = (task,)
+        label = f'DIFFA MMLU {name}'
     elif args.emotions or (action == 'run' and os.environ.get('DIFFA_BBH_MMLU_EMOTIONS') == '1'):
         os.environ['DIFFA_BBH_MMLU_EMOTIONS'] = '1'
         OUT = FOLLOWUP
@@ -431,6 +458,6 @@ if __name__ == '__main__':
     else:
         prepare()
         if action == 'priority':
-            prioritize_cs(label)
+            prioritize_screen(screen, label)
         elif action == 'start':
             divergence.pilot.start(OUT, __file__, label)

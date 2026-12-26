@@ -184,21 +184,38 @@ class AlternatingTests(TestCase):
 
     def test_priority_preflight_before_interrupt_and_scoped_restart(self):
         import os
-        with TemporaryDirectory() as tmp, patch.object(m, 'CS_OUT', Path(tmp)/'cs'), \
+        with TemporaryDirectory() as tmp, patch.object(m, 'ROOT', Path(tmp)), \
                 patch.object(m.divergence.pilot, 'start') as start, \
                 patch('diffa_ifeval_active_2k.stop_session', return_value=True) as stop, \
                 patch.object(m, 'uses_gpu_queue') as ready, \
-                patch.dict(os.environ, {'DIFFA_MMLU_CS': '1'}), redirect_stdout(StringIO()):
+                patch.dict(os.environ, {'DIFFA_MMLU_SCREEN': 'cs'}), redirect_stdout(StringIO()):
             # No competing follow-up, or CS exited before needing the GPU.
             ready.side_effect = [False, True, False]
-            m.prioritize_cs('CS')
-            m.prioritize_cs('CS')
+            m.prioritize_screen('cs', 'CS')
+            m.prioritize_screen('cs', 'CS')
             stop.assert_not_called()
             self.assertEqual(start.call_count, 2)
             ready.side_effect = [True, True, True]
-            m.prioritize_cs('CS')
+            m.prioritize_screen('cs', 'CS')
             stop.assert_called_once_with(m.FOLLOWUP, ['-u', str(Path(m.__file__).resolve()), 'run'])
             self.assertEqual(start.call_args.args[0], m.FOLLOWUP)
-            self.assertNotIn('DIFFA_MMLU_CS', os.environ)
+            self.assertNotIn('DIFFA_MMLU_SCREEN', os.environ)
             self.assertEqual(os.environ['DIFFA_BBH_MMLU_EMOTIONS'], '1')
-            self.assertEqual(os.environ['DIFFA_WAIT_FOR_CS'], '1')
+            self.assertEqual(os.environ['DIFFA_WAIT_FOR_SCREEN'], 'cs')
+
+    def test_physics_repeated_stems_match_answer_text_even_when_letters_change(self):
+        task = m.PHYSICS_TASK
+        self.assertNotIn(task, m.ORDER + m.ORDER2 + m.TASKS)
+        self.assertNotEqual(m.screen_out('physics'), m.screen_out('cs'))
+        rows = [(str(i), f'Q{i}\nOptions:\n(A) red\n(B) blue\n(C) green\n(D) grey', '(B)')
+                for i in range(232)]
+        duplicate = 'q0.\nOptions:\n(A) red.\n(B) grey.\n(C) blue.\n(D) green.'
+        rows.append(('copy', duplicate, '(C)'))
+        with patch.object(m, 'examples', return_value=rows):
+            plan = m.split(task, b'')
+            self.assertEqual(plan['excluded'], {'copy': '0'})
+            self.assertEqual([len(plan[k]) for k in ('collection_ids', 'test_ids')], [116, 116])
+            self.assertEqual(plan['bank']['0']['question'], rows[0][1])
+            rows[-1] = ('copy', duplicate, '(B)')
+            with self.assertRaisesRegex(ValueError, 'Conflicting answers'):
+                m.split(task, b'')
