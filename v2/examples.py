@@ -4,12 +4,15 @@ import json
 from hashlib import sha256
 
 from .azure import azure_ssml
+from .benchmarks.written import SIZES, half_split
 from .utils import ROOT, digest, freeze, read_rows, unique
 
 CARRIER = "Complete the task provided in the text."
 
 
 def prepare(benchmark, name, args):
+    if name in SIZES and (args.placement != "flipped" or args.model != "diffa"):
+        raise ValueError("The written reasoning protocols use --model diffa --placement flipped.")
     if args.bank is None:
         bank = (
             benchmark.examples(args.run / "release", args.objects)
@@ -95,14 +98,24 @@ def prepare(benchmark, name, args):
         requests=requests,
         records=records,
     )
+    if name in SIZES:
+        fit, test = half_split(bank)
+        if not args.bank and not args.ids and args.limit is None and len(bank) != SIZES[name]:
+            raise ValueError(f"Unexpected paper cohort size for {name}.")
+        plan["reasoning_split"] = dict(collection_ids=fit, test_ids=test)
+        # Only evaluation items need reference answers. The prompts never include them.
+        for q in fit:
+            bank[q].pop("answer", None)
     if getattr(args, "kimi_audio_first", False):
         if args.model != "kimi":
             raise ValueError("Audio-first order is an option for Kimi only.")
         plan["kimi_audio_first"] = True
     freeze(args.run / "plan.json", plan)
-    print(
-        f"{len(bank)} questions, {len(requests)} distinct WAVs, {len(records)} natural responses planned."
-    )
+    natural = len(records)
+    if "reasoning_split" in plan:
+        held_out = set(plan["reasoning_split"]["test_ids"])
+        natural = sum(r["question_id"] in held_out for r in records)
+    print(f"{len(bank)} questions, {len(requests)} distinct WAVs, {natural} natural responses planned.")
 
 
 def split_ids(path, bank, name):
@@ -124,11 +137,16 @@ def split_ids(path, bank, name):
     return fit, test
 
 
-def canonical_split(run, plan):
+def canonical_split(run, plan, *, paper=False):
     """Recover the published steering cohorts from question IDs, before any model work."""
     import random
 
     bank, name = plan["bank"], plan["benchmark"]
+    extra = {}
+    if "reasoning_split" in plan:
+        freeze(run / "split.json", plan["reasoning_split"])
+        print(f"Saved written reasoning split in {run / 'split.json'}")
+        return
     if name == "ifeval":
         original = json.loads((ROOT / "configs/ifeval-spoken508-split.json").read_text())
         fit, test = original["collection_ids"], original["test_ids"]
@@ -138,6 +156,11 @@ def canonical_split(run, plan):
         random.Random(42).shuffle(extras)
         half = len(extras) // 2
         fit, test = fit + extras[:half], test + extras[half:]
+        if paper and plan["model"] == "kimi" and plan["placement"] == "spoken":
+            pool = sorted(fit)
+            dev = set(random.Random(42).sample(pool, 64))
+            fit, test = [q for q in pool if q not in dev], sorted(test)
+            extra["dev_ids"] = sorted(dev)
     elif name == "pbif" and len(bank) == 198:
         ids = sorted(bank)
         random.Random(42).shuffle(ids)
@@ -147,7 +170,7 @@ def canonical_split(run, plan):
     else:
         raise ValueError("Use the original split JSON with collect --split for this cohort.")
     path = run / "split.json"
-    freeze(path, dict(collection_ids=fit, test_ids=test))
+    freeze(path, dict(collection_ids=fit, test_ids=test, **extra))
     print(f"{len(fit)} fit, {len(test)} held out: {path}")
 
 

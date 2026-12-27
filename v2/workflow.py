@@ -51,6 +51,8 @@ def main(name, argv=None):
             stage.add_argument(
                 "--budget", type=int, help=f"Maximum answer tokens (default {benchmark.BUDGET})."
             )
+        elif label == "split":
+            stage.add_argument("--paper", action="store_true", help="Reserve the Kimi IFEval development prompts.")
         elif label == "audio":
             stage.add_argument(
                 "--manifest", type=Path, help="Import matching WAVs from an Azure plan.jsonl."
@@ -68,6 +70,8 @@ def main(name, argv=None):
             stage.add_argument(
                 "--split", required=True, type=Path, help="JSON with collection_ids and test_ids"
             )
+            stage.add_argument("--method", choices=("mean", "divergence"), default="mean",
+                               help="Use divergence for the first differing prediction in the paper.")
             stage.add_argument("--emotion", required=True)
             stage.add_argument("--layer", required=True, type=int)
             stage.add_argument(
@@ -77,6 +81,9 @@ def main(name, argv=None):
             )
             stage.add_argument("--head", type=int, help="Kimi attention head index for --group head")
         elif label == "steer":
+            stage.add_argument("--audio-style", default="neutral")
+            stage.add_argument("--second-vector", type=Path)
+            stage.add_argument("--second-strength", type=float, default=1.0)
             stage.add_argument("--vector", required=True, type=Path)
             stage.add_argument(
                 "--transfer-split",
@@ -119,7 +126,7 @@ def main(name, argv=None):
         if args.stage == "split":
             from .examples import canonical_split
 
-            return canonical_split(args.run, plan)
+            return canonical_split(args.run, plan, paper=args.paper)
         if args.stage == "audio":
             return recordings.audio(args.run, plan, args.manifest)
         if args.stage == "classify":
@@ -144,7 +151,8 @@ def main(name, argv=None):
                 parser.error("Use --head 0..27 with the Kimi head group.")
             fit, test = split_ids(args.split, plan["bank"], name)
             return experiment.collect(
-                args.run, plan, fit, test, args.emotion, args.layer, args.group, args.head
+                args.run, plan, fit, test, args.emotion, args.layer, args.group, args.head,
+                method=args.method,
             )
         if not math.isfinite(args.strength) or (plan["model"] == "diffa" and args.schedule != "all"):
             parser.error("Use a finite strength and an available model schedule.")
@@ -158,4 +166,7 @@ def main(name, argv=None):
             strength=args.strength,
             schedule=args.schedule,
             target_ids=target_ids,
+            second_vector=args.second_vector,
+            second_strength=args.second_strength,
+            audio_style=args.audio_style,
         )

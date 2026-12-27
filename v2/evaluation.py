@@ -39,12 +39,16 @@ def evaluate(run, plan, benchmark, *, scorer=None):
             qid, order, style = row["question_id"], row["order"], row["style"]
             by_order[order][style][qid] = metrics
             scored.append(dict(answer, metrics=metrics))
-            if folder == run / "natural" and style == "neutral":
-                reference[order, qid] = metrics
+            if folder == run / "natural":
+                reference[style, order, qid] = metrics
         summaries = []
         for order, groups in by_order.items():
             for style, group in groups.items():
-                ids = [q for q in group if (order, q) in reference]
+                controls = []
+                if style != "neutral" or folder != run / "natural":
+                    controls.append(("neutral", "matched", "vs_neutral"))
+                if style != "neutral" and folder != run / "natural":
+                    controls.append((style, "matched_audio", "vs_unsteered_audio"))
                 for metric, example in next(iter(group.values())).items():
                     if isinstance(example, list):
                         flags = [x for scores in group.values() for x in scores[metric]]
@@ -57,21 +61,32 @@ def evaluate(run, plan, benchmark, *, scorer=None):
                                 total=len(flags),
                             )
                         )
-                        continue
+                        if plan["benchmark"] != "ifeval":
+                            continue
+                    # IFEval reports both pooled totals and an equal-weight mean over prompts.
+                    per_prompt = isinstance(example, list)
+                    def value(scores, key=metric, average=per_prompt):
+                        return mean(scores[key]) if average else scores[key]
+
                     entry = dict(
                         order=order,
                         style=style,
-                        metric=metric,
+                        metric=metric + "_mean_per_prompt" if per_prompt else metric,
                         n=len(group),
-                        rate=mean(scores[metric] for scores in group.values()),
+                        rate=mean(map(value, group.values())),
                     )
-                    if ids and (style != "neutral" or folder != run / "natural"):
-                        comparisons = [(reference[order, q][metric], group[q][metric]) for q in ids]
+                    for baseline, count_key, test_key in controls:
+                        comparisons = [
+                            (value(reference[baseline, order, q]), value(scores))
+                            for q, scores in group.items() if (baseline, order, q) in reference
+                        ]
+                        if not comparisons:
+                            continue
+                        entry[count_key] = len(comparisons)
                         if isinstance(example, bool):
-                            delta = paired(comparisons)
+                            entry[test_key] = paired(comparisons)
                         else:
-                            delta = paired_mean([b - a for a, b in comparisons])
-                        entry.update(matched=len(ids), vs_neutral=delta)
+                            entry[test_key] = paired_mean([b - a for a, b in comparisons])
                     summaries.append(entry)
         atomic_bytes(folder / "scores.jsonl", "".join(json.dumps(s) + "\n" for s in scored).encode())
         if folder != run / "natural":

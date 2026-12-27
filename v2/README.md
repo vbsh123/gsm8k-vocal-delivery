@@ -1,6 +1,66 @@
 # Vocal delivery experiments · v2
 
-Start with the benchmark you want to understand. Each file in `benchmarks/` defines its examples, exact task text, and scoring function. Both models use those definitions. Run the commands from the repository root using the environment for the model or scorer you are running.
+Start with the benchmark you want to understand. Each file in `benchmarks/` defines its examples, exact task text, and scoring function. Model support depends on the protocol. Run the commands from the repository root using the environment for the model or scorer you are running.
+
+## Reproducing the paper
+
+Use `collect --method divergence --group answer` for the paper. The default `--method mean` preserves older experiments that pool over decoding steps. The two methods save separate vectors. Run from the repository root, with the model and scoring environments used by the original scripts.
+
+| Module under `v2.benchmarks` | Fit / held out | Task and scoring |
+|---|---:|---|
+| `ifeval` | 270 / 271 written, 190 / 254 spoken with 64 reserved for development | Strict and loose prompt accuracy, pooled instructions and mean instruction accuracy per prompt |
+| `mathif` | 210 / 210 | Hard adherence, soft adherence and answer accuracy |
+| `pbif` | 99 / 99 | Seven constraints per request in each of two orders |
+| `gsm8k_full` | 659 / 660 | Full GSM8K bank, GSM strict and flexible checks plus numeric comparison |
+| `bbh_multistep` | 125 / 125 | Multistep Arithmetic Two, same numeric protocol as GSM8K |
+| `math500` | 250 / 250 | All 500 items, `####` final answer and flexible math grading |
+| `tracking_shuffled_objects_three_objects` | 125 / 125 | Tracking 3, lm-evaluation-harness BBH strict and flexible extraction |
+| `temporal_sequences` | 125 / 125 | Temporal Sequences, lm-evaluation-harness BBH strict and flexible extraction |
+
+Use written DIFFA-2 (`--placement flipped`, layer 31) for all eight benchmarks and spoken Kimi-Audio (`--placement spoken`, layer 22) for the three instruction-following tasks. Use `split --paper` for spoken Kimi IFEval to reserve the development prompts. Default budgets are 1,024 tokens for instruction following and 512 for written reasoning. The five reasoning modules freeze the seed-42 split in the plan, remove fitting answers and generate natural evaluation responses only on the test half. The three instruction-following modules also evaluate natural delivery on the full cohort. The `happy` label selects Azure Jenny's `cheerful` style. For MATH-500, the first score run installs the pinned Math-Verify requirements into the release cache and runs the existing `diffa_math500_grade.py` in a separate process.
+
+### Fit and apply the directions
+
+Set the manifest path to the original Azure recordings. Use a separate run directory per model and benchmark. For a new synthesis, omit `--manifest` and configure the Azure credentials described below.
+
+```bash
+R=outputs/v2/paper/ifeval
+MANIFEST=/path/to/original/plan.jsonl
+python -m v2.benchmarks.ifeval prepare --run "$R" --model diffa --placement flipped --styles neutral angry sad happy terrified
+python -m v2.benchmarks.ifeval split --run "$R"
+python -m v2.benchmarks.ifeval audio --run "$R" --manifest "$MANIFEST"
+python -m v2.benchmarks.ifeval generate --run "$R"
+for emotion in angry happy sad terrified; do
+    python -m v2.benchmarks.ifeval collect --run "$R" --split "$R/split.json" --method divergence --group answer --emotion "$emotion" --layer 31
+    python -m v2.benchmarks.ifeval steer --run "$R" --vector "$R/vectors/${emotion}-L31-answer-divergence/direction.pt" --strength 1
+done
+python -m v2.benchmarks.ifeval score --run "$R"
+```
+
+In `divergence.py`, DIFFA compares eligible token proposals at the same answer offsets, replaying neutral commits while predictions agree. At the first disagreement, it averages the emotional minus neutral state differences over the positions that disagree. Kimi compares sampled tokens including EOS and replays the shared prefix to capture the state predicting the first differing token. Fitting skips pairs without a disagreement. For PBIF, DIFFA averages divergent orders within each request and Kimi counts each divergent order separately. The per-request files under `vectors/*/pairs` retain the divergence events. Steering uses all decoding steps by default.
+
+### Compositions and transfer
+
+The following commands use the fitted IFEval vectors. Each intervention has a separate output folder. The first two apply 0.5 Angry + 0.5 Happy and −Angry + Happy to neutral audio. The third applies the Angry direction to Happy audio. Scoring includes paired changes against unsteered neutral audio and, for emotional recordings, against the matching unsteered recording when available.
+
+```bash
+A="$R/vectors/angry-L31-answer-divergence/direction.pt"
+H="$R/vectors/happy-L31-answer-divergence/direction.pt"
+python -m v2.benchmarks.ifeval steer --run "$R" --vector "$A" --strength 0.5 --second-vector "$H" --second-strength 0.5
+python -m v2.benchmarks.ifeval steer --run "$R" --vector "$A" --strength -1 --second-vector "$H" --second-strength 1
+python -m v2.benchmarks.ifeval steer --run "$R" --vector "$A" --audio-style happy
+python -m v2.benchmarks.ifeval score --run "$R"
+```
+
+For transfer, prepare, split, import audio and generate the natural baseline on the target as above. Use the source vector and the target split. The runner records excluded normalized question matches between the source fit and target test sets in `intervention.json`.
+
+```bash
+TARGET=outputs/v2/paper/bbh_multistep
+python -m v2.benchmarks.bbh_multistep steer --run "$TARGET" --vector "$A" --transfer-split "$TARGET/split.json"
+python -m v2.benchmarks.bbh_multistep score --run "$TARGET"
+```
+
+To reproduce the instruction-following transfer means from the archived paper export, use `python -m v2.transfer_means /path/to/paper-answers-transfer-....zip`. The two target benchmarks have equal weight. The exact two-sided paired sign-flip test keeps the two PBIF orders together for each request. The reported p-values are unadjusted.
 
 ## Reading order
 
@@ -17,7 +77,7 @@ Start with the benchmark you want to understand. Each file in `benchmarks/` defi
 | How similar are the fitted emotion directions at each layer? | `geometry.py` | `compare_directions` |
 | Where are CLI arguments, file receipts, RNG seeding, and GPU locking? | `workflow.py`, `utils.py` | `main`, `freeze`, `seed`, `gpu` |
 
-## Run flipped IFEval on DIFFA
+## Legacy mean fitting on written IFEval
 
 This example uses the default-rate carrier “Complete the task provided in the text.” The benchmark task is written. The example fits the angry-minus-neutral direction at layer 31, then applies it at strength 1 to neutral audio on held-out questions.
 
@@ -39,7 +99,7 @@ Replace the manifest path with the one alongside your Azure recordings. Import c
 
 For spoken Kimi PBIF, use `python -m v2.benchmarks.pbif` with a separate run directory and `prepare --model kimi --placement spoken`. Both PBIF orders are included. DIFFA uses the existing DIFFA environment and Kimi uses the existing Kimi-Audio environment. Scoring requires the same benchmark-specific dependencies as the original runs. The first preparation or scoring of a released dataset may download its pinned files. You can transfer a prepared run directory, including its audio files and receipts, between machines.
 
-## Cohorts and placement
+## Legacy cohorts and placement
 
 | Benchmark | Default examples | Split for vector fitting |
 |---|---|---|
@@ -70,17 +130,17 @@ For the original per-experiment script inventory, see `IF_CODE_READING_LIST.md` 
 
 ## Captures and outputs
 
-DIFFA's answer hook pools the complete answer buffer on each decoder forward. A pair contributes the mean emotion-minus-neutral difference over its matched forwards. The active-block option pools just the current block when fitting and applies the fitted vector to the whole answer buffer. Acoustic and semantic hooks select the corresponding audio positions.
+With the legacy mean method, DIFFA's answer hook pools the complete answer buffer on each decoder forward. A pair contributes the mean emotion-minus-neutral difference over its matched forwards. The active-block option pools just the current block when fitting and applies the fitted vector to the whole answer buffer. Acoustic and semantic hooks select the corresponding audio positions.
 
-Kimi's answer hook reads the last prediction position on each forward. The fitting direction subtracts two per-response means. The audio hook reads the audio positions during prefill. A head hook operates on one head's input slice to the attention output projection. `--schedule first` and `--schedule every-third` control answer or head intervention timing. A prefill audio intervention uses `--schedule all` and applies once. Choose the group, layer, and head when collecting the direction.
+With the legacy mean method, Kimi's answer hook reads the last prediction position on each forward. The fitting direction subtracts two per-response means. The audio hook reads the audio positions during prefill. A head hook operates on one head's input slice to the attention output projection. `--schedule first` and `--schedule every-third` control answer or head intervention timing. A prefill audio intervention uses `--schedule all` and applies once. Choose the group, layer, and head when collecting the direction.
 
 | Output | Contents |
 |---|---|
 | `plan.json`, `split.json`, `model.json` | Question bank, exact text and SSML, placements, styles, fit/test IDs, model receipt and decoding parameters |
 | `audio/`, `classification/<classifier>/` | WAVs with SHA-256 receipts and per-clip classifier output. Options include Emotion2Vec, SenseVoice, and SpeechBrain |
 | `natural/answers/` | One resumable result per question, order and delivery |
-| `vectors/<emotion>-L<layer>-<group>/` | Fitting settings, per-request paired differences, final `direction.pt` |
-| `steered/<intervention>/` | Vector identity and strength, plus held-out neutral generations |
+| `vectors/<emotion>-L<layer>-<group>[-divergence]/` | Fitting settings, per-request paired differences, final `direction.pt` |
+| `steered/<intervention>/` | Vector identity and strength, plus held-out generations for the selected audio style |
 | `scores.jsonl`, `summary.json` inside each result directory | Per-answer checker outputs, instruction totals, and paired changes against unsteered neutral on matching requests |
 
 Use a fresh run directory. Plan and vector checks prevent mixing conditions during resume. Natural generation and vector fitting perform separate passes, so a completed natural evaluation can be scored without storing hidden states. To compare fitted emotion directions in the same run, collect each emotion on the same layer and split, then invoke the benchmark's `geometry --run "$R"` stage. It writes pairwise cosines to `geometry.json`. To transfer a fitted direction, use the target benchmark's `steer` command with the source `--vector` and the target `--transfer-split`. The target runner uses the held-out IDs and checks the model checkpoint before generation. The historical sweep launchers, head-ranking experiments, and publication HTML retain their original entry points.
@@ -92,3 +152,17 @@ python -m unittest discover -s v2/tests
 ```
 
 Machine-specific evaluation launchers are documented in [run_queues](../run_queues/README.md).
+
+### Paired L18 and L31 transfer check
+
+On the Kimi host with the completed DIFFA mix setup, run from the repository root.
+
+~~~bash
+bash setup_diffa_l18.sh check
+bash setup_diffa_l18.sh
+bash setup_diffa_l18.sh summary
+~~~
+
+The optional check verifies the local mix files and downloads missing pinned benchmark releases. No separate input bundle is required. The launcher fits Angry directions at both layers on the same first-divergence events, then runs each intervention separately at +1. MATH-500 transfers to 25 held-out IFEval prompts. MathIF, Temporal Sequences and GSM8K transfer to the same 25 held-out Tracking 3 examples. The seed is 42. The run reuses neutral IFEval scores and generates one shared set of Tracking 3 controls. The portable Tracking 3 filters reproduce the BBH strict and flexible checks without installing the harness on the mix host.
+
+Rerun the launcher to resume. Per-source reports in outputs/diffa-l18-pilot/ include answers and unadjusted paired exact McNemar tests. The cosines.json file compares source directions within each layer. These small comparisons are exploratory.

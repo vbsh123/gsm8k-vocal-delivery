@@ -15,15 +15,16 @@ def compare_directions(run):
         fit = torch.load(path, map_location="cpu", weights_only=True)
         if fit["plan_sha256"] != plan:
             raise ValueError(f"Vector and run plan differ: {path}")
-        key = fit["layer"], fit["group"], fit["head"], tuple(sorted(fit["collection_ids"]))
+        key = fit.get("method", "mean"), fit["layer"], fit["group"], fit["head"], tuple(sorted(fit["collection_ids"]))
         groups[key][fit["emotion"]] = fit["direction"].double()
     rows = []
-    for (layer, group, head, ids), vectors in groups.items():
+    for (method, layer, group, head, ids), vectors in groups.items():
         for a, b in combinations(sorted(vectors), 2):
             left, right = vectors[a], vectors[b]
             norm = left.norm() * right.norm()
             rows.append(
                 dict(
+                    method=method,
                     layer=layer,
                     group=group,
                     head=head,
