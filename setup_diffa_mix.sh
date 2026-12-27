@@ -17,19 +17,39 @@ portable_out="$portable/outputs/diffa-mix-1024"
 case "$action" in
     six-pack) exec .venv-diffa/bin/python -u diffa_transfer_six.py pack ;;
     vox-six-plan) exec python3 diffa_transfer_six.py plan ;;
-    vox-six-summary)
+    vox-six-summary|vox-split-summary|kimi-split-summary)
         if [[ -f "$portable_out/six-task/run.log" ]]; then tail -5 "$portable_out/six-task/run.log"; fi
+        if [[ "$action" != vox-six-summary ]]; then set -- --host "${action%%-*}" "$@"; fi
         exec python3 diffa_transfer_six.py summary "$@" ;;
-    vox-six)
-        [[ -s "$portable_out/inputs.json" ]] || { echo 'Use the Vox host with the finished IF transfers.'; exit 1; }
+    vox-six|vox-split|kimi-split)
+        [[ -s "$portable_out/inputs.json" ]] || { echo 'Missing the original DIFFA mix inputs.'; exit 1; }
         six="$portable_out/six-task"
         mkdir -p "$six"
+        if [[ "$action" != vox-six ]]; then
+            [[ -s "$PWD/../diffa-reasoning-transfer.zip" ]] || { echo 'Missing /workspace/diffa-reasoning-transfer.zip'; exit 1; }
+            if (( $# )) && [[ "$action" != vox-split || "$#" != 1 || "$1" != --replace-resume ]]; then
+                echo 'Only vox-split accepts --replace-resume.'; exit 2
+            fi
+            if [[ "${1:-}" == --replace-resume ]]; then
+                python3 diffa_transfer_six.py plan --host vox --replace-resume
+            fi
+        elif [[ -e "$six/assignment.json" ]]; then
+            echo 'This host is split. Use vox-split or kimi-split.'; exit 1
+        fi
         exec 6>"$six/launch.lock"
-        flock -n 6 || { echo "Already queued. See $six/run.log"; exit 0; }
-        nohup bash "$PWD/setup_diffa_mix.sh" vox-six-worker </dev/null >>"$six/run.log" 2>&1 &
-        echo "DIFFA six-task transfer PID $! · $six/run.log"
+        if [[ "${1:-}" == --replace-resume ]]; then
+            flock -w 30 6 || { echo 'Vox is still busy. Do not start Kimi.'; exit 1; }
+        else
+            flock -n 6 || { echo "Already queued. See $six/run.log"; exit 1; }
+        fi
+        if [[ "$action" != vox-six ]]; then
+            # Recheck after the old worker releases the lock, before confirming the handoff.
+            python3 diffa_transfer_six.py plan --host "${action%%-*}"
+        fi
+        nohup bash "$PWD/setup_diffa_mix.sh" "$action-worker" </dev/null >>"$six/run.log" 2>&1 &
+        echo "DIFFA $action queued PID $! · $six/run.log"
         exit ;;
-    vox-six-worker)
+    vox-six-worker|vox-split-worker|kimi-split-worker)
         flock -n 6 || exit 1
         archive="$(dirname "$PWD")/diffa-reasoning-transfer.zip"
         echo "Waiting for $archive"
@@ -38,7 +58,12 @@ case "$action" in
         flock 9
         base="$PWD"
         cd "$portable"
-        out="$portable_out" ;;
+        out="$portable_out"
+        if [[ "$action" == kimi-split-worker ]]; then
+            export MIX_HF_HOME="${MIX_HF_HOME:-/dev/shm/diffa-mix-$UID}"
+            export NLTK_DATA="$base/outputs/qwen25-spoken-ifeval-1024-reverse-dev128/nltk:${NLTK_DATA:-}"
+        fi
+        if [[ "$action" != vox-six-worker ]]; then set -- --host "${action%%-*}"; fi ;;
     kimi-full-summary|kimi-full-plan)
         if [[ "$action" == kimi-full-summary ]]; then
             for log in "$portable_out"/{ifeval-pilot100,ifeval-full271}/run.log; do
@@ -260,8 +285,8 @@ PY
 if [[ "$action" == kimi-pilot-worker ]]; then
     exec "$py" -u "$base/diffa_ifeval_pilots.py" run
 fi
-if [[ "$action" == vox-six-worker ]]; then
-    exec "$py" -u "$base/diffa_transfer_six.py" run
+if [[ "$action" == vox-six-worker || "$action" == *-split-worker ]]; then
+    exec "$py" -u "$base/diffa_transfer_six.py" run "$@"
 fi
 if [[ "$action" == kimi-full-worker ]]; then
     exec "$py" -u "$base/diffa_ifeval_pilots.py" full

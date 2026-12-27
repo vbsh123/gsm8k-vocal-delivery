@@ -2,10 +2,15 @@
 import argparse
 import gzip
 import json
+import os
 import random
 import re
+import signal
+import subprocess
+import sys
 from hashlib import sha256
 from itertools import permutations
+from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZipFile, ZIP_DEFLATED
 
@@ -27,6 +32,71 @@ def schedule():
         for source, target in permutations(SIZES, 2):
             if source in REASON or target in REASON:
                 yield mix.Arm(target, source, style)
+
+
+def owner(arm):
+    # Keep every source/emotion fit on a single machine.
+    if arm.first == 'terrified' or (arm.first == 'sad' and arm.source == 'math500'):
+        return 'kimi'
+    return 'vox'
+
+
+def assigned(host):
+    # The full schedule stays in plan.json so previous receipts remain valid.
+    jobs = list(schedule())
+    if not host:
+        return jobs
+    jobs = [a for a in jobs if owner(a) == host]
+    jobs.sort(key=lambda a: not (a.source in mix.TASKS and a.target == 'gsm8k'))
+    return jobs
+
+
+def check_assignment(host, *, save=False):
+    marker = OUT/'assignment.json'
+    if marker.exists() and read(marker)['host'] != host:
+        raise ValueError(f"Use the {read(marker)['host']}-split launcher on this host")
+    if not host:
+        return
+    for arm in schedule():
+        if owner(arm) != host and any((OUT/arm.name/'answers').glob('*.json')):
+            raise ValueError(f'Already started here: {arm.name}. Do not start the other host.')
+    if save:
+        freeze(marker, dict(host=host, jobs=[a.name for a in assigned(host)]))
+
+
+def replace_resume():
+    """Explicit Vox handoff. Only signal the ad hoc worker holding the six-task lock."""
+    expected = [b'-u', os.fsencode(ROOT/'resume_six.py'), b'run']
+    def matches(proc):
+        return ((proc/'cmdline').read_bytes().rstrip(b'\0').split(b'\0')[1:] == expected
+                and (proc/'cwd').resolve() == PORT.resolve()
+                and any(f.resolve() == (OUT/'launch.lock').resolve() for f in (proc/'fd').iterdir()))
+
+    def started(proc):
+        return (proc/'stat').read_text().rsplit(')', 1)[1].split()[19]
+
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if not matches(proc):
+                continue
+            pid = int(proc.name)
+            if hasattr(os, 'pidfd_open') and hasattr(signal, 'pidfd_send_signal'):
+                fd = os.pidfd_open(pid)
+                try:
+                    if not matches(proc):
+                        continue
+                    signal.pidfd_send_signal(fd, signal.SIGTERM)
+                finally:
+                    os.close(fd)
+            else:
+                original = started(proc)
+                if not matches(proc) or started(proc) != original:
+                    continue
+                os.kill(pid, signal.SIGTERM)
+            print(f'Stopping resume_six.py PID {pid}. Saved answers retained.')
+            return
+        except (FileNotFoundError, ProcessLookupError, PermissionError):
+            continue
 
 
 def read(path):
@@ -188,11 +258,29 @@ def prepare():
     return tasks, paths, packet['settings'], repeats, digest(OUT/'plan.json')
 
 
+class GradingTimeout(Exception):
+    pass
+
+
+def grade_mathif(bank, records):
+    # The official grader manages SIGALRM itself. Bound the entire call externally.
+    try:
+        result = subprocess.run(
+            [sys.executable, str(ROOT/'diffa_transfer_six.py'), '_grade-mathif'],
+            input=json.dumps([bank, records]), text=True, stdout=subprocess.PIPE,
+            check=True, timeout=300)
+    except subprocess.TimeoutExpired as exc:
+        raise GradingTimeout('MathIF grading exceeded 300 seconds') from exc
+    return json.loads(result.stdout)
+
+
 def evaluate(task, data, responses):
     if task not in REASON:
         from importlib import import_module
         module = import_module('v2.benchmarks.'+task)
         records = [dict(r, response=s) for r,s in zip(data['rows'],responses,strict=True)]
+        if task == 'mathif':
+            return grade_mathif(data['bank'], records)
         return module.score(OLD/'release'/task, data['bank'], records)
     pairs = [(str(data['bank'][r['question_id']]['answer']), s)
              for r,s in zip(data['rows'],responses,strict=True)]
@@ -215,9 +303,14 @@ def fit(task, emotion, data, paths, model, decoder, stamp):
     data['vectors'][emotion] = dict(values=v.tolist(), sha256=digest(root/'direction.pt'), protocol=receipt)
 
 
-def progress(details=False, existing=False):
+def progress(details=False, existing=False, host=None):
     plan = read(OUT/'plan.json')
-    jobs = list(schedule())
+    if (OUT/'assignment.json').exists():
+        host = host or read(OUT/'assignment.json')['host']
+        check_assignment(host)
+    jobs = assigned(host)
+    if host:
+        print(f'{host} allocation · plan {digest(OUT/"plan.json")}')
     if existing:
         print('Existing IF transfers')
         with patch.object(mix, 'OUT', OLD):
@@ -226,12 +319,13 @@ def progress(details=False, existing=False):
         return mix.progress(jobs, digest(OUT/'plan.json'), True, details)
 
 
-def run():
+def run(host=None):
     import torch
     from src.fast_dllm import diffa_generate as decoder
     from v2.diffa import Diffa
     tasks, paths, settings, repeats, stamp = prepare()
-    pending = progress()
+    check_assignment(host, save=True)
+    pending = progress(host=host)
     if not pending:
         return
     # Preflight the isolated symbolic grader before taking the GPU.
@@ -241,6 +335,7 @@ def run():
         result, = evaluate('math500', dict(probe, rows=probe['rows'][:1]), ['#### '+probe['bank'][q]['answer']])
         if not all(result.values()):
             raise ValueError('Math-Verify preflight failed')
+    deferred = []
     print('Waiting for GPU.')
     with lock(OLD/'worker.lock', wait=True), gpu(), lock(PORT/'outputs/jenny-task-vectors.lock', wait=True), torch.inference_mode():
         with patch('v2.diffa.model_revisions', return_value=settings['checkpoint']):
@@ -253,26 +348,47 @@ def run():
             model.budget = 512 if arm.target in REASON else 1024
             excluded = set(repeats.get(arm.source+'-to-'+arm.target, []))
             with patch.object(mix, 'OUT', OUT), patch.object(mix, 'WAV', paths['neutral']), patch.object(mix, 'evaluate', evaluate):
-                mix.run_arm(arm, tasks, stamp, model, exclude=excluded)
-    print('All six-task transfers finished.')
+                try:
+                    mix.run_arm(arm, tasks, stamp, model, exclude=excluded)
+                except GradingTimeout as exc:
+                    print(f'{arm.name}: {exc}. Answers saved, scoring deferred.', flush=True)
+                    deferred.append(arm.name)
+    if deferred:
+        raise SystemExit('Scoring still pending for ' + ', '.join(deferred))
+    print('All assigned six-task transfers finished.')
 
 
 if __name__ == '__main__':
+    if sys.argv[1:] == ['_grade-mathif']:
+        import faulthandler
+        from v2.benchmarks import mathif
+        faulthandler.dump_traceback_later(270)
+        bank, records = json.load(sys.stdin)
+        json.dump(mathif.score(OLD/'release/mathif', bank, records), sys.stdout)
+        sys.exit(0)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('action', choices=['pack','plan','run','summary'])
     p.add_argument('--details', action='store_true')
     p.add_argument('--existing', action='store_true')
+    p.add_argument('--host', choices=['vox', 'kimi'])
+    p.add_argument('--replace-resume', action='store_true')
     args = p.parse_args()
+    if args.replace_resume and (args.action != 'plan' or args.host != 'vox'):
+        p.error('--replace-resume requires plan --host vox')
     if args.action == 'pack':
         pack()
     elif args.action == 'plan':
-        jobs = list(schedule())
-        print(len(jobs), 'new transfers,', sum(SIZES[a.target] for a in jobs), 'answers · six new fits · seed 42')
-        if BUNDLE.exists() and (OLD/'inputs.json').exists():
-            prepare()
+        jobs = assigned(args.host)
+        fits = {(a.source, a.first) for a in jobs if a.source in ('math500', 'bbh_multistep') and a.first != 'angry'}
+        print(len(jobs), 'transfers,', sum(SIZES[a.target] for a in jobs), f'answers · {len(fits)} fits · seed 42')
+        if args.host or (BUNDLE.exists() and (OLD/'inputs.json').exists()):
+            print('Plan', prepare()[-1])
+            check_assignment(args.host)
+            if args.replace_resume:
+                replace_resume()
     elif args.action == 'run':
-        run()
+        run(args.host)
     elif (OUT/'plan.json').exists():
-        progress(args.details, args.existing)
+        progress(args.details, args.existing, args.host)
     else:
         print('Waiting for transfer inputs or startup. See', OUT/'run.log')
