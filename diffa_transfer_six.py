@@ -258,7 +258,11 @@ def prepare():
     return tasks, paths, packet['settings'], repeats, digest(OUT/'plan.json')
 
 
-class GradingTimeout(Exception):
+class MathIFGradingError(Exception):
+    """Scoring failed after generation. Keep the complete arm pending."""
+
+
+class GradingTimeout(MathIFGradingError):
     pass
 
 
@@ -271,7 +275,16 @@ def grade_mathif(bank, records):
             check=True, timeout=300)
     except subprocess.TimeoutExpired as exc:
         raise GradingTimeout('MathIF grading exceeded 300 seconds') from exc
-    return json.loads(result.stdout)
+    except subprocess.CalledProcessError as exc:
+        raise MathIFGradingError(f'MathIF subprocess failed: {exc}') from exc
+    try:
+        scores = json.loads(result.stdout)
+    except json.JSONDecodeError as exc:
+        raise MathIFGradingError('Invalid JSON from MathIF grader') from exc
+    if not isinstance(scores, list) or len(scores) != len(records) or not all(
+            isinstance(row, dict) and {'hard', 'soft', 'correct'} <= row.keys() for row in scores):
+        raise MathIFGradingError('Incomplete MathIF scores')
+    return scores
 
 
 def evaluate(task, data, responses):
@@ -319,10 +332,14 @@ def progress(details=False, existing=False, host=None):
         return mix.progress(jobs, digest(OUT/'plan.json'), True, details)
 
 
+def ready_for_grading(arm):
+    if arm.target != 'mathif':
+        return False
+    answers = OUT/arm.name/'answers'
+    return all((answers/f'{i:03}.json').is_file() for i in range(1, SIZES['mathif'] + 1))
+
+
 def run(host=None):
-    import torch
-    from src.fast_dllm import diffa_generate as decoder
-    from v2.diffa import Diffa
     tasks, paths, settings, repeats, stamp = prepare()
     check_assignment(host, save=True)
     pending = progress(host=host)
@@ -336,6 +353,33 @@ def run(host=None):
         if not all(result.values()):
             raise ValueError('Math-Verify preflight failed')
     deferred = []
+    def process(arm, model):
+        excluded = set(repeats.get(arm.source+'-to-'+arm.target, []))
+        with patch.object(mix, 'OUT', OUT), patch.object(mix, 'WAV', paths['neutral']), patch.object(mix, 'evaluate', evaluate):
+            try:
+                mix.run_arm(arm, tasks, stamp, model, exclude=excluded)
+            except MathIFGradingError as exc:
+                print(f'{arm.name}: {exc}. Answers saved, scoring deferred.', flush=True)
+                deferred.append(arm.name)
+
+    # A previous grading crash must never block the next generation on restart.
+    retry = [arm for arm in pending if ready_for_grading(arm)]
+    remaining = [arm for arm in pending if arm not in retry]
+    if remaining:
+        generate(remaining, tasks, paths, settings, stamp, process)
+    for arm in retry:
+        print(f'Retrying {arm.name} on CPU from saved answers.', flush=True)
+        process(arm, None)
+    if deferred:
+        raise SystemExit('Scoring still pending for ' + ', '.join(deferred))
+    print('All assigned six-task transfers finished.')
+
+
+def generate(pending, tasks, paths, settings, stamp, process):
+    import torch
+    from src.fast_dllm import diffa_generate as decoder
+    from v2.diffa import Diffa
+
     print('Waiting for GPU.')
     with lock(OLD/'worker.lock', wait=True), gpu(), lock(PORT/'outputs/jenny-task-vectors.lock', wait=True), torch.inference_mode():
         with patch('v2.diffa.model_revisions', return_value=settings['checkpoint']):
@@ -346,22 +390,14 @@ def run(host=None):
             model.budget = 512
             fit(arm.source, arm.first, tasks[arm.source], paths, model, decoder, stamp)
             model.budget = 512 if arm.target in REASON else 1024
-            excluded = set(repeats.get(arm.source+'-to-'+arm.target, []))
-            with patch.object(mix, 'OUT', OUT), patch.object(mix, 'WAV', paths['neutral']), patch.object(mix, 'evaluate', evaluate):
-                try:
-                    mix.run_arm(arm, tasks, stamp, model, exclude=excluded)
-                except GradingTimeout as exc:
-                    print(f'{arm.name}: {exc}. Answers saved, scoring deferred.', flush=True)
-                    deferred.append(arm.name)
-    if deferred:
-        raise SystemExit('Scoring still pending for ' + ', '.join(deferred))
-    print('All assigned six-task transfers finished.')
+            process(arm, model)
 
 
 if __name__ == '__main__':
     if sys.argv[1:] == ['_grade-mathif']:
         import faulthandler
         from v2.benchmarks import mathif
+        faulthandler.enable()
         faulthandler.dump_traceback_later(270)
         bank, records = json.load(sys.stdin)
         json.dump(mathif.score(OLD/'release/mathif', bank, records), sys.stdout)

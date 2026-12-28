@@ -1,6 +1,6 @@
 """Portable written DIFFA-2 transfer and composition with the fitted 1k divergence vectors."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from importlib import import_module
 from itertools import combinations, permutations
@@ -175,10 +175,12 @@ def run_arm(arm, tasks, receipt, model, *, exclude=None):
     data = tasks[arm.target]
     folder = OUT / arm.name
     outputs = []
-    with model.steer(LAYER, arm.vector(tasks), 1.0):
+    with (nullcontext() if model is None else model.steer(LAYER, arm.vector(tasks), 1.0)):
         for i, row in enumerate(data['rows'], 1):
             path = folder / 'answers' / f'{i:03}.json'
             if not path.exists():
+                if model is None:
+                    raise FileNotFoundError(f'Missing answer for grading: {path}')
                 answer = model.generate(WAV, row['prompt'])
                 write_json(path, dict(protocol=receipt, arm=arm.name, record=row, **answer))
                 print(f"{arm.name} {i}/{len(data['rows'])} {row['question_id']} {row['order']}", flush=True)

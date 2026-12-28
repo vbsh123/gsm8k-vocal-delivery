@@ -75,10 +75,68 @@ class CrossTask(unittest.TestCase):
             self.assertFalse((folder/'paired-summary.json').exists())
             self.assertFalse((folder/'scores.jsonl').exists())
             child.side_effect = None
-            child.return_value.stdout = '[{"hard": true}]'
-            six.mix.run_arm(arm, data, 'stamp', model, exclude=set())
+            child.return_value.stdout = '[{"hard": true, "soft": 1.0, "correct": false}]'
+            six.mix.run_arm(arm, data, 'stamp', None, exclude=set())
             self.assertEqual(model.generate.call_count, 1)
             self.assertTrue((folder/'paired-summary.json').exists())
+
+    def test_crash_is_deferred_and_retry_runs_last_without_gpu(self):
+        arm = six.mix.Arm('mathif', 'gsm8k', 'happy')
+        next_arm = six.mix.Arm('pbif', 'gsm8k', 'happy')
+        jobs = [arm, next_arm]
+        calls = []
+
+        def generate(pending, *args):
+            self.assertEqual(pending, [next_arm])
+            args[-1](next_arm, 'gpu')
+
+        def run_arm(job, tasks, stamp, model, **kwargs):
+            calls.append((job, model))
+            if job == arm:
+                six.grade_mathif({}, [{}])
+
+        crash = subprocess.CalledProcessError(-signal.SIGSEGV, ['grader'])
+        with TemporaryDirectory() as tmp, patch.object(six, 'OUT', Path(tmp)), \
+                patch.object(six, 'prepare', return_value=({}, {'neutral': 'wav'}, {}, {}, 'stamp')), \
+                patch.object(six, 'check_assignment'), patch.object(six, 'progress', return_value=jobs), \
+                patch.object(six, 'generate', side_effect=generate) as gpu, \
+                patch.object(six.mix, 'run_arm', side_effect=run_arm), \
+                patch.object(six.subprocess, 'run', side_effect=crash):
+            for i in range(1, 211):
+                six.write_json(six.OUT/arm.name/'answers'/f'{i:03}.json', {})
+            with self.assertRaisesRegex(SystemExit, arm.name):
+                six.run('vox')
+            self.assertEqual(calls, [(next_arm, 'gpu'), (arm, None)])
+            jobs.pop()
+            with self.assertRaisesRegex(SystemExit, arm.name):
+                six.run('vox')
+            self.assertEqual(gpu.call_count, 1)
+
+    def test_failed_grader_does_not_interrupt_generation_or_mark_complete(self):
+        arm = six.mix.Arm('mathif', 'gsm8k', 'happy')
+        next_arm = six.mix.Arm('pbif', 'gsm8k', 'happy')
+        def generate(pending, *args):
+            for job in pending:
+                args[-1](job, 'gpu')
+        def run_arm(job, *args, **kwargs):
+            if job == arm:
+                six.grade_mathif({}, [{}])
+        with TemporaryDirectory() as tmp, patch.object(six, 'OUT', Path(tmp)), \
+                patch.object(six, 'prepare', return_value=({}, {'neutral': 'wav'}, {}, {}, 'stamp')), \
+                patch.object(six, 'check_assignment'), patch.object(six, 'progress', return_value=[arm, next_arm]), \
+                patch.object(six, 'generate', side_effect=generate), \
+                patch.object(six.mix, 'run_arm', side_effect=run_arm) as worker, \
+                patch.object(six.subprocess, 'run', side_effect=subprocess.CalledProcessError(-11, ['grader'])):
+            with self.assertRaisesRegex(SystemExit, arm.name):
+                six.run('vox')
+            self.assertEqual([c.args[0] for c in worker.call_args_list], [arm, next_arm])
+            self.assertFalse((six.OUT/arm.name/'paired-summary.json').exists())
+
+    def test_malformed_child_output_does_not_count_as_wrong_answers(self):
+        for text in ('', '[]', '[{}]'):
+            with patch.object(six.subprocess, 'run', return_value=Mock(stdout=text)), \
+                    self.assertRaises(six.MathIFGradingError):
+                six.grade_mathif({}, [{}])
 
     def test_coverage_and_no_repeated_transfers(self):
         old = six.mix.schedule('transfer', '1/1')
