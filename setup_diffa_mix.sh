@@ -15,6 +15,28 @@ base=/workspace/gsm8k-vocal-delivery
 portable="$(dirname "$PWD")/diffa-mix"
 portable_out="$portable/outputs/diffa-mix-1024"
 case "$action" in
+    paper-diffa|paper-kimi|paper-vox)
+        role="${action#paper-}"
+        python3 -m v2.split_reasoning check "$role"
+        paper="$PWD/outputs/diffa-paper-followup"
+        mkdir -p "$paper"
+        exec 8>"$paper/split.lock"
+        flock -n 8 || { echo "Already queued. See $paper/split.log"; exit 1; }
+        nohup bash "$PWD/setup_diffa_mix.sh" "$action-worker" </dev/null >>"$paper/split.log" 2>&1 &
+        echo "$role paper worker queued PID $! · $paper/split.log"
+        exit ;;
+    paper-diffa-worker)
+        flock -n 8 || exit 1
+        export PYTHONPATH="$PWD/external/DIFFA/DIFFA-2"
+        exec .venv-diffa/bin/python -u -m v2.split_reasoning run diffa ;;
+    paper-kimi-worker|paper-vox-worker)
+        flock -n 8 || exit 1
+        base="$PWD"
+        cd "$portable"
+        out="$portable_out"
+        if [[ "$action" == paper-kimi-worker ]]; then
+            export MIX_HF_HOME="${MIX_HF_HOME:-/dev/shm/diffa-mix-$UID}"
+        fi ;;
     vox-native-summary)
         log="$PWD/outputs/diffa-vox-native-512/run.log"
         if [[ -f "$log" ]]; then tail -n 5 "$log"; fi
@@ -303,6 +325,11 @@ from peft import get_peft_model
 PY
 if [[ "$action" == vox-native-worker ]]; then
     exec "$py" -u "$base/diffa_vox_native.py" run
+fi
+if [[ "$action" == paper-kimi-worker || "$action" == paper-vox-worker ]]; then
+    role="${action#paper-}"
+    cd "$base"
+    exec "$py" -u -m v2.split_reasoning run "${role%-worker}"
 fi
 if [[ "$action" == kimi-pilot-worker ]]; then
     exec "$py" -u "$base/diffa_ifeval_pilots.py" run

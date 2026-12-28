@@ -64,11 +64,8 @@ def grade(run, rows):
             for row, result in zip(rows, metrics, strict=True)]
 
 
-def prepare(task, ref):
-    import diffa_bbh_mmlu as bbh
-    import diffa_reasoning_extra as extra
-    import diffa_transfer_bbh as transfer
-    from diffa_reasoning_divergence import Run, task_root
+def make_run(task, plan, paths):
+    from diffa_reasoning_divergence import Run
 
     class Followup(Run):
         @property
@@ -78,6 +75,15 @@ def prepare(task, ref):
         def treatment(self, arm):
             kind, emotion = arm.split("-")
             return (emotion, None) if kind == "natural" else ("neutral", emotion)
+
+    return Followup(task, plan, paths)
+
+
+def prepare(task, ref):
+    import diffa_bbh_mmlu as bbh
+    import diffa_reasoning_extra as extra
+    import diffa_transfer_bbh as transfer
+    from diffa_reasoning_divergence import task_root
 
     sources = {"gsm8k": task_root("gsm8k"), MULTI: extra.OUT / MULTI, TEMP: bbh.OUT / TEMP,
                TRACK: bbh.ROUND2 / TRACK, "math500": transfer.NUMERIC / "math500"}
@@ -89,7 +95,7 @@ def prepare(task, ref):
     audio = {s: digest(ref.paths[s]) for s in ("neutral", "angry", *EMOTIONS)}
     if audio != {s: transfer.six.WAV_HASHES[s] for s in audio}:
         raise ValueError("Unexpected Jenny recordings")
-    run = Followup(task, plan, ref.paths)
+    run = make_run(task, plan, ref.paths)
     freeze(run.root / "plan.json", plan)
     freeze(run.root / "audio.json", audio)
     base = read_rows(source / "neutral/scores.jsonl")
@@ -132,7 +138,7 @@ def reuse_tracking(run, arm):
     return rows
 
 
-def answers(run, arm, model, decoder):
+def answers(run, arm, model, decoder, *, six_cache=None):
     import torch
     import diffa_divergence_1k as divergence
     import diffa_transfer_bbh as transfer
@@ -145,15 +151,16 @@ def answers(run, arm, model, decoder):
     if not edit:
         return run.answers(arm, model, live=model is None)
     vector = folder / "direction.pt"
-    cached = transfer.OUT / "fits" / run.task / edit
+    cache = transfer.OUT if six_cache is None else six_cache
+    cached = cache / "fits" / run.task / edit
     if not vector.exists() and (cached / "direction.pt").exists():
-        stamp = digest(transfer.OUT / "plan.json")
+        stamp = digest(cache / "plan.json")
         expected = dict(run=stamp, task=run.task, emotion=edit, budget=512)
         saved = torch.load(cached / "direction.pt", map_location="cpu", weights_only=True)
         if (transfer.six.read(cached / "protocol.json") != expected
                 or saved["protocol"] != digest(cached / "protocol.json")
-                or transfer.six.read(transfer.OUT / "plan.json")["audio"] !=
-                transfer.six.read(run.root / "audio.json")):
+                or (six_cache is None and transfer.six.read(cache / "plan.json")["audio"] !=
+                    transfer.six.read(run.root / "audio.json"))):
             raise ValueError(f"Unexpected transfer fit for {run.task} {edit}")
         freeze(folder / "reuse.json", dict(source=digest(cached / "direction.pt"), run=stamp))
         atomic_bytes(vector, (cached / "direction.pt").read_bytes())
