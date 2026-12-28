@@ -15,6 +15,25 @@ base=/workspace/gsm8k-vocal-delivery
 portable="$(dirname "$PWD")/diffa-mix"
 portable_out="$portable/outputs/diffa-mix-1024"
 case "$action" in
+    vox-native-summary)
+        log="$PWD/outputs/diffa-vox-native-512/run.log"
+        if [[ -f "$log" ]]; then tail -n 5 "$log"; fi
+        exec python3 diffa_vox_native.py summary ;;
+    vox-native)
+        [[ -s "$portable_out/six-task/assignment.json" && -s "$PWD/../diffa-reasoning-transfer.zip" ]] ||
+            { echo 'Missing split assignment or transfer bundle on Voxtral.'; exit 1; }
+        native="$PWD/outputs/diffa-vox-native-512"
+        mkdir -p "$native"
+        exec 8>"$native/launch.lock"
+        flock -n 8 || { echo "Already queued. See $native/run.log"; exit 1; }
+        nohup bash "$PWD/setup_diffa_mix.sh" vox-native-worker </dev/null >>"$native/run.log" 2>&1 &
+        echo "Priority Multistep and MATH-500 queued PID $! · $native/run.log"
+        exit ;;
+    vox-native-worker)
+        flock -n 8 || exit 1
+        base="$PWD"
+        cd "$portable"
+        out="$portable_out" ;;
     six-pack) exec .venv-diffa/bin/python -u diffa_transfer_six.py pack ;;
     vox-six-plan) exec python3 diffa_transfer_six.py plan ;;
     vox-six-summary|vox-split-summary|kimi-split-summary)
@@ -282,6 +301,9 @@ from src.modeling_DIFFA import DIFFAModel
 from src.fast_dllm.model.modeling_llada import LLaDAModelLM
 from peft import get_peft_model
 PY
+if [[ "$action" == vox-native-worker ]]; then
+    exec "$py" -u "$base/diffa_vox_native.py" run
+fi
 if [[ "$action" == kimi-pilot-worker ]]; then
     exec "$py" -u "$base/diffa_ifeval_pilots.py" run
 fi
