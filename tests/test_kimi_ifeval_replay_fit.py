@@ -72,3 +72,36 @@ class FitReplayTest(TestCase):
                 self.assertEqual(set(replay.read(out/"comparison.json")["scores"]),set(spec["fit"]))
                 with self.assertRaises(ValueError):
                     replay.cached(items[0][0], items[0][-1], "stale")
+
+    def test_live_scores_only_matched_completed_ids_without_finalizing(self):
+        spec, items, _ = self.inputs()
+        with TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            root = Path(tmp)
+            out = root / "replay"
+            protocol = out / "protocol.json"
+            write_json(protocol, dict(ids=spec["fit"], split="fit", steering=False, wav=replay.WAV))
+            write_json(root / "ifeval/plan.json", dict(bank={}))
+            refs = {q: "old" for q in spec["fit"]}
+            wanted = [items[2], items[-1]]
+            for i, (q, _, _, key) in enumerate(wanted):
+                write_json(out / "answers/neutral" / f"{key}.json",
+                           dict(q=q, arm="neutral", order="", key=key,
+                                protocol=replay.digest(protocol), response="new" if i else "old"))
+
+            def grade(cache, bank, rows):
+                self.assertEqual([r["question_id"] for r in rows], [x[0] for x in wanted])
+                return [{mode+"_"+unit: value for mode in ("strict", "loose")
+                         for unit, value in (("prompt", r["response"] == "new"),
+                                             ("instructions", [False] if i == 0 else
+                                              [True, r["response"] == "new"]))}
+                        for i, r in enumerate(rows)]
+
+            with (patch.object(replay, "OUT", out), patch.object(replay.spoken, "RUNS", root),
+                  patch.object(replay, "saved_references", return_value=[("saved fit", refs)]),
+                  patch.object(replay.ifeval, "score", side_effect=grade)):
+                replay.live()
+            self.assertFalse((out / "comparison.json").exists())
+            self.assertIn("2/254 (0.8%)", output.getvalue())
+            self.assertIn("Text changed 1/2 (50.0%)", output.getvalue())
+            self.assertIn("strict_prompt 1/2 (50.00%) vs 0/2 (0.00%), +50.00 pp, 1 flipped", output.getvalue())
+            self.assertIn("loose_instructions 2/3 (66.67%) vs 1/3 (33.33%)", output.getvalue())

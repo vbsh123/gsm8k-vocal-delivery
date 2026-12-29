@@ -16,7 +16,8 @@ import tarfile
 import kimi_ifeval_refit as refit
 from kimi_ifeval_refit import old, read, spoken, sweep
 from v2.benchmarks import ifeval
-from v2.utils import ROOT, digest, freeze, gpu, lock, write_json
+from v2.experiment import row_id
+from v2.utils import ROOT, digest, freeze, gpu, lock, read_rows, write_json
 
 OUT = ROOT / "outputs/kimi-ifeval-1024-neutral-replay-fit254"
 SCRIPT = Path(__file__).resolve()
@@ -122,10 +123,106 @@ def score():
     print("Download", archive)
 
 
+def saved_references(ids):
+    # The refit reused the first 190 traces and captured the remaining 64 itself.
+    reference = {}
+    for q in ids:
+        key = row_id(dict(question_id=q, order="", style="neutral"))
+        path = refit.OUT / "ifeval/angry/fit" / f"{key}.json"
+        if not path.exists():
+            path = sweep.OUT / "fit" / f"{q}.json"
+        if not path.exists():
+            break
+        row = read(path)
+        if row["q"] != q:
+            raise ValueError(f"Wrong saved fitting trace for {q}")
+        reference[q] = row["neutral"]
+    if len(reference) == len(ids) and text_digest(reference) == FIT:
+        yield "saved fit", reference
+    else:
+        print("Complete verified fitting traces unavailable. Showing fresh scores only for this comparison.")
+    # The original 1024-token delivery run may only exist in the local archive.
+    for folder in ("kimi-spoken-ifeval508-sad-terrified", "kimi-spoken-ifeval508-happy",
+                   "kimi-spoken-ifeval508"):
+        path = ROOT / "outputs" / folder / "official-scored.jsonl"
+        if path.is_file():
+            texts = {r["question_id"]: r["response"] for r in read_rows(path)
+                     if r["condition"] == "neutral" and r["question_id"] in ids}
+            if set(texts) == set(ids) and text_digest(texts) == DELIVERY:
+                yield "original delivery", texts
+                break
+
+
+def report_rates(scores, before=None):
+    for mode in ("strict", "loose"):
+        for unit in ("prompt", "instructions"):
+            key = f"{mode}_{unit}"
+
+            def flags(rows):
+                if unit == "prompt":
+                    return [r[key] for r in rows]
+                return [flag for r in rows for flag in r[key]]
+
+            now = flags(scores)
+            rate = sum(now) / len(now)
+            line = f"{key} {sum(now)}/{len(now)} ({rate:.2%})"
+            if before is not None:
+                old_flags = flags(before)
+                old_rate = sum(old_flags) / len(old_flags)
+                changes = sum(a != b for a, b in zip(old_flags, now, strict=True))
+                line += f" vs {sum(old_flags)}/{len(old_flags)} ({old_rate:.2%}), "
+                line += f"{100*(rate-old_rate):+.2f} pp, {changes} flipped"
+            print(line)
+
+
+def live():
+    """Read an atomic snapshot of completed answers. Never write a partial score file."""
+    protocol = OUT / "protocol.json"
+    if not protocol.is_file():
+        print("Replay has not initialized yet.")
+        return
+    stamp = digest(protocol)
+    spec = read(protocol)
+    ids = spec["ids"]
+    if (len(ids) != 254 or set(ids) != set(read(sweep.fit.SPLIT)["collection_ids"])
+            or spec["split"] != "fit" or spec["steering"] or spec["wav"] != WAV):
+        raise ValueError("Expected the 254-prompt neutral fitting replay")
+    fresh = {}
+    for q in ids:
+        key = row_id(dict(question_id=q, order="", style="neutral"))
+        text = cached(q, key, stamp)
+        if text is not None:
+            fresh[q] = text
+    n = len(fresh)
+    print(f"{n}/{len(ids)} ({n/len(ids):.1%}) completed. Scores below use completed prompts only.")
+    if not n:
+        return
+    src = spoken.RUNS / "ifeval"
+    bank = read(src / "plan.json")["bank"]
+
+    def grade(texts):
+        rows = [dict(question_id=q, response=texts[q]) for q in fresh]
+        result = ifeval.score(src / "release", bank, rows)
+        if len(result) != n:
+            raise ValueError("Incomplete scoring")
+        return result
+
+    scores = grade(fresh)
+    compared = False
+    for label, texts in saved_references(ids):
+        changed = sum(fresh[q] != texts[q] for q in fresh)
+        print(f"Fresh vs {label} on matched IDs. Text changed {changed}/{n} ({changed/n:.1%}).")
+        report_rates(scores, grade(texts) if changed else scores)
+        compared = True
+    if not compared:
+        report_rates(scores)
+
+
 def summary():
     path = OUT / "comparison.json"
     if not path.exists():
-        print(len(list((OUT / "answers/neutral").glob("*.json"))), "/ 254 fresh neutral answers")
+        n = len(list((OUT / "answers/neutral").glob("*.json")))
+        print(f"{n}/254 ({n/254:.1%}) fresh neutral answers")
         if (OUT / "run.log").exists():
             print(*read_tail(), sep="\n")
         return
@@ -166,13 +263,15 @@ def start():
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("start", "summary", "worker", "score"))
+    parser.add_argument("action", choices=("start", "summary", "worker", "score", "live"))
     args = parser.parse_args()
     if args.action == "start":
         try:
             start()
         except BlockingIOError:
             print("Replay already queued or running")
+    elif args.action == "live":
+        live()
     elif args.action == "summary":
         summary()
     elif args.action == "score":
