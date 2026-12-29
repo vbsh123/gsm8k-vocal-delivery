@@ -1,5 +1,6 @@
 """Kimi written reasoning on the paper cohorts. Run python3 -m v2.kimi_reasoning start."""
 import argparse
+import fcntl
 import gc
 from hashlib import sha256
 from importlib import import_module
@@ -246,7 +247,10 @@ def start(tasks):
         raise SystemExit(f"Missing paper inputs {BUNDLE}")
     if not PYTHON.is_file():
         raise SystemExit(f"Missing Kimi environment {PYTHON}")
-    with lock(OUT / "worker.lock") as lease:
+    OUT.mkdir(parents=True, exist_ok=True)
+    # Keep the same open file description locked in the detached worker.
+    with (OUT / "worker.lock").open("a") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for task in tasks:
             plan = prepare(task)
             print(task, len(plan["reasoning_split"]["test_ids"]), "test")
@@ -257,6 +261,7 @@ def start(tasks):
                                      env=env, cwd=ROOT, start_new_session=True, pass_fds=(lease.fileno(),),
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         print("Kimi written reasoning queued, PID", child.pid, "Log:", OUT/"run.log")
+        return child
 
 
 if __name__ == "__main__":

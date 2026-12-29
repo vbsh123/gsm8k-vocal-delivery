@@ -29,6 +29,42 @@ class KimiReasoning(unittest.TestCase):
                                   for q in ["fit", "test"] for s in self.styles])
         write_json(self.run_dir / "plan.json", self.plan)
 
+    def test_launcher_transfers_lock_until_worker_exit(self):
+        import sys
+        import time
+
+        # Exercise the real Popen and flock with a CPU-only stand-in worker.
+        root = queue.OUT / "sandbox"
+        module = root / "v2"
+        module.mkdir(parents=True)
+        (module / "__init__.py").touch()
+        (module / "kimi_reasoning.py").write_text(
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            "assert sys.argv[1:] == ['worker', '--tasks', 'gsm8k']\n"
+            "Path('ready').touch()\n"
+            "while not Path('finish').exists(): time.sleep(0.02)\n"
+        )
+        self.enterContext(patch.object(queue, "ROOT", root))
+        self.enterContext(patch.object(queue, "PYTHON", Path(sys.executable)))
+        self.enterContext(patch.object(queue, "BUNDLE", self.run_dir / "plan.json"))
+        self.enterContext(patch.object(queue, "prepare", return_value=self.plan))
+        child = queue.start(["gsm8k"])
+        try:
+            for _ in range(250):
+                if (root / "ready").exists() or child.poll() is not None:
+                    break
+                time.sleep(0.02)
+            self.assertTrue((root / "ready").exists(), (queue.OUT / "run.log").read_text())
+            with self.assertRaises(BlockingIOError):
+                queue.start(["gsm8k"])
+        finally:
+            (root / "finish").touch()
+            child.wait(timeout=5)
+        self.assertEqual(child.returncode, 0)
+        with queue.lock(queue.OUT / "worker.lock"):
+            pass
+
     def test_all_emotions_and_resume(self):
         import torch
         calls, fits = [], []
