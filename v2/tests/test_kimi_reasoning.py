@@ -126,3 +126,96 @@ class KimiReasoning(unittest.TestCase):
             queue.worker(["gsm8k"])
         self.assertEqual(run.call_count, 8)
         export.assert_called_once()
+
+    def test_speech_preserves_structure_and_options(self):
+        say = queue.kimi_spoken.transcript
+        self.assertEqual(say(queue.MULTI, "((-2 - 5 * -5) + 3) ="),
+                         "open parenthesis open parenthesis negative 2 minus 5 times negative 5 "
+                         "close parenthesis plus 3 close parenthesis equals")
+        with self.assertRaises(ValueError):
+            say(queue.MULTI, "2 / 5 =")
+        question = "Where?\nOptions:\n(A) red\n(B) blue\n(C) green"
+        self.assertEqual(say(queue.TRACK, question),
+                         "Where?\nOptions:\nOption A: red\nOption B: blue\nOption C: green")
+        with self.assertRaises(ValueError):
+            say(queue.TEMP, question)
+        with self.assertRaises(ValueError):
+            say("math500", "Diagram")
+
+    def test_spoken_pipeline_resumes_and_never_passes_transcript(self):
+        import io
+        import wave
+        import torch
+        from v2 import kimi_spoken
+        from v2.benchmarks.written import ARITHMETIC
+
+        def pcm(ssml):
+            buffer = io.BytesIO()
+            with wave.open(buffer, "wb") as stream:
+                stream.setparams((1, 2, 24000, 0, "NONE", ""))
+                stream.writeframes(ssml.encode() * 2)
+            return buffer.getvalue()
+
+        bank = {"fit": {"question": "One & two?"}, "test": {"question": "Three?", "answer": "42"}}
+        media = kimi_spoken.inputs("gsm8k", bank, ARITHMETIC, list(bank), self.styles)
+        plan = dict(self.plan, bank=bank, **media)
+        plan.pop("audio")
+        write_json(self.run_dir / "plan.json", plan)
+        self.assertEqual(len(plan["requests"]), 10)
+        keys = {(r["question_id"], r["style"]): r["clip"] for r in plan["records"]}
+        self.assertIn("One &amp; two?", plan["requests"][keys["fit", "neutral"]]["ssml"])
+        self.assertIn('style="cheerful"', plan["requests"][keys["test", "happy"]]["ssml"])
+        prompt = ARITHMETIC.replace("below", "in the audio")
+        self.assertEqual({r["prompt"] for r in plan["records"]}, {prompt})
+        calls, fits = [], []
+
+        class Model:
+            checkpoint = {"revision": "test"}
+            settings = {"checkpoint": checkpoint}
+
+            def generate(self, path, text):
+                calls.append((path.stem, text))
+                return dict(response="ok")
+
+            def steer(self, *args):
+                return nullcontext()
+
+        def measure(name, model, paths, text, emotion, layer):
+            fits.append((paths["neutral"].stem, paths[emotion].stem, text))
+            return dict(delta=torch.tensor([1.]), step=1)
+
+        with patch("v2.azure.synthesize", side_effect=pcm) as synth, \
+                patch("v2.experiment.backend", return_value=Model()), \
+                patch("v2.experiment.gpu", nullcontext), patch("v2.divergence.measure", measure):
+            for _ in range(2):
+                for s in queue.STYLES:
+                    kimi_spoken.materialize(self.run_dir, plan, s)
+                    queue.generate("gsm8k", plan, s)
+            self.assertEqual(synth.call_count, 10)
+        self.assertEqual(fits, [(keys["fit", "neutral"], keys["fit", s], prompt) for s in queue.STYLES])
+        self.assertCountEqual(calls, [(keys["test", s], prompt) for s in self.styles]
+                              + [(keys["test", "neutral"], prompt)] * 4)
+        for arm, folder, style in queue.folders(self.run_dir):
+            self.assertEqual(queue.answers(self.run_dir, plan, folder, style),
+                             [{"question_id": "test", "response": "ok"}])
+        wav = self.run_dir / "audio" / (keys["test", "neutral"] + ".wav")
+        wav.write_bytes(b"corrupt")
+        with self.assertRaisesRegex(ValueError, "Audio differs"):
+            kimi_spoken.materialize(self.run_dir, plan, "angry")
+
+    def test_spoken_worker_prepares_audio_and_propagates_mode(self):
+        with patch.object(queue, "SPOKEN", True), \
+                patch.object(queue, "lock", return_value=nullcontext()), \
+                patch.object(queue.kimi_spoken, "materialize") as make, \
+                patch.object(queue.subprocess, "run") as run, patch.object(queue, "export"):
+            queue.worker(["gsm8k"])
+        self.assertEqual([call.args[2] for call in make.call_args_list], list(queue.STYLES))
+        self.assertEqual(run.call_count, 8)
+        for call in run.call_args_list:
+            self.assertIn("--spoken", call.args[0])
+
+    def test_spoken_preflight_requires_credentials_for_new_audio(self):
+        with patch.dict("os.environ", {}, clear=True):
+            plan = dict(benchmark="gsm8k", requests={"new": {"text": "question"}})
+            with self.assertRaisesRegex(SystemExit, "AZURE_SPEECH"):
+                queue.kimi_spoken.preflight(self.run_dir, plan)

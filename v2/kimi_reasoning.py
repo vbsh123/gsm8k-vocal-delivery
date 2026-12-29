@@ -1,4 +1,4 @@
-"""Kimi written reasoning on the paper cohorts. Run python3 -m v2.kimi_reasoning start."""
+"""Kimi reasoning on the paper cohorts. Use start --spoken for spoken questions."""
 import argparse
 import fcntl
 import gc
@@ -12,11 +12,12 @@ import sys
 import tarfile
 from zipfile import ZipFile
 
-from . import experiment
+from . import experiment, kimi_spoken
 from .benchmarks.written import half_split
 from .complete_reasoning import MULTI, TEMP, TRACK, verify
 from .utils import ROOT, atomic_bytes, digest, freeze, lock
 
+SPOKEN = False
 OUT = ROOT / "outputs/kimi-written-reasoning-L22"
 BUNDLE = ROOT.parent / "diffa-reasoning-transfer.zip"
 LEASE = ROOT.parent / "diffa-mix/outputs/diffa-mix-1024/six-task/launch.lock"
@@ -52,28 +53,32 @@ def inputs(task, bundle, cache):
 
 
 def prepare(task):
-    from run_queues.flipped_budget import WAV_HASHES
-
     run = OUT / task
     with ZipFile(BUNDLE) as z:
         bank, instruction, fit, test = inputs(task, z, run / "release")
         if (fit, test) != half_split(bank) or any("answer" in bank[q] for q in fit):
             raise ValueError("Unexpected split or label in fitting pool")
-        for style, sha in WAV_HASHES.items():
-            data = z.read(style + ".wav")
-            path = run / "audio" / (style + ".wav")
-            if sha256(data).hexdigest() != sha or (path.exists() and digest(path) != sha):
-                raise ValueError("Changed Jenny clip " + style)
-            if not path.exists():
-                atomic_bytes(path, data)
-            freeze(path.with_suffix(".json"), dict(clip_id=style, audio_sha256=sha))
-    records = [dict(question_id=q, order="", style=s, clip=s,
-                    prompt=instruction + "\n\n" + bank[q]["question"])
-               for q in fit + test for s in ("neutral", *STYLES)]
-    plan = dict(benchmark=task, model="kimi", budget=512, placement="flipped", seed=42,
-                styles=["neutral", *STYLES], audio=WAV_HASHES, bank=bank, records=records,
+        styles = ["neutral", *STYLES]
+        if SPOKEN:
+            media = kimi_spoken.inputs(task, bank, instruction, fit + test, styles)
+        else:
+            from run_queues.flipped_budget import WAV_HASHES
+            for style, sha in WAV_HASHES.items():
+                data = z.read(style + ".wav")
+                path = run / "audio" / (style + ".wav")
+                if sha256(data).hexdigest() != sha or (path.exists() and digest(path) != sha):
+                    raise ValueError("Changed Jenny clip " + style)
+                if not path.exists():
+                    atomic_bytes(path, data)
+                freeze(path.with_suffix(".json"), dict(clip_id=style, audio_sha256=sha))
+            records = [dict(question_id=q, order="", style=s, clip=s,
+                            prompt=instruction + "\n\n" + bank[q]["question"])
+                       for q in fit + test for s in styles]
+            media = dict(placement="flipped", audio=WAV_HASHES, records=records)
+    plan = dict(benchmark=task, model="kimi", budget=512, seed=42, styles=styles, bank=bank,
                 reasoning_split=dict(collection_ids=fit, test_ids=test),
-                layer=22, strength=1, method="divergence", schedule="all", input_order="text-first")
+                layer=22, strength=1, method="divergence", schedule="all", input_order="text-first",
+                **media)
     freeze(run / "plan.json", plan)
     return plan
 
@@ -110,7 +115,14 @@ def answers(run, plan, folder, style):
         if not path.exists():
             continue
         row = read(path)
-        if (row["record"] != r or row["audio_sha256"] != plan["audio"][style]
+        if plan.get("placement") == "spoken":
+            receipt = read(run / "audio" / (r["clip"] + ".json"))
+            if receipt["clip_id"] != r["clip"]:
+                raise ValueError(f"Unmatched recording {path}")
+            expected = receipt["audio_sha256"]
+        else:
+            expected = plan["audio"][style]
+        if (row["record"] != r or row["audio_sha256"] != expected
                 or row["plan_sha256"] != token or not isinstance(row["response"], str)):
             raise ValueError(f"Unmatched response {path}")
         rows.append(dict(question_id=r["question_id"], response=row["response"]))
@@ -193,6 +205,9 @@ def summary():
         if not (run / "plan.json").exists():
             continue
         plan = read(run / "plan.json")
+        if SPOKEN:
+            count = sum(1 for _ in (run / "audio").glob("*.json"))
+            print(task, f"{count}/{len(plan['requests'])} recordings")
         n = len(plan["reasoning_split"]["test_ids"])
         for arm, folder, style in folders(run):
             path = run / "scores" / (arm + ".json")
@@ -209,7 +224,8 @@ def summary():
 
 
 def export():
-    target = OUT.parent.parent.parent / "kimi-written-reasoning.tar.gz"
+    target = OUT.parent.parent.parent / ("kimi-spoken-reasoning.tar.gz" if SPOKEN
+                                        else "kimi-written-reasoning.tar.gz")
     temp = target.with_suffix(".tmp")
     with tarfile.open(temp, "w:gz") as z:
         for task in TASKS:
@@ -220,25 +236,52 @@ def export():
     print(target)
 
 
+def mode_args():
+    return ["--spoken"] if SPOKEN else []
+
+
+def run_round(task, style):
+    subprocess.run([sys.executable, "-u", "-m", "v2.kimi_reasoning", "generate",
+                    "--tasks", task, "--emotion", style, *mode_args()], cwd=ROOT, check=True)
+    try:
+        grader = ROOT / ".venv-diffa/bin/python"
+        if task == "math500":
+            # Reuse the pinned, isolated CPU grading environment from the native queue.
+            from diffa_vox_native import GRADE, install_grader
+            install_grader()
+            grader = GRADE
+        subprocess.run([grader, "-u", "-m", "v2.kimi_reasoning",
+                        "score", "--tasks", task, *mode_args()], cwd=ROOT, check=True, timeout=1600)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("Scoring deferred. Saved answers retained.", exc, flush=True)
+
+
 def worker(tasks):
-    # Each child exits before the next model load. Keep the launcher lock across stages.
-    with lock(LEASE, wait=True):
-        for style in STYLES:
-            for task in tasks:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    rounds = [(task, style) for style in STYLES for task in tasks]
+    stop = Event()
+
+    def audio_for(task, style):
+        run = OUT / task
+        kimi_spoken.materialize(run, read(run / "plan.json"), style, stop)
+
+    # One CPU thread can prepare the next task while the GPU works on this one.
+    print("Waiting for the Kimi queue lock", LEASE, flush=True)
+    with lock(LEASE, wait=True), ThreadPoolExecutor(max_workers=1) as pool:
+        print("Starting", "spoken" if SPOKEN else "written", "reasoning", flush=True)
+        pending = pool.submit(audio_for, *rounds[0]) if SPOKEN else None
+        try:
+            for i, (task, style) in enumerate(rounds):
+                if pending is not None:
+                    pending.result()
+                    if i+1 < len(rounds):
+                        pending = pool.submit(audio_for, *rounds[i+1])
                 print("Starting", task, style, flush=True)
-                subprocess.run([sys.executable, "-u", "-m", "v2.kimi_reasoning", "generate",
-                                "--tasks", task, "--emotion", style], cwd=ROOT, check=True)
-                try:
-                    grader = ROOT / ".venv-diffa/bin/python"
-                    if task == "math500":
-                        # Reuse the pinned, isolated CPU grading environment from the native queue.
-                        from diffa_vox_native import GRADE, install_grader
-                        install_grader()
-                        grader = GRADE
-                    subprocess.run([grader, "-u", "-m", "v2.kimi_reasoning",
-                                    "score", "--tasks", task], cwd=ROOT, check=True, timeout=1600)
-                except (OSError, ValueError, subprocess.SubprocessError) as exc:
-                    print("Scoring deferred. Saved answers retained.", exc, flush=True)
+                run_round(task, style)
+        finally:
+            stop.set()
         export()
 
 
@@ -254,22 +297,33 @@ def start(tasks):
         for task in tasks:
             plan = prepare(task)
             print(task, len(plan["reasoning_split"]["test_ids"]), "test")
+            if SPOKEN:
+                kimi_spoken.preflight(OUT / task, plan)
         env = dict(os.environ, HF_HOME=str(ROOT.parent/".hf_home"), HF_HUB_DISABLE_XET="1")
         env.pop("TRANSFORMERS_CACHE", None)
         with (OUT/"run.log").open("a") as log:
-            child = subprocess.Popen([PYTHON, "-u", "-m", "v2.kimi_reasoning", "worker", "--tasks", *tasks],
+            cmd = [PYTHON, "-u", "-m", "v2.kimi_reasoning", "worker", "--tasks", *tasks, *mode_args()]
+            child = subprocess.Popen(cmd,
                                      env=env, cwd=ROOT, start_new_session=True, pass_fds=(lease.fileno(),),
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-        print("Kimi written reasoning queued, PID", child.pid, "Log:", OUT/"run.log")
+        print("Kimi", "spoken" if SPOKEN else "written", "reasoning queued, PID", child.pid, "Log:", OUT/"run.log")
         return child
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("start","worker","generate","score","summary","export","check"))
-    parser.add_argument("--tasks", nargs="+", choices=TASKS, default=TASKS)
+    parser.add_argument("--spoken", action="store_true", help="Synthesize the question and options in each delivery")
+    parser.add_argument("--tasks", nargs="+", choices=TASKS)
     parser.add_argument("--emotion", choices=STYLES, default="angry")
     args = parser.parse_args()
+    if args.spoken:
+        SPOKEN = True
+        OUT = ROOT / "outputs/kimi-spoken-reasoning-L22"
+        TASKS = kimi_spoken.TASKS
+    args.tasks = args.tasks or TASKS
+    if not set(args.tasks) <= set(TASKS) or len(set(args.tasks)) != len(args.tasks):
+        parser.error("Choose distinct supported tasks from " + ", ".join(TASKS))
     if args.action == "start":
         try:
             start(args.tasks)
