@@ -59,40 +59,42 @@ def aggregate(rows):
     return rates
 
 
-def score(plan):
-    files = sorted((OUT / "natural/answers").glob("*.json"))
+def score(plan, run, archive):
+    files = sorted((run / "natural/answers").glob("*.json"))
     if len(files) != len(plan["records"]):
         raise ValueError(f"Awaiting complete matched responses ({len(files)}/{len(plan['records'])})")
-    answers = load_answers(files, plan["records"], digest(OUT / "plan.json"))
+    answers = load_answers(files, plan["records"], digest(run / "plan.json"))
     for a in answers:
-        if a["audio_sha256"] != plan["audio"][a["record"]["style"]]:
+        if a["audio_sha256"] != plan["audio"][a["record"]["clip"]]:
             raise ValueError("Recording does not match saved answer")
     inputs = [dict(a["record"], response=a["response"]) for a in answers]
-    metrics = ifeval.score(OUT / "release", plan["bank"], inputs)
+    metrics = ifeval.score(run / "release", plan["bank"], inputs)
     for a, m in zip(answers, metrics, strict=True):
         count = len(plan["bank"][a["record"]["question_id"]]["instruction_id_list"])
         if any(len(m[key]) != count for key in METRICS[2:]):
             raise ValueError("Unexpected number of IFEval checks")
         a["metrics"] = m
     rates = aggregate(answers)
-    atomic_bytes(OUT / "scores.jsonl", b"".join((json.dumps(r)+"\n").encode() for r in answers))
-    write_json(OUT / "summary.json", rates)
-    temp = ARCHIVE.with_suffix(".tmp")
+    atomic_bytes(run / "scores.jsonl", b"".join((json.dumps(r)+"\n").encode() for r in answers))
+    write_json(run / "summary.json", rates)
+    temp = archive.with_suffix(".tmp")
     with tarfile.open(temp, "w:gz") as tar:
-        for name in ("plan.json", "model.json", "audio", "scores.jsonl", "summary.json"):
-            tar.add(OUT / name, arcname=name)
-    temp.replace(ARCHIVE)
+        for name in ("plan.json", "model.json", "scores.jsonl", "summary.json"):
+            tar.add(run / name, arcname=name)
+        if plan["placement"] == "flipped":
+            tar.add(run / "audio", arcname="audio")
+    temp.replace(archive)
 
 
-def summary():
-    counts = Counter(read(p)["record"]["style"] for p in (OUT / "natural/answers").glob("*.json"))
-    print("Written IFEval", sum(counts.values()), "/ 2540", *(f"{s}={counts[s]}/508" for s in STYLES_ALL))
-    if (OUT / "summary.json").exists():
+def summary(run, archive, label, n):
+    counts = Counter(read(p)["record"]["style"] for p in (run / "natural/answers").glob("*.json"))
+    print(label, sum(counts.values()), "/", n*len(STYLES_ALL), *(f"{s}={counts[s]}/{n}" for s in STYLES_ALL))
+    if (run / "summary.json").exists():
         print("Accuracy (%)", *METRICS)
-        for style, metrics in read(OUT / "summary.json").items():
+        for style, metrics in read(run / "summary.json").items():
             print(style, *(f"{metrics[k]:.2f}" for k in METRICS))
-    if ARCHIVE.exists():
-        print("Download", ARCHIVE)
+    if archive.exists():
+        print("Download", archive)
 
 
 if __name__ == "__main__":
@@ -107,10 +109,10 @@ if __name__ == "__main__":
                 with lock(LEASE, wait=True):
                     experiment.generate(OUT, plan)
             elif action == "score":
-                score(plan)
+                score(plan, OUT, ARCHIVE)
             else:
                 import nltk
                 ifeval.official_scorer(OUT / "release")
                 nltk.word_tokenize("Test.")
                 print("Verified matched 508 prompts, 766 instructions and five Jenny clips.")
-    summary()
+    summary(OUT, ARCHIVE, "Written IFEval", 508)

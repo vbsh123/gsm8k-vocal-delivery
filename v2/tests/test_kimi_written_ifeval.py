@@ -37,7 +37,7 @@ class WrittenIFEval(unittest.TestCase):
                     self.assertEqual(r["clip"],r["style"])
                     self.assertEqual(r["prompt"],bank[r["question_id"]]["prompt"])
                 with self.assertRaisesRegex(ValueError, "Awaiting complete"):
-                    job.score(plan)
+                    job.score(plan,root,root/"archive")
 
     def test_instruction_pooling_and_emotion_mean(self):
         rows = []
