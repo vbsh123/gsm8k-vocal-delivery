@@ -21,7 +21,7 @@ SPOKEN = False
 OUT = ROOT / "outputs/kimi-written-reasoning-L22"
 BUNDLE = ROOT.parent / "diffa-reasoning-transfer.zip"
 LEASE = ROOT.parent / "diffa-mix/outputs/diffa-mix-1024/six-task/launch.lock"
-PYTHON = Path("/venv/kimi-audio/bin/python")
+PYTHON = Path(os.environ.get("KIMI_REASONING_PYTHON", "/venv/kimi-audio/bin/python"))
 TASKS = (MULTI, "gsm8k", "math500", TRACK, TEMP)
 STYLES = ("angry", "happy", "sad", "terrified")
 # Paper fit IDs, test IDs, instruction and question bank with fit labels removed.
@@ -244,7 +244,7 @@ def run_round(task, style):
     subprocess.run([sys.executable, "-u", "-m", "v2.kimi_reasoning", "generate",
                     "--tasks", task, "--emotion", style, *mode_args()], cwd=ROOT, check=True)
     try:
-        grader = ROOT / ".venv-diffa/bin/python"
+        grader = Path(os.environ.get("KIMI_REASONING_GRADER", ROOT / ".venv-diffa/bin/python"))
         if task == "math500":
             # Reuse the pinned, isolated CPU grading environment from the native queue.
             from diffa_vox_native import GRADE, install_grader
@@ -299,7 +299,7 @@ def start(tasks):
             print(task, len(plan["reasoning_split"]["test_ids"]), "test")
             if SPOKEN:
                 kimi_spoken.preflight(OUT / task, plan)
-        env = dict(os.environ, HF_HOME=str(ROOT.parent/".hf_home"), HF_HUB_DISABLE_XET="1")
+        env = dict(os.environ, HF_HOME=os.environ.get("KIMI_REASONING_CACHE", str(ROOT.parent/".hf_home")), HF_HUB_DISABLE_XET="1")
         env.pop("TRANSFORMERS_CACHE", None)
         with (OUT/"run.log").open("a") as log:
             cmd = [PYTHON, "-u", "-m", "v2.kimi_reasoning", "worker", "--tasks", *tasks, *mode_args()]
