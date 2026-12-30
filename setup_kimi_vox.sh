@@ -16,15 +16,20 @@ export HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=180
 py="$KIMI_REASONING_PYTHON"
 grader="$KIMI_REASONING_GRADER"
 scratch="${HF_HOME%/hf}"
+export NLTK_DATA="$PWD/outputs/omni-ifeval/nltk:/workspace/diffa-mix/outputs/diffa-mix-1024/nltk:${NLTK_DATA:-}"
 case "${1:-}" in
+    ifeval-summary)
+        if [[ -f "$out/setup.log" ]]; then tail -n 5 "$out/setup.log"; fi
+        exec "$base" -m v2.kimi_written_ifeval summary ;;
+    ifeval-score) exec "$base" -m v2.kimi_written_ifeval score ;;
     summary)
         if [[ -f "$out/setup.log" ]]; then tail -n 4 "$out/setup.log"; fi
         if [[ -f "$out/run.log" ]]; then tail -n 3 "$out/run.log"; fi
         exec "$base" -m v2.kimi_reasoning summary ;;
     export) exec "$base" -m v2.kimi_reasoning export ;;
     score) exec "$grader" -m v2.kimi_reasoning score ;;
-    start|check) ;;
-    *) echo "Usage: bash setup_kimi_vox.sh check|start|summary|score|export"; exit 2 ;;
+    start|check|ifeval) ;;
+    *) echo "Usage: bash setup_kimi_vox.sh check|start|summary|score|export|ifeval|ifeval-summary|ifeval-score"; exit 2 ;;
 esac
 for f in "$base" "$grader" ../diffa-reasoning-transfer.zip; do
     [[ -s "$f" ]] || { echo "Missing $f" >&2; exit 1; }
@@ -36,14 +41,14 @@ if ! flock -n "$out/worker.lock" true; then
     echo "Kimi written worker already running. See $out/run.log"
     exit 0
 fi
-if [[ "$1" == start && "${KIMI_VOX_CHILD:-}" != 1 ]]; then
+if [[ "$1" != check && "${KIMI_VOX_CHILD:-}" != 1 ]]; then
     # Pass the open lock into the detached process, then release it before start.
     export KIMI_VOX_CHILD=1
-    nohup bash "$PWD/setup_kimi_vox.sh" start 9>&9 </dev/null >>"$out/setup.log" 2>&1 &
+    nohup bash "$PWD/setup_kimi_vox.sh" "$1" 9>&9 </dev/null >>"$out/setup.log" 2>&1 &
     echo "Vox setup PID $! · $out/setup.log"
     exit 0
 fi
-echo "Checking written inputs, grader and CUDA packages at $(date -u)"
+check_reasoning() {
 "$base" -m v2.kimi_reasoning check
 "$grader" - <<'PY'
 from importlib.metadata import version
@@ -52,13 +57,19 @@ assert (OUT / "grader/versions.json").is_file() and GRADE.is_file()
 install_grader()
 assert version("math-verify") == "0.8.0"
 from lm_eval.tasks.minerva_math import utils
-from diffa_bbh_mmlu import BBHScorer
+from v2.bbh_scorer import BBHScorer
 from v2.scoring import HarnessTaskScorer
 from v2.kimi_reasoning import OUT as target, TRACK, TEMP
 HarnessTaskScorer("gsm8k", target / "gsm8k/release")
 for task in (TRACK, TEMP):
     BBHScorer(task, target / task / "release")
 PY
+}
+echo "Checking written inputs and CUDA packages at $(date -u)"
+if [[ "$1" == ifeval ]]; then
+    "$base" -m v2.kimi_written_ifeval check
+fi
+
 abi=$("$base" - <<'PY'
 import sys,torch,torchaudio
 assert sys.version_info[:2] == (3,11)
@@ -68,7 +79,10 @@ print(str(torch._C._GLIBCXX_USE_CXX11_ABI).upper())
 PY
 )
 df -h "$PWD" /dev/shm
-[[ "$1" == check ]] && exit 0
+if [[ "$1" == check ]]; then
+    check_reasoning
+    exit 0
+fi
 umask 077
 mkdir -p "$scratch/tmp" "$HF_HOME"
 if [[ ! -d "$HF_HUB_CACHE/models--moonshotai--Kimi-Audio-7B-Instruct" ]] && (( $(df -Pk /dev/shm | awk 'END {print $4}') < 32*1024*1024 )); then
@@ -112,4 +126,10 @@ print("Vox runtime", torch.__version__, flash_attn.__version__, transformers.__v
 assets(ROOT/"external/Kimi-Audio")
 PY
 touch "$envdir/vox-v1.ready"
+if [[ "$1" == ifeval ]]; then
+    echo "Starting Kimi written IFEval before written reasoning"
+    "$py" -u -m v2.kimi_written_ifeval generate
+    "$base" -u -m v2.kimi_written_ifeval score || echo "Scoring deferred. Reuse answers with ifeval-score."
+fi
+check_reasoning
 "$py" -u -m v2.kimi_reasoning start 9>&-

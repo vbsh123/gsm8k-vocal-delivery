@@ -52,6 +52,19 @@ def inputs(task, bundle, cache):
     return bank, bench.INSTRUCTION, fit, test
 
 
+def written_audio(run, z):
+    from run_queues.flipped_budget import WAV_HASHES
+    for style, sha in WAV_HASHES.items():
+        data = z.read(style + ".wav")
+        path = run / "audio" / (style + ".wav")
+        if sha256(data).hexdigest() != sha or (path.exists() and digest(path) != sha):
+            raise ValueError("Changed Jenny clip " + style)
+        if not path.exists():
+            atomic_bytes(path, data)
+        freeze(path.with_suffix(".json"), dict(clip_id=style, audio_sha256=sha))
+    return WAV_HASHES
+
+
 def prepare(task):
     run = OUT / task
     with ZipFile(BUNDLE) as z:
@@ -62,19 +75,11 @@ def prepare(task):
         if SPOKEN:
             media = kimi_spoken.inputs(task, bank, instruction, fit + test, styles)
         else:
-            from run_queues.flipped_budget import WAV_HASHES
-            for style, sha in WAV_HASHES.items():
-                data = z.read(style + ".wav")
-                path = run / "audio" / (style + ".wav")
-                if sha256(data).hexdigest() != sha or (path.exists() and digest(path) != sha):
-                    raise ValueError("Changed Jenny clip " + style)
-                if not path.exists():
-                    atomic_bytes(path, data)
-                freeze(path.with_suffix(".json"), dict(clip_id=style, audio_sha256=sha))
+            audio = written_audio(run, z)
             records = [dict(question_id=q, order="", style=s, clip=s,
                             prompt=instruction + "\n\n" + bank[q]["question"])
                        for q in fit + test for s in styles]
-            media = dict(placement="flipped", audio=WAV_HASHES, records=records)
+            media = dict(placement="flipped", audio=audio, records=records)
     plan = dict(benchmark=task, model="kimi", budget=512, seed=42, styles=styles, bank=bank,
                 reasoning_split=dict(collection_ids=fit, test_ids=test),
                 layer=22, strength=1, method="divergence", schedule="all", input_order="text-first",
@@ -166,7 +171,7 @@ def score(task):
     if task != "math500":
         choice = task in CHOICES
         if choice:
-            from diffa_bbh_mmlu import BBHScorer
+            from v2.bbh_scorer import BBHScorer
             scorer = BBHScorer(task, run / "release")
         else:
             scorer = HarnessTaskScorer("gsm8k", run / "release")

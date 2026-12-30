@@ -11,7 +11,7 @@ import time
 
 from diffa_reasoning_extra import ARMS, ExtraRun, divergence, read
 from v2.benchmarks.bbh import REVISION
-from v2.scoring import HarnessTaskScorer
+from v2.bbh_scorer import BBHScorer
 from v2.utils import ROOT, digest, freeze, gpu, lock, release_file
 
 OUT = ROOT / 'outputs/diffa-bbh-mmlu-written-512'
@@ -188,21 +188,6 @@ def mmlu_score(item, response):
                 break
     correct = prediction == item['answer'][1]
     return {'strict-match': valid and correct, 'flexible-extract': correct, 'format-compliant': valid}
-
-
-class BBHScorer(HarnessTaskScorer):
-    """Load the task-specific release without changing the frozen v2 scoring module."""
-    def __init__(self, task, cache):
-        import lm_eval
-        from lm_eval.tasks._yaml_loader import load_yaml
-        folder = Path(lm_eval.__file__).parent/'tasks/bbh/cot_zeroshot'
-        config = folder/(task+'.yaml')
-        self.config = load_yaml(config)
-        self.task_name = 'bbh_cot_zeroshot_'+task
-        if self.config['task'] != self.task_name:
-            raise ValueError('Unexpected BBH task')
-        freeze(cache/'scorer.json', dict(task=self.task_name, version=lm_eval.__version__,
-               files={p.name: digest(p) for p in (config, folder/'utils.py', folder/'_cot_zeroshot_template_yaml')}))
 
 
 class AlternatingRun(ExtraRun):

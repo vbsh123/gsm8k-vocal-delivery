@@ -62,7 +62,7 @@ def bbh_bank(cache, task, checksum):
 
 def choice_score(task, cache, bank, rows):
     # Use the paper runner without changing the frozen mix scorer.
-    from diffa_bbh_mmlu import BBHScorer
+    from v2.bbh_scorer import BBHScorer
 
     scorer = BBHScorer(task, cache)
     docs = [dict(input=item["question"], target=item["answer"])

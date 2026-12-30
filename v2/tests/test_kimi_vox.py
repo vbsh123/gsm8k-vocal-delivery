@@ -73,3 +73,35 @@ if [[ $1 == - ]]; then cat >/dev/null; echo TRUE; fi
         self.assertEqual(generate[0], runner.sys.executable)
         self.assertEqual(score[0], Path("/vox/grade"))
         self.assertNotIn("--spoken", generate + score)
+
+    def test_priority_queue_runs_ifeval_before_reasoning(self):
+        import time
+        # Emulate installed components and CUDA without accessing a GPU or the network.
+        script = self.repo / 'setup_kimi_vox.sh'
+        script.write_text(script.read_text().replace('/dev/shm', str(self.repo/'cache')))
+        (self.repo/'cache').mkdir()
+        (self.repo/'cache'/f'kimi-vox-{os.getuid()}/hf/hub/models--moonshotai--Kimi-Audio-7B-Instruct').mkdir(parents=True)
+        source = self.repo/'external/Kimi-Audio/.git'
+        source.mkdir(parents=True)
+        git = self.repo/'git'
+        git.write_text("#!/bin/bash\necho 349251e1d8f4f98d58fda59246381faecd7392e0\n")
+        git.chmod(0o755)
+        py = self.repo/'.venv-omni/bin/python'
+        py.write_text(py.read_text().replace('/dev/shm', str(self.repo/'cache')))
+        for name in ('outputs/diffa-vox-native-512/grader', '.venv-kimi-vox'):
+            dest = self.repo/name/'bin/python'
+            dest.parent.mkdir(exist_ok=True,parents=True)
+            shutil.copy(py,dest)
+        (self.repo/'.venv-kimi-vox/vox-v1.ready').touch()
+        with patch.dict(os.environ, PATH=str(self.repo)+":"+os.environ['PATH']):
+            result = self.invoke("ifeval")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for _ in range(100):
+            if (self.repo/'calls').exists() and 'kimi_reasoning start' in (self.repo/'calls').read_text():
+                break
+            time.sleep(.03)
+        log = (self.out/'setup.log').read_text()
+        calls = [s.split('v2.')[1] for s in (self.repo/'calls').read_text().splitlines() if 'v2.' in s]
+        self.assertEqual(calls, ['kimi_written_ifeval check', 'kimi_written_ifeval generate',
+                                 'kimi_written_ifeval score', 'kimi_reasoning check',
+                                 'kimi_reasoning start'], log)
