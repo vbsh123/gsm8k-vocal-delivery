@@ -7,6 +7,7 @@ from importlib import import_module
 from pathlib import Path
 
 from .azure import AZURE_EXTRA_STYLES, STYLES
+from .benchmarks.written import SIZES
 from .examples import CARRIER, prepare, split_ids
 from .utils import lock
 
@@ -29,6 +30,9 @@ def main(name, argv=None):
         stage = stages.add_parser(label)
         stage.add_argument("--run", required=True, type=Path)
         if label == "prepare":
+            if name in SIZES:
+                stage.add_argument("--full-delivery", action="store_true",
+                                   help="Score natural audio on all questions. Steering stays held out.")
             if name == "bbh":
                 stage.add_argument("--objects", choices=("three", "five", "seven"), default="three")
             stage.add_argument("--model", required=True, choices=("diffa", "kimi"))
@@ -52,11 +56,15 @@ def main(name, argv=None):
                 "--budget", type=int, help=f"Maximum answer tokens (default {benchmark.BUDGET})."
             )
         elif label == "split":
-            stage.add_argument("--paper", action="store_true", help="Reserve the Kimi IFEval development prompts.")
+            stage.add_argument("--sweep", "--paper", dest="sweep", action="store_true",
+                               help="Historical Kimi layer sweep only. Omit for the final refit.")
         elif label == "audio":
             stage.add_argument(
                 "--manifest", type=Path, help="Import matching WAVs from an Azure plan.jsonl."
             )
+        elif label == "score" and name == "ifeval":
+            stage.add_argument("--matched", action="store_true",
+                               help="Report the paper's 508 delivery and 254 steering prompts.")
         elif label == "score" and name == "multiarith":
             stage.add_argument(
                 "--ready-checks", action="store_true", help="Also score the Ready prompt instructions."
@@ -126,7 +134,7 @@ def main(name, argv=None):
         if args.stage == "split":
             from .examples import canonical_split
 
-            return canonical_split(args.run, plan, paper=args.paper)
+            return canonical_split(args.run, plan, paper=args.sweep)
         if args.stage == "audio":
             return recordings.audio(args.run, plan, args.manifest)
         if args.stage == "classify":
@@ -135,7 +143,8 @@ def main(name, argv=None):
             return experiment.generate(args.run, plan)
         if args.stage == "score":
             scorer = benchmark.score_ready if getattr(args, "ready_checks", False) else None
-            return evaluation.evaluate(args.run, plan, benchmark, scorer=scorer)
+            return evaluation.evaluate(args.run, plan, benchmark, scorer=scorer,
+                                       matched=getattr(args, "matched", False))
         if args.stage == "collect":
             kimi = plan["model"] == "kimi"
             groups = (

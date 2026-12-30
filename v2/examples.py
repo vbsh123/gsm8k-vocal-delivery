@@ -4,6 +4,7 @@ import json
 from hashlib import sha256
 
 from .azure import azure_ssml
+from .cohort import natural_records
 from .benchmarks.written import SIZES, half_split
 from .utils import ROOT, digest, freeze, read_rows, unique
 
@@ -103,18 +104,18 @@ def prepare(benchmark, name, args):
         if not args.bank and not args.ids and args.limit is None and len(bank) != SIZES[name]:
             raise ValueError(f"Unexpected paper cohort size for {name}.")
         plan["reasoning_split"] = dict(collection_ids=fit, test_ids=test)
-        # Only evaluation items need reference answers. The prompts never include them.
-        for q in fit:
-            bank[q].pop("answer", None)
+        if getattr(args, "full_delivery", False):
+            # Prompts were built from questions only. Retain references for natural scoring.
+            plan["full_delivery"] = True
+        else:
+            for q in fit:
+                bank[q].pop("answer", None)
     if getattr(args, "kimi_audio_first", False):
         if args.model != "kimi":
             raise ValueError("Audio-first order is an option for Kimi only.")
         plan["kimi_audio_first"] = True
     freeze(args.run / "plan.json", plan)
-    natural = len(records)
-    if "reasoning_split" in plan:
-        held_out = set(plan["reasoning_split"]["test_ids"])
-        natural = sum(r["question_id"] in held_out for r in records)
+    natural = len(natural_records(plan))
     print(f"{len(bank)} questions, {len(requests)} distinct WAVs, {natural} natural responses planned.")
 
 

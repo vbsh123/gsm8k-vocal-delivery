@@ -74,7 +74,7 @@ if [[ $1 == - ]]; then cat >/dev/null; echo TRUE; fi
         self.assertEqual(score[0], Path("/vox/grade"))
         self.assertNotIn("--spoken", generate + score)
 
-    def test_priority_queue_runs_ifeval_before_reasoning(self):
+    def simulate_ifeval(self, *, missing_blobfile=False):
         import time
         # Emulate installed components and CUDA without accessing a GPU or the network.
         script = self.repo / 'setup_kimi_vox.sh'
@@ -93,6 +93,11 @@ if [[ $1 == - ]]; then cat >/dev/null; echo TRUE; fi
             dest.parent.mkdir(exist_ok=True,parents=True)
             shutil.copy(py,dest)
         (self.repo/'.venv-kimi-vox/vox-v1.ready').touch()
+        if missing_blobfile:
+            overlay = self.repo / ".venv-kimi-vox/bin/python"
+            with overlay.open("a") as stream:
+                stream.write("if [[ $1 == -c && $2 == 'import blobfile' ]]; then exit 1; fi\n")
+
         with patch.dict(os.environ, PATH=str(self.repo)+":"+os.environ['PATH']):
             result = self.invoke("ifeval")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -101,7 +106,20 @@ if [[ $1 == - ]]; then cat >/dev/null; echo TRUE; fi
                 break
             time.sleep(.03)
         log = (self.out/'setup.log').read_text()
-        calls = [s.split('v2.')[1] for s in (self.repo/'calls').read_text().splitlines() if 'v2.' in s]
+        return (self.repo / "calls").read_text(), log
+
+    def test_cached_environment_repairs_blobfile_before_generation(self):
+        calls, log = self.simulate_ifeval(missing_blobfile=True)
+        install = f".venv-omni/bin/python -m pip --python {self.repo}/.venv-kimi-vox/bin/python install"
+        self.assertIn(install, calls, log)
+        self.assertIn("blobfile==3.0.0", calls)
+        self.assertLess(calls.index(install), calls.index("kimi_written_ifeval generate"))
+        self.assertNotIn("flash_attn-", calls)
+
+    def test_priority_queue_runs_ifeval_before_reasoning(self):
+        history, log = self.simulate_ifeval()
+        self.assertNotIn("pip --python", history)
+        calls = [s.split('v2.')[1] for s in history.splitlines() if 'v2.' in s]
         self.assertEqual(calls, ['kimi_written_ifeval check', 'kimi_written_ifeval generate',
                                  'kimi_written_ifeval score', 'kimi_reasoning check',
                                  'kimi_reasoning start'], log)

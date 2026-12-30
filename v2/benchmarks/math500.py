@@ -1,10 +1,9 @@
-"""All written MATH-500 problems, with the original isolated Math-Verify grader."""
+"""Written MATH-500 with the released minerva_math500 math_verify metric."""
 import json
-import subprocess
-import sys
+from importlib.metadata import version
 
 from .written import written
-from ..utils import ROOT, digest, freeze, lock, release_file
+from ..utils import release_file
 
 BUDGET = 512
 REVISION = "6e4ed1a2a79af7d8630a6b768ec859cb5af4d3be"
@@ -17,11 +16,15 @@ INSTRUCTION = (
 )
 
 
-def examples(cache):
+def _release(cache):
     url = f"https://huggingface.co/datasets/HuggingFaceH4/MATH-500/resolve/{REVISION}/test.jsonl"
     data = release_file(cache / "test.jsonl", url, CHECKSUM)
+    return [json.loads(row) for row in data.splitlines()]
+
+
+def examples(cache):
     bank = {f"math500_{i:04d}": dict(question=row["problem"], answer=row["answer"].strip())
-            for i, row in enumerate(map(json.loads, data.splitlines()))}
+            for i, row in enumerate(_release(cache))}
     if len(bank) != 500 or not all(r["answer"] for r in bank.values()):
         raise ValueError("Expected all 500 MATH-500 problems and references.")
     return bank
@@ -32,23 +35,31 @@ def prompts(item):
 
 
 def score(cache, bank, rows):
-    # Share the frozen grading program with the historical queue. Never import
-    # Math-Verify in the MathIF process, which needs a different ANTLR runtime.
-    from diffa_math500_grade import REQUIREMENTS
+    """Pass the full saved text and original solution to EleutherAI without local extraction."""
+    if not rows:
+        return []
+    from datasets import Dataset
+    from lm_eval.tasks.minerva_math import utils
 
-    grader = ROOT / "diffa_math500_grade.py"
-    deps = cache / "grader-0.8.0"
-    with lock(cache / "grader.lock", wait=True):
-        freeze(cache / "grader.json", dict(sha256=digest(grader), requirements=list(REQUIREMENTS)))
-        ready = deps / "ready.json"
-        if not ready.exists():
-            subprocess.run([sys.executable, "-m", "pip", "install", "--target", str(deps),
-                            "--upgrade", *REQUIREMENTS], check=True, stdout=sys.stderr)
-        freeze(ready, list(REQUIREMENTS))
-    pairs = [(bank[r["question_id"]]["answer"], r["response"]) for r in rows]
-    result = subprocess.run([sys.executable, "-I", str(grader), str(deps.resolve())],
-                            input=json.dumps(pairs), stdout=subprocess.PIPE, text=True, check=True)
-    return json.loads(result.stdout)
+    if version("math-verify") != "0.8.0":
+        raise ValueError("Use the MATH-500 scoring environment from v2/requirements-math500.txt.")
+    source = {f"math500_{i:04d}": doc for i, doc in enumerate(_release(cache))}
+    refs = []
+    for row in rows:
+        qid = row["question_id"]
+        if (qid not in source or qid not in bank
+                or bank[qid]["question"] != source[qid]["problem"]
+                or ("answer" in bank[qid] and bank[qid]["answer"] != source[qid]["answer"].strip())):
+            raise ValueError(f"MATH-500 reference mismatch for {qid}")
+        refs.append(source[qid])
+    docs = utils.process_docs(Dataset.from_list(refs))
+    results = []
+    for doc, row in zip(docs, rows, strict=True):
+        decision = utils.process_results(doc, [row["response"]])["math_verify"]
+        if decision not in (0, 1):
+            raise ValueError("Expected a binary math_verify decision")
+        results.append({"math_verify": bool(decision)})
+    return results
 
 
 if __name__ == "__main__":

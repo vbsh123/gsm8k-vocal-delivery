@@ -10,8 +10,9 @@ from unittest.mock import patch
 
 import torch
 
-from common import kimi
-from common.workers import gpu_queue, job_lock
+import kimi_bbh_layer_diagnostic as kimi
+from phi4_queued_workers import gpu_queue
+from phi4_sweep import job_lock
 from evaluate_kimi_audio import messages
 from kimi_ifeval_audio_sweep import audio_mask
 import kimi_pbif_spoken_steering as prior

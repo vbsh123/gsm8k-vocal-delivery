@@ -6,6 +6,7 @@ from collections import defaultdict
 from contextlib import nullcontext
 from hashlib import sha256
 
+from .cohort import natural_records
 from .recordings import clip_path
 from .utils import digest, freeze, gpu, write_json
 
@@ -52,19 +53,41 @@ def _problem_hashes(plan, ids):
             yield sha256(text.encode()).hexdigest()
 
 
+def validate_vector(fit, model):
+    import torch
+
+    v = fit["direction"]
+    head = fit.get("head")
+    kimi = model == "kimi"
+    layers = 28 if kimi else 32
+    groups = ("answer", "audio", "head") if kimi else ("answer", "audio", "acoustic", "semantic", "active")
+    if (fit["model"] != model or fit["group"] not in groups
+            or not isinstance(fit["layer"], int) or not 0 <= fit["layer"] < layers
+            or (fit["group"] == "head") != (head is not None)
+            or (head is not None and (not isinstance(head, int) or not 0 <= head < 28))):
+        raise ValueError("Invalid vector model, layer, group or head")
+    width = 128 if head is not None else (3584 if kimi else 4096)
+    if (not isinstance(v, torch.Tensor) or v.shape != (width,) or not v.is_floating_point()
+            or not v.isfinite().all() or not v.any()):
+        raise ValueError(f"Expected a nonzero finite floating-point vector of width {width}")
+    if set(fit.get("collection_ids", ())) & set(fit.get("test_ids", ())):
+        raise ValueError("Vector fitting and test sets overlap")
+
+
 def generate(run, plan, *, vector=None, strength=1.0, schedule="all", target_ids=None,
              second_vector=None, second_strength=1.0, audio_style="neutral"):
     import torch
 
     checksum = digest(run / "plan.json")
-    records = plan["records"]
-    if "reasoning_split" in plan:
-        held_out = set(plan["reasoning_split"]["test_ids"])
-        records = [r for r in records if r["question_id"] in held_out]
+    records = natural_records(plan)
+    receipt = {}
     folder = run / "natural"
     group, head = "answer", None
     if vector is not None:
         fit = torch.load(vector, map_location="cpu", weights_only=True)
+        validate_vector(fit, plan["model"])
+        if not math.isfinite(strength):
+            raise ValueError("Use a finite steering strength")
         source = fit["benchmark"]
         if target_ids is None:
             if fit["plan_sha256"] != checksum:
@@ -91,11 +114,14 @@ def generate(run, plan, *, vector=None, strength=1.0, schedule="all", target_ids
                 extra["excluded_overlap"] = sorted(overlap)
         if second_vector is not None:
             other = torch.load(second_vector, map_location="cpu", weights_only=True)
+            validate_vector(other, plan["model"])
             keys = ("model", "checkpoint", "plan_sha256", "collection_ids", "test_ids",
                     "method", "layer", "group", "head")
             if any(fit.get(k) != other.get(k) for k in keys) or direction.shape != other["direction"].shape:
                 raise ValueError("Compose directions fitted with the same model, protocol, split and layer.")
             direction = strength * direction + second_strength * other["direction"]
+            if not direction.isfinite().all():
+                raise ValueError("Non-finite combination")
             extra.update(second_vector_sha256=digest(second_vector), second_emotion=other["emotion"],
                          second_strength=second_strength)
             suffix = f"-plus-{other['emotion']}-x{second_strength:g}"
@@ -126,6 +152,7 @@ def generate(run, plan, *, vector=None, strength=1.0, schedule="all", target_ids
                 **extra,
             ),
         )
+        receipt["intervention_sha256"] = digest(folder / "intervention.json")
     pending = []
     clips = {}
     for record in records:
@@ -141,6 +168,7 @@ def generate(run, plan, *, vector=None, strength=1.0, schedule="all", target_ids
                 row["record"] != record
                 or row["audio_sha256"] != audio_hash
                 or row["plan_sha256"] != checksum
+                or row.get("intervention_sha256") != receipt.get("intervention_sha256")
             ):
                 raise ValueError(f"Incompatible saved response: {target}")
         else:
@@ -161,7 +189,7 @@ def generate(run, plan, *, vector=None, strength=1.0, schedule="all", target_ids
                 with intervention:
                     answer = model.generate(path, record["prompt"])
                 write_json(
-                    target, dict(record=record, plan_sha256=checksum, audio_sha256=audio_hash, **answer)
+                    target, dict(record=record, plan_sha256=checksum, audio_sha256=audio_hash, **receipt, **answer)
                 )
                 complete += 1
                 print(f"{complete}/{len(records)} {record['question_id']} {record['style']}", flush=True)

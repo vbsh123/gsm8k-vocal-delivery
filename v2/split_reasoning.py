@@ -1,6 +1,7 @@
 """Split the original-prompt DIFFA follow-up. Launch via setup_diffa_mix.sh paper-{host}."""
 
 import argparse
+import errno
 from contextlib import ExitStack
 from hashlib import sha256
 import json
@@ -96,6 +97,9 @@ def handoff():
         try:
             if not original_worker(proc):
                 continue
+            if not hasattr(os, "pidfd_open") or not hasattr(signal, "pidfd_send_signal"):
+                print("Safe handoff unavailable. Waiting for the original worker lock.")
+                return
             fd = os.pidfd_open(int(proc.name))
             try:
                 if original_worker(proc):
@@ -106,6 +110,11 @@ def handoff():
                 os.close(fd)
         except (FileNotFoundError, PermissionError, ProcessLookupError):
             continue
+        except OSError as exc:
+            if exc.errno != errno.ENOSYS:
+                raise
+            print("Kernel lacks pidfd support. Waiting for the original worker lock.")
+            return
 
 
 def prepare(host):

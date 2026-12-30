@@ -6,13 +6,13 @@ from contextlib import nullcontext
 from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
 from v2 import divergence, experiment
 from v2.benchmarks import gsm8k_full, math500, temporal_sequences
-from v2.evaluation import evaluate
+from v2.evaluation import evaluate, paired_instructions
 from v2.examples import canonical_split
 from v2.transfer_means import changes, paired_mean_test
 from v2.utils import ROOT, digest, write_json
@@ -104,10 +104,42 @@ class PaperWorkflow(unittest.TestCase):
             self.assertTrue(prompt.endswith("\n\nExample"))
             self.assertNotIn("secret", prompt)
 
-    def test_paper_split_kimi(self):
+    def test_math500_uses_original_solution_and_complete_response(self):
+        raw = [dict(problem="Q0", solution="derivation zero"),
+               dict(problem="Q1", solution="derivation one")]
+        docs = [dict(doc, answer="harness reference") for doc in reversed(raw)]
+        task = Mock()
+        task.process_docs.return_value = docs
+        task.process_results.side_effect = [dict(math_verify=1, exact_match=0),
+                                            dict(math_verify=0, exact_match=1)]
+        modules = {"datasets": SimpleNamespace(Dataset=SimpleNamespace(from_list=list)),
+                   "lm_eval.tasks.minerva_math": SimpleNamespace(utils=task)}
+        bank = {f"math500_{i:04d}": dict(question=doc["problem"]) for i, doc in enumerate(raw)}
+        rows = [dict(question_id="math500_0001", response="  calculation\n#### 7\n"),
+                dict(question_id="math500_0000", response="no marker")]
+        with (patch.dict("sys.modules", modules),
+              patch.object(math500, "version", return_value="0.8.0"),
+              patch.object(math500, "_release", return_value=raw)):
+            self.assertEqual(math500.score(self.root, bank, rows),
+                             [{"math_verify": True}, {"math_verify": False}])
+            task.process_docs.assert_called_once_with(raw[::-1])
+            self.assertEqual([c.args for c in task.process_results.call_args_list],
+                             [(doc, [row["response"]]) for doc, row in zip(docs, rows)])
+            bank["math500_0001"]["question"] = "unrelated"
+            with self.assertRaisesRegex(ValueError, "reference mismatch"):
+                math500.score(self.root, bank, rows)
+
+    def test_kimi_refit_and_original_sweep(self):
         ref = json.loads((ROOT/"configs/ifeval-spoken508-split.json").read_text())
         ids = set(ref["collection_ids"]+ref["test_ids"])
         plan = dict(model="kimi", placement="spoken", benchmark="ifeval", bank=dict.fromkeys(ids))
+        canonical_split(self.root / "refit", plan)
+        refit = json.loads((self.root / "refit/split.json").read_text())
+        self.assertEqual(refit["collection_ids"], ref["collection_ids"])
+        self.assertEqual(refit["test_ids"], ref["test_ids"])
+        self.assertEqual(len(set(refit["collection_ids"])), 254)
+        self.assertEqual(len(set(refit["test_ids"])), 254)
+        self.assertFalse(set(refit["collection_ids"]) & set(refit["test_ids"]))
         canonical_split(self.root, plan, paper=True)
         split = json.loads((self.root/"split.json").read_text())
         self.assertEqual([len(split[k]) for k in ("collection_ids","dev_ids","test_ids")], [190,64,254])
@@ -127,10 +159,11 @@ class PaperWorkflow(unittest.TestCase):
                                     generate=lambda *args: dict(response="ok"),
                                     steer=lambda l,v,s: observed.append(v*s) or nullcontext())
 
+            width = 4096 if name == "diffa" else 3584
             deltas = iter([1.,3.,4.,None,None,None])
             def measure(*args):
                 val = next(deltas)
-                return dict(step=1 if val else None, delta=torch.tensor([val]) if val else None)
+                return dict(step=1 if val else None, delta=torch.full((width,), val) if val else None)
 
             def fit():
                 return experiment.collect(run, plan, list("abc"), ["d"], "angry", 0, "answer",
@@ -142,13 +175,13 @@ class PaperWorkflow(unittest.TestCase):
                 path = fit()
                 self.assertEqual(fit(), path)
                 vector = torch.load(path, weights_only=True)
-                self.assertAlmostEqual(vector["direction"].item(), expected, places=6)
+                self.assertAlmostEqual(vector["direction"][0].item(), expected, places=6)
                 self.assertEqual(vector["contributions"], 2 if name=="diffa" else 3)
                 second = run/"vectors"/"sad-L0-answer-divergence"/"direction.pt"
-                experiment.save_tensor(second,dict(vector, emotion="sad", direction=torch.tensor([5.])))
+                experiment.save_tensor(second,dict(vector, emotion="sad", direction=torch.full((width,), 5.)))
                 for a,b in ((.5,.5),(-1.,1.)):
                     experiment.generate(run,plan,vector=path,strength=a,second_vector=second,second_strength=b)
-                    self.assertAlmostEqual(observed[-1].item(), a*expected+5*b, places=5)
+                    self.assertAlmostEqual(observed[-1][0].item(), a*expected+5*b, places=5)
                 experiment.generate(run,plan,vector=path,audio_style="sad")
                 self.assertEqual(len(observed),6)
                 experiment.save_tensor(second,dict(vector, layer=1))
@@ -161,7 +194,7 @@ class PaperWorkflow(unittest.TestCase):
         experiment.save_tensor(vector, dict(
             method="divergence", model="diffa", checkpoint="mock", benchmark="gsm8k_full",
             fit_text_hashes=list(experiment._problem_hashes(source, ["fit"])),
-            layer=31, group="answer", head=None, emotion="angry", direction=torch.ones(1),
+            layer=31, group="answer", head=None, emotion="angry", direction=torch.ones(4096),
         ))
         bank = {
             "repeat": {"question": "WHAT is 2+2? Let's think step by step."},
@@ -189,20 +222,25 @@ class PaperWorkflow(unittest.TestCase):
         self.assertEqual(data["excluded_overlap"], ["repeat"])
         self.assertEqual(data["target_ids"], ["disjoint"])
 
-    def test_prompt_weighting(self):
-        records = [dict(question_id=q,order="",style=s) for q,s in product("ab",("neutral","happy"))]
-        plan = dict(benchmark="ifeval", records=records)
+    def test_pooled_instruction_weighting(self):
+        records = [dict(question_id=q,order="",style=s,clip="sample") for q,s in product("ab",("neutral","happy"))]
+        audio = self.root/"audio/sample.wav"
+        audio.parent.mkdir()
+        audio.write_bytes(b"recording")
+        write_json(audio.with_suffix(".json"), dict(clip_id="sample",audio_sha256=digest(audio)))
+        plan = dict(benchmark="ifeval", records=records, styles=["neutral","happy"])
         write_json(self.root/"plan.json",plan)
         folder = self.root/"natural"
         for r in records:
             write_json(folder/"answers"/(experiment.row_id(r)+".json"),
-                       dict(record=r,plan_sha256=digest(self.root/"plan.json"),response="x"))
+                       dict(record=r,plan_sha256=digest(self.root/"plan.json"),audio_sha256=digest(audio),response="x"))
         edited = self.root/"steered"/"happy_audio"
-        write_json(edited/"intervention.json", dict(audio_style="happy", emotion="angry"))
+        write_json(edited/"intervention.json", dict(audio_style="happy", emotion="angry", target_ids=["a","b"]))
         for r in records:
             if r["style"] == "happy":
                 write_json(edited/"answers"/(experiment.row_id(r)+".json"),
-                           dict(record=r,plan_sha256=digest(self.root/"plan.json"),response="y"))
+                           dict(record=r,plan_sha256=digest(self.root/"plan.json"),audio_sha256=digest(audio),
+                                intervention_sha256=digest(edited/"intervention.json"),response="y"))
 
         def scorer(cache, bank, rows):
             result = []
@@ -214,16 +252,26 @@ class PaperWorkflow(unittest.TestCase):
 
         evaluate(self.root,dict(plan,bank={}),None,scorer=scorer)
         events = json.loads((folder/"summary.json").read_text())
-        entry, = [x for x in events if x["style"]=="happy" and x["metric"].endswith("_mean_per_prompt")]
-        self.assertEqual(entry["rate"],.5)
-        self.assertEqual(entry["vs_neutral"]["gain_pp"],50.)
+        entry, = [x for x in events if x["style"]=="happy" and x["metric"]=="loose_instructions"]
+        self.assertEqual((entry["passed"], entry["total"], entry["rate"]), (1, 4, .25))
+        self.assertEqual(entry["vs_neutral"]["gain_pp"], 25.)
         entries = json.loads((edited/"summary.json").read_text())
-        tested = [x for x in entries if "rate" in x]
-        self.assertEqual(len(tested), 2)
-        for metric in tested:
+        self.assertEqual(len(entries), 2)
+        for metric in entries:
             self.assertEqual(metric["matched_audio"], 2)
             self.assertEqual(metric["vs_neutral"]["gain_pp"], 100.)
-            self.assertEqual(metric["vs_unsteered_audio"]["gain_pp"], 50.)
+            gain = 75. if metric["metric"] == "loose_instructions" else 50.
+            self.assertEqual(metric["vs_unsteered_audio"]["gain_pp"], gain)
+
+    def test_swap_whole_prompts(self):
+        comparison = paired_instructions([([0,0,0], [1,1,1]), ([0], [1])])
+        self.assertEqual(comparison["paired_swap_p"], .5)
+        self.assertEqual(comparison["instructions"], 4)
+        self.assertEqual(comparison["pairs"], 2)
+        self.assertEqual(paired_instructions([([0], [0])])["paired_swap_p"], 1.)
+        for bad in ([], [([], [])], [([0,1], [0])]):
+            with self.assertRaises(ValueError):
+                paired_instructions(bad)
 
 
 class TargetMeans(unittest.TestCase):

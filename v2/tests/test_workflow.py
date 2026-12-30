@@ -38,7 +38,7 @@ class WorkflowTests(unittest.TestCase):
             def generate(self, path, prompt):
                 self.inputs.append((path, prompt))
                 if self.traces is not None:
-                    self.traces.append(torch.tensor([len(self.inputs)], dtype=torch.float))
+                    self.traces.append(torch.full((4096,), float(len(self.inputs))))
                 return dict(response=f"#### {120 + self.shift}", response_tokens=3)
 
             @contextmanager
@@ -53,7 +53,7 @@ class WorkflowTests(unittest.TestCase):
 
             @contextmanager
             def steer(self, layer, direction, strength):
-                self.shift = int(direction.item() * strength)
+                self.shift = int(direction[0].item() * strength)
                 try:
                     yield
                 finally:

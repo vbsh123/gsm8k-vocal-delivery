@@ -79,7 +79,7 @@ class CollectionReportTests(unittest.TestCase):
             self.assertEqual(bank['ifeval_17']['kwargs'],example['kwargs'])
 
     def test_unmatched_heldout_baseline_is_not_reported_as_collection_failure(self):
-        plan=dict(name='gsm8k',test_ids=['heldout'])
+        plan=dict(name='gsm8k',emotion='happy',test_ids=['heldout'])
         rows=[dict(question_id='heldout',voice='Jenny',condition='neutral')]
         with tempfile.TemporaryDirectory() as d,patch.object(run.winners,'score_rows',side_effect=AssertionError('no pairs to score')),redirect_stdout(io.StringIO()) as printed:
             run.report_delivery(plan,Path(d),rows=rows)

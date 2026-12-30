@@ -1,4 +1,4 @@
-"""Run the strict correction analysis on the archived paper cohorts. No model or scorer needed."""
+"""Historical held-out corrections from partial archives. For full delivery use v2.paper_results."""
 
 import argparse
 import csv
@@ -8,6 +8,7 @@ import zipfile
 from contextlib import ExitStack
 from pathlib import Path
 
+from .cohort import matched
 from .strict_corrections import compare
 from .complete_reasoning import TRACK, verify, jobs
 
@@ -79,7 +80,7 @@ def ifeval(paper):
     decisions = json.loads((paper / "rescore-20261228/pooled-ifeval/decisions.json").read_text())
 
     def rows(name):
-        for qid, checks in decisions[name].items():
+        for qid, checks in matched(decisions[name], delivery="/delivery/" in name).items():
             metrics = {}
             for mode in ("strict", "loose"):
                 metrics[mode + "_instructions"] = checks[mode]
@@ -99,8 +100,7 @@ def ifeval(paper):
             raise ValueError(label)
         for unit in ("prompt", "instruction"):
             result = compare(rows(control), rows(label), unit)
-            expected = {"diffa": (541, 271), "kimi": (508, 254)}
-            if result["prompts"] != expected[model][kind != "delivery"]:
+            if result["prompts"] != (508 if kind == "delivery" else 254):
                 raise ValueError(f"Incomplete IFEval cohort for {label}")
             yield dict(model=model, task="ifeval", condition="steering" if kind == "refit" else kind,
                        variant=name, control=control, **result)

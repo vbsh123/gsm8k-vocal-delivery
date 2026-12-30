@@ -136,27 +136,9 @@ def answers(run, plan, folder, style):
 
 def grade_math(cache, bank, rows):
     """Pass whole responses and original solutions to the released minerva_math500 task."""
-    from datasets import Dataset
-    from importlib.metadata import version
-    from lm_eval.tasks.minerva_math import utils
     from .benchmarks import math500
 
-    if version("math-verify") != "0.8.0":
-        raise ValueError("Expected Math-Verify 0.8.0")
-    released = math500.examples(cache)
-    docs = [json.loads(line) for line in (cache / "test.jsonl").read_bytes().splitlines()]
-    refs = []
-    for row in rows:
-        q = row["question_id"]
-        if any(released[q][k] != bank[q][k] for k in ("question", "answer")):
-            raise ValueError(f"Unexpected reference for {q}")
-        refs.append(docs[int(q.split("_")[-1])])
-    processed = utils.process_docs(Dataset.from_list(refs))
-    result = [utils.process_results(doc, [r["response"]])["math_verify"]
-              for doc, r in zip(processed, rows, strict=True)]
-    if not set(result) <= {0, 1}:
-        raise ValueError("Invalid Math-Verify result")
-    return list(map(bool, result))
+    return [item["math_verify"] for item in math500.score(cache, bank, rows)]
 
 
 def score(task):

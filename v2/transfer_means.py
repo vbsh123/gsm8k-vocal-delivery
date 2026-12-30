@@ -1,9 +1,11 @@
-"""Recompute Table 4 means and exact paired sign-flip tests from a DIFFA IF transfer ZIP."""
+"""Recompute matched transfer means and exact paired sign-flip tests from a DIFFA IF transfer ZIP."""
 import json
 from collections import Counter
 from itertools import product
 from math import lcm
 from zipfile import ZipFile
+
+from .cohort import matched
 
 METRICS = {"ifeval": "strict_prompt", "mathif": "hard", "pbif": "constraints"}
 
@@ -35,7 +37,7 @@ def paired_mean_test(targets):
     return 100*observed/(2*scale), tail/(sum(left.values())*sum(right.values()))
 
 
-def changes(task, data, answers):
+def changes(task, data, answers, *, paper=False):
     if [row["record"] for row in answers] != data["rows"]:
         raise ValueError("Transfer and baseline records are misaligned.")
     changes = Counter()
@@ -56,6 +58,10 @@ def changes(task, data, answers):
     expected = ("tau+1", "tau-1") if task == "pbif" else ("",)
     if orders != set(product(changes, expected)):
         raise ValueError("Incomplete request orders.")
+    if paper and task == "ifeval":
+        changes = matched(changes)
+    if paper and task in ("mathif", "pbif") and len(changes) != {"mathif": 210, "pbif": 99}[task]:
+        raise ValueError(f"Incomplete paper cohort for {task}")
     return list(changes.values()), 14 if task == "pbif" else 1
 
 
@@ -70,7 +76,7 @@ def results(archive):
                     if task == source:
                         continue
                     path = f"{root}/transfer/{task}/from-{source}-{style}/scores.jsonl"
-                    targets.append(changes(task, tasks[task], list(map(json.loads, z.read(path).splitlines()))))
+                    targets.append(changes(task, tasks[task], list(map(json.loads, z.read(path).splitlines())), paper=True))
                 yield source, style, *paired_mean_test(targets)
 
 

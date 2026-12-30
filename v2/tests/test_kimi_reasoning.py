@@ -80,14 +80,14 @@ class KimiReasoning(unittest.TestCase):
 
             @contextmanager
             def steer(self, layer, v, strength):
-                assert layer == 22 and strength == 1 and v.tolist() == [1., -1.]
+                assert layer == 22 and strength == 1 and v.tolist() == [1., -1.] * 1792
                 self.edited = True
                 yield
                 self.edited = False
 
         def measure(name, model, paths, prompt, emotion, layer):
             fits.append((name, paths["neutral"].stem, paths[emotion].stem, prompt, layer))
-            return dict(delta=torch.tensor([1., -1.]), step=2)
+            return dict(delta=torch.tensor([1., -1.] * 1792), step=2)
 
         with patch("v2.experiment.backend", return_value=MockKimi()), \
                 patch("v2.experiment.gpu", nullcontext), patch("v2.divergence.measure", measure):
@@ -182,7 +182,7 @@ class KimiReasoning(unittest.TestCase):
 
         def measure(name, model, paths, text, emotion, layer):
             fits.append((paths["neutral"].stem, paths[emotion].stem, text))
-            return dict(delta=torch.tensor([1.]), step=1)
+            return dict(delta=torch.ones(3584), step=1)
 
         with patch("v2.azure.synthesize", side_effect=pcm) as synth, \
                 patch("v2.experiment.backend", return_value=Model()), \

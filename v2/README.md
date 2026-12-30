@@ -8,16 +8,21 @@ Use `collect --method divergence --group answer` for the paper. The default `--m
 
 | Module under `v2.benchmarks` | Fit / held out | Task and scoring |
 |---|---:|---|
-| `ifeval` | 270 / 271 written, 190 / 254 spoken with 64 reserved for development | Strict and loose prompt accuracy, pooled instructions and mean instruction accuracy per prompt |
+| `ifeval` | 270 / 271 written, 254 / 254 spoken | Matched reporting on 508 delivery and 254 steering prompts. Strict and loose prompt and pooled instruction accuracy |
 | `mathif` | 210 / 210 | Hard adherence, soft adherence and answer accuracy |
 | `pbif` | 99 / 99 | Seven constraints per request in each of two orders |
-| `gsm8k_full` | 659 / 660 | Full GSM8K bank, GSM strict and flexible checks plus numeric comparison |
-| `bbh_multistep` | 125 / 125 | Multistep Arithmetic Two, same numeric protocol as GSM8K |
-| `math500` | 250 / 250 | All 500 items, `####` final answer and flexible math grading |
+| `gsm8k_full` | 659 / 660 | EleutherAI GSM8K strict-match and flexible-extract |
+| `bbh_multistep` | 125 / 125 | Multistep Arithmetic Two with the same GSM8K filters for the requested `####` format |
+| `math500` | 250 / 250 | Full response scored by EleutherAI `minerva_math500` using `math_verify` |
 | `tracking_shuffled_objects_three_objects` | 125 / 125 | Tracking 3, lm-evaluation-harness BBH strict and flexible extraction |
 | `temporal_sequences` | 125 / 125 | Temporal Sequences, lm-evaluation-harness BBH strict and flexible extraction |
 
-Use written DIFFA-2 (`--placement flipped`, layer 31) for all eight benchmarks and spoken Kimi-Audio (`--placement spoken`, layer 22) for the three instruction-following tasks. Use `split --paper` for spoken Kimi IFEval to reserve the development prompts. Default budgets are 1,024 tokens for instruction following and 512 for written reasoning. The five reasoning modules freeze the seed-42 split in the plan, remove fitting answers and generate natural evaluation responses only on the test half. The three instruction-following modules also evaluate natural delivery on the full cohort. The `happy` label selects Azure Jenny's `cheerful` style. For MATH-500, the first score run installs the pinned Math-Verify requirements into the release cache and runs the existing `diffa_math500_grade.py` in a separate process.
+Use written DIFFA-2 (`--placement flipped`, layer 31) and spoken Kimi-Audio (`--placement spoken`, layer 22) for the instruction-following comparison. Use written DIFFA-2 for the reasoning tables. The budgets are 1,024 tokens for instruction following and 512 for reasoning. The `happy` label selects Azure Jenny's `cheerful` style.
+
+- **IFEval.** Keep the full written fitting split. Use plain `split` for Kimi's final 254-prompt refit. The historical `split --sweep` (also called `--paper` in older commands) reserves 64 prompts and fits on 190. The layer sweep also used the evaluation prompts for layer selection. Report results with `score --matched`, which selects IDs from `configs/ifeval-spoken508-split.json` and writes separate `matched/` directories. Every instruction counts once. The exact paired test swaps all instructions in a prompt together.
+- **Reasoning.** Add `--full-delivery` to the `prepare` command in a fresh run to generate and grade natural delivery on all questions. The default generates natural responses on the test half only. Both settings fit and steer on disjoint halves. Use `score` for reasoning.
+- **MATH-500.** Use a separate scoring environment with `python -m pip install -r v2/requirements-math500.txt`. The prompt requests `####`. The scorer receives the original reference solution and the entire generated response, including any text after that marker. The legacy `diffa_math500_grade.py` is excluded from this path.
+- **Receipts.** Final scoring requires the complete set of planned answers, their WAVs and their receipts. New steering answers also record the digest of `intervention.json`. Older unbound steering answers cannot resume in this runner. Keep their original run directories intact and use the archived analysis below. Use `python -m v2.natural_summary RUN TOTAL` for partial natural results.
 
 ### Fit and apply the directions
 
@@ -34,7 +39,7 @@ for emotion in angry happy sad terrified; do
     python -m v2.benchmarks.ifeval collect --run "$R" --split "$R/split.json" --method divergence --group answer --emotion "$emotion" --layer 31
     python -m v2.benchmarks.ifeval steer --run "$R" --vector "$R/vectors/${emotion}-L31-answer-divergence/direction.pt" --strength 1
 done
-python -m v2.benchmarks.ifeval score --run "$R"
+python -m v2.benchmarks.ifeval score --run "$R" --matched
 ```
 
 In `divergence.py`, DIFFA compares eligible token proposals at the same answer offsets, replaying neutral commits while predictions agree. At the first disagreement, it averages the emotional minus neutral state differences over the positions that disagree. Kimi compares sampled tokens including EOS and replays the shared prefix to capture the state predicting the first differing token. Fitting skips pairs without a disagreement. For PBIF, DIFFA averages divergent orders within each request and Kimi counts each divergent order separately. The per-request files under `vectors/*/pairs` retain the divergence events. Steering uses all decoding steps by default.
@@ -49,16 +54,26 @@ H="$R/vectors/happy-L31-answer-divergence/direction.pt"
 python -m v2.benchmarks.ifeval steer --run "$R" --vector "$A" --strength 0.5 --second-vector "$H" --second-strength 0.5
 python -m v2.benchmarks.ifeval steer --run "$R" --vector "$A" --strength -1 --second-vector "$H" --second-strength 1
 python -m v2.benchmarks.ifeval steer --run "$R" --vector "$A" --audio-style happy
-python -m v2.benchmarks.ifeval score --run "$R"
+python -m v2.benchmarks.ifeval score --run "$R" --matched
 ```
 
 For transfer, prepare, split, import audio and generate the natural baseline on the target as above. Use the source vector and the target split. The runner records excluded normalized question matches between the source fit and target test sets in `intervention.json`.
 
 ```bash
-TARGET=outputs/v2/paper/bbh_multistep
-python -m v2.benchmarks.bbh_multistep steer --run "$TARGET" --vector "$A" --transfer-split "$TARGET/split.json"
-python -m v2.benchmarks.bbh_multistep score --run "$TARGET"
+TARGET=outputs/v2/paper/gsm8k_full
+python -m v2.benchmarks.gsm8k_full steer --run "$TARGET" --vector "$A" --transfer-split "$TARGET/split.json"
+python -m v2.benchmarks.gsm8k_full score --run "$TARGET"
 ```
+
+### Replay archived results
+
+For the draft at Overleaf revision `39baada`, use the per-question decision maps from the December audit. These input files and the WAVs are separate from the repository. Set `DATA` to the directory containing the three exports. Use a new output directory.
+
+```bash
+python -m v2.paper_results "$DATA/audit-06bde1c/results" "$DATA/results-check-20261229" "$DATA/delivery-full-20261230" ./paper-check
+```
+
+The first directory supplies `ifeval-scores.json` and the original reasoning decisions. The second supplies the remaining steering conditions in `*-fresh.json`. The third supplies full delivery in `*-scores.json`. Each file maps a condition to question IDs and then to checker decisions. The script verifies the held-out neutral responses' scores against the full cohort and writes `paired.csv` and `strict-corrections.csv`. Kimi steering uses its own neutral replay. IFEval plots and comparisons should use the matched results. The older `v2.paper_corrections` command reads partial host archives and uses held-out reasoning controls.
 
 To reproduce the instruction-following transfer means from the archived paper export, use `python -m v2.transfer_means /path/to/paper-answers-transfer-....zip`. The two target benchmarks have equal weight. The exact two-sided paired sign-flip test keeps the two PBIF orders together for each request. The reported p-values are unadjusted.
 

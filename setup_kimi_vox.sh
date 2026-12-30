@@ -117,7 +117,22 @@ if [[ ! -f "$envdir/vox-v1.ready" ]]; then
         transformers==4.51.3 tokenizers==0.21.4 huggingface-hub==0.30.2 accelerate==1.8.1 \
         loguru==0.7.3 tiktoken==0.9.0 sentencepiece==0.2.0 einops==0.8.1
 fi
+# tiktoken loads local vocabulary files through blobfile. The overlay has no
+# pip of its own, so target it explicitly, including on previously set up hosts.
+if ! "$py" -c 'import blobfile' 2>/dev/null; then
+    echo "Installing the missing Kimi tokenizer dependency in $envdir"
+    TMPDIR="$scratch/tmp" "$base" -m pip --python "$py" install --no-cache-dir --no-compile \
+        --only-binary=:all: --timeout 180 blobfile==3.0.0
+fi
 "$py" - <<'PY'
+from tiktoken.load import read_file
+from pathlib import Path
+
+probe = Path("setup_kimi_vox.sh").resolve()
+if read_file(str(probe)) != probe.read_bytes():
+    raise RuntimeError("Kimi tokenizer local read failed")
+print("Kimi tokenizer local read passed", flush=True)
+
 import torch, torchaudio, flash_attn, transformers, librosa
 from v2.kimi import assets, SOURCE_REVISION
 from v2.utils import ROOT

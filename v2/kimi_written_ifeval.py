@@ -63,7 +63,7 @@ def score(plan, run, archive):
     files = sorted((run / "natural/answers").glob("*.json"))
     if len(files) != len(plan["records"]):
         raise ValueError(f"Awaiting complete matched responses ({len(files)}/{len(plan['records'])})")
-    answers = load_answers(files, plan["records"], digest(run / "plan.json"))
+    answers = load_answers(files, plan["records"], digest(run / "plan.json"), run=run)
     for a in answers:
         if a["audio_sha256"] != plan["audio"][a["record"]["clip"]]:
             raise ValueError("Recording does not match saved answer")
