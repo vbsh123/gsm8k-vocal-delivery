@@ -223,6 +223,13 @@ def export():
     print(target)
 
 
+def delegated(task):
+    # An existing worker launches a fresh interpreter per round. Honor the
+    # explicit handoff between rounds without interrupting an active child.
+    return (not SPOKEN and task in (TRACK, TEMP)
+            and (OUT / "vox-math-only").is_file())
+
+
 def mode_args():
     return ["--spoken"] if SPOKEN else []
 
@@ -324,6 +331,9 @@ if __name__ == "__main__":
         export()
     else:
         for name in args.tasks:
+            if args.action in ("generate", "score") and delegated(name):
+                print("Assigned to DIFFA host", name, args.action)
+                continue
             if args.action == "score":
                 score(name)
             else:

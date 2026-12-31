@@ -8,16 +8,42 @@ export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 out="$PWD/outputs/kimi-written-reasoning-L22"
 base="$PWD/.venv-omni/bin/python"
 envdir="$PWD/.venv-kimi-vox"
-export KIMI_REASONING_PYTHON="$envdir/bin/python"
+
 export KIMI_REASONING_GRADER="$PWD/outputs/diffa-vox-native-512/grader/bin/python"
 export KIMI_REASONING_CACHE="/dev/shm/kimi-vox-$UID/hf"
+tasks=()
+case "${1:-}" in
+    diffa-*)
+        base="$PWD/.venv-diffa/bin/python"
+        envdir="$PWD/.venv-kimi-written"
+        export KIMI_REASONING_GRADER="$base"
+        export KIMI_REASONING_CACHE="/dev/shm/kimi-written-$UID/hf"
+        tasks=(--tasks temporal_sequences tracking_shuffled_objects_three_objects)
+        action=${1#diffa-}
+        case "$action" in check|start|summary|score|export) ;; *) exit 2 ;; esac
+        ;;
+    math-only)
+        [[ -x "$base" && -d "$out" ]] || exit 1
+        touch "$out/vox-math-only"
+        echo "Future written generation and scoring children will skip Temporal and Tracking on Vox."
+        exit 0 ;;
+    all-tasks)
+        rm -f "$out/vox-math-only"
+        echo "All tasks enabled for the next run."
+        exit 0 ;;
+    *) action=${1:-} ;;
+esac
+if [[ -f "$out/vox-math-only" && -z "${tasks[*]}" ]]; then
+    tasks=(--tasks bbh_multistep gsm8k math500)
+fi
+export KIMI_REASONING_PYTHON="$envdir/bin/python"
 export HF_HOME="$KIMI_REASONING_CACHE" HF_HUB_CACHE="$KIMI_REASONING_CACHE/hub"
 export HF_HUB_DISABLE_XET=1 HF_HUB_DOWNLOAD_TIMEOUT=180
 py="$KIMI_REASONING_PYTHON"
 grader="$KIMI_REASONING_GRADER"
 scratch="${HF_HOME%/hf}"
 export NLTK_DATA="$PWD/outputs/omni-ifeval/nltk:/workspace/diffa-mix/outputs/diffa-mix-1024/nltk:${NLTK_DATA:-}"
-case "${1:-}" in
+case "$action" in
     ifeval-summary)
         if [[ -f "$out/setup.log" ]]; then tail -n 5 "$out/setup.log"; fi
         exec "$base" -m v2.kimi_written_ifeval summary ;;
@@ -27,7 +53,7 @@ case "${1:-}" in
         if [[ -f "$out/run.log" ]]; then tail -n 3 "$out/run.log"; fi
         exec "$base" -m v2.kimi_reasoning summary ;;
     export) exec "$base" -m v2.kimi_reasoning export ;;
-    score) exec "$grader" -m v2.kimi_reasoning score ;;
+    score) exec "$grader" -m v2.kimi_reasoning score "${tasks[@]}" ;;
     start|check|ifeval) ;;
     *) echo "Usage: bash setup_kimi_vox.sh check|start|summary|score|export|ifeval|ifeval-summary|ifeval-score"; exit 2 ;;
 esac
@@ -41,7 +67,7 @@ if ! flock -n "$out/worker.lock" true; then
     echo "Kimi written worker already running. See $out/run.log"
     exit 0
 fi
-if [[ "$1" != check && "${KIMI_VOX_CHILD:-}" != 1 ]]; then
+if [[ "$action" != check && "${KIMI_VOX_CHILD:-}" != 1 ]]; then
     # Pass the open lock into the detached process, then release it before start.
     export KIMI_VOX_CHILD=1
     nohup bash "$PWD/setup_kimi_vox.sh" "$1" 9>&9 </dev/null >>"$out/setup.log" 2>&1 &
@@ -49,7 +75,16 @@ if [[ "$1" != check && "${KIMI_VOX_CHILD:-}" != 1 ]]; then
     exit 0
 fi
 check_reasoning() {
-"$base" -m v2.kimi_reasoning check
+"$base" -m v2.kimi_reasoning check "${tasks[@]}"
+if [[ "$1" == diffa-* ]]; then
+    "$grader" - <<'PYTHON'
+from v2.bbh_scorer import BBHScorer
+from v2.kimi_reasoning import OUT, TRACK, TEMP
+for task in (TRACK, TEMP):
+    BBHScorer(task, OUT / task / "release")
+PYTHON
+    return
+fi
 "$grader" - <<'PY'
 from importlib.metadata import version
 from diffa_vox_native import GRADE, OUT, install_grader
@@ -70,17 +105,21 @@ if [[ "$1" == ifeval ]]; then
     "$base" -m v2.kimi_written_ifeval check
 fi
 
-abi=$("$base" - <<'PY'
+abi=$("$base" - "$1" <<'PY'
 import sys,torch,torchaudio
-assert sys.version_info[:2] == (3,11)
-assert torch.__version__ == torchaudio.__version__ == "2.7.1+cu128"
+if sys.argv[1].startswith("diffa-"):
+    assert sys.version_info[:2] in ((3,10),(3,11),(3,12))
+    assert torch.__version__ == torchaudio.__version__ == "2.6.0+cu124"
+else:
+    assert sys.version_info[:2] == (3,11)
+    assert torch.__version__ == torchaudio.__version__ == "2.7.1+cu128"
 assert torch.cuda.is_available()
 print(str(torch._C._GLIBCXX_USE_CXX11_ABI).upper())
 PY
 )
 df -h "$PWD" /dev/shm
-if [[ "$1" == check ]]; then
-    check_reasoning
+if [[ "$action" == check ]]; then
+    check_reasoning "$1"
     exit 0
 fi
 umask 077
@@ -109,11 +148,18 @@ if [[ ! -f "$envdir/vox-v1.ready" ]]; then
         FALSE) hash=200a1f38a4f783badadde3d8d92d054dae712e055c4e48120c52c310dba8844d ;;
         *) exit 1 ;;
     esac
+    release=2.8.3
+    if [[ "$1" == diffa-* ]]; then
+        tag=$("$base" -c 'import sys; print("cp%d%d" % sys.version_info[:2])')
+        release=2.7.4.post1
+        wheel="flash_attn-${release}+cu12torch2.6cxx11abi${abi}-${tag}-${tag}-linux_x86_64.whl"
+        hash=""
+    fi
     # The venv has its own site directory before the read-only Omni packages.
     # Use --target and wheels only, so pip never upgrades the existing environment.
     TMPDIR="$scratch/tmp" "$base" -m pip install --no-cache-dir --no-compile --only-binary=:all: \
         --no-deps --target "$site" --upgrade --timeout 180 \
-        "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/${wheel/+/%2B}#sha256=$hash" \
+        "https://github.com/Dao-AILab/flash-attention/releases/download/v${release}/${wheel/+/%2B}${hash:+#sha256=$hash}" \
         transformers==4.51.3 tokenizers==0.21.4 huggingface-hub==0.30.2 accelerate==1.8.1 \
         loguru==0.7.3 tiktoken==0.9.0 sentencepiece==0.2.0 einops==0.8.1
 fi
@@ -146,5 +192,5 @@ if [[ "$1" == ifeval ]]; then
     "$py" -u -m v2.kimi_written_ifeval generate
     "$base" -u -m v2.kimi_written_ifeval score || echo "Scoring deferred. Reuse answers with ifeval-score."
 fi
-check_reasoning
-"$py" -u -m v2.kimi_reasoning start 9>&-
+check_reasoning "$1"
+"$py" -u -m v2.kimi_reasoning start "${tasks[@]}" 9>&-

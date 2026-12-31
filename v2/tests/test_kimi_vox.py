@@ -123,3 +123,36 @@ if [[ $1 == - ]]; then cat >/dev/null; echo TRUE; fi
         self.assertEqual(calls, ['kimi_written_ifeval check', 'kimi_written_ifeval generate',
                                  'kimi_written_ifeval score', 'kimi_reasoning check',
                                  'kimi_reasoning start'], log)
+
+    def test_math_handoff_is_reversible_and_does_not_affect_spoken(self):
+        with patch.object(runner, "OUT", self.out):
+            self.assertFalse(runner.delegated(runner.TEMP))
+            self.assertEqual(self.invoke("math-only").returncode, 0)
+            self.assertEqual([t for t in runner.TASKS if runner.delegated(t)],
+                             [runner.TRACK, runner.TEMP])
+            with patch.object(runner, "SPOKEN", True):
+                self.assertFalse(any(runner.delegated(t) for t in runner.TASKS))
+            self.assertEqual(self.invoke("check").returncode, 0)
+            self.assertIn("check --tasks bbh_multistep gsm8k math500", (self.repo/"calls").read_text())
+            self.assertEqual(self.invoke("all-tasks").returncode, 0)
+            self.assertFalse(any(runner.delegated(t) for t in runner.TASKS))
+
+    def test_diffa_preflight_only_checks_two_tasks(self):
+        base = self.repo / ".venv-diffa/bin/python"
+        base.parent.mkdir(parents=True)
+        base.write_text("""#!/bin/bash
+set -eu
+[[ $KIMI_REASONING_GRADER == "$0" ]]
+[[ $KIMI_REASONING_PYTHON == "$PWD/.venv-kimi-written/bin/python" ]]
+[[ $HF_HOME == /dev/shm/kimi-written-*/hf ]]
+echo "$*" >> calls
+if [[ $1 == - ]]; then cat >> calls; echo FALSE; fi
+""")
+        base.chmod(0o755)
+        result = self.invoke("diffa-check")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = (self.repo / "calls").read_text()
+        self.assertIn("check --tasks temporal_sequences tracking_shuffled_objects_three_objects", calls)
+        self.assertIn("BBHScorer", calls)
+        self.assertNotIn("math500", calls)
+        self.assertNotIn("pip", calls)
