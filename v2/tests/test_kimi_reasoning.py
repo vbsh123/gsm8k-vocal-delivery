@@ -101,6 +101,45 @@ class KimiReasoning(unittest.TestCase):
             self.assertEqual(queue.answers(self.run_dir, self.plan, folder, style),
                              [{"question_id": "test", "response": "ok"}])
 
+    def test_resuming_pre_receipt_written_arm(self):
+        import json
+        from hashlib import sha256
+
+        self.plan["placement"] = "flipped"
+        write_json(self.run_dir / "plan.json", self.plan)
+        folder = self.run_dir / "steered/angry-L22-answer-divergence-all-x1"
+        vector = self.run_dir / "direction.pt"
+        atomic_bytes(vector, b"saved vector")
+        intervention = dict(vector_sha256=digest(vector), source_benchmark="gsm8k",
+                            target_ids=["test"], emotion="angry", layer=22, group="answer",
+                            head=None, strength=1., schedule="all", method="divergence")
+        write_json(folder / "intervention.json", intervention)
+        record = self.plan["records"][5]
+        row = dict(record=record, response="ok", plan_sha256=digest(self.run_dir/"plan.json"),
+                   audio_sha256=self.plan["audio"]["neutral"])
+        path = folder / "answers" / (queue.experiment.row_id(record)+".json")
+        write_json(path, row)
+        old = digest(path)
+        rows = [dict(question_id="test", response="ok")]
+        checksum = sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+        def skip():
+            return queue.completed_legacy_arm(self.run_dir, self.plan, "angry", vector)
+        self.assertFalse(skip())
+        write_json(self.run_dir/"scores/steered-angry.json",
+                   dict(response_hash=checksum, scores={"strict-match": [True]}))
+        self.assertTrue(skip())
+        self.assertEqual(digest(path), old)
+        for key in ("response", "plan_sha256", "audio_sha256"):
+            write_json(path, dict(row, **{key: "changed"}))
+            with self.assertRaises(ValueError):
+                skip()
+        write_json(path, dict(row, intervention_sha256="wrong"))
+        self.assertFalse(skip())  # goes to standard per-answer validation
+        write_json(path, row)
+        atomic_bytes(vector, b"different")
+        with self.assertRaisesRegex(ValueError, "intervention differs"):
+            skip()
+
     def test_wrong_record_rejected(self):
         r = self.plan["records"][5]
         path = self.run_dir / "natural/answers" / (queue.experiment.row_id(r) + ".json")

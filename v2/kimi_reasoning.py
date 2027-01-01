@@ -99,7 +99,43 @@ def generate(task, plan, emotion):
     path = experiment.collect(run, plan, split["collection_ids"], split["test_ids"],
                               emotion, 22, "answer", None, method="divergence")
     gc.collect()
-    experiment.generate(run, plan, vector=path, strength=1., schedule="all")
+    if not completed_legacy_arm(run, plan, emotion, path):
+        experiment.generate(run, plan, vector=path, strength=1., schedule="all")
+
+
+def completed_legacy_arm(run, plan, emotion, vector):
+    """Skip only fully scored written runs from before per-answer intervention hashes.
+
+    collect() already rechecks the stored direction against all fitting pairs.
+    Do not infer individual receipts, append to a legacy arm or edit saved rows.
+    """
+    if plan.get("placement") != "flipped":
+        return False
+    folder = run / "steered" / f"{emotion}-L22-answer-divergence-all-x1"
+    score_file = run / "scores" / f"steered-{emotion}.json"
+    if not score_file.is_file():
+        return False
+    files = list((folder / "answers").glob("*.json"))
+    if not files or not any("intervention_sha256" not in read(p) for p in files):
+        return False
+    ids = plan["reasoning_split"]["test_ids"]
+    expected = dict(vector_sha256=digest(vector), source_benchmark=plan["benchmark"],
+                    target_ids=sorted(ids), emotion=emotion, layer=22, group="answer",
+                    head=None, strength=1., schedule="all", method="divergence")
+    if read(folder / "intervention.json") != expected:
+        raise ValueError(f"Legacy intervention differs: {folder}")
+    if len(files) != len(ids) or any("intervention_sha256" in read(p) for p in files):
+        raise ValueError(f"Mixed or incomplete legacy answers: {folder}")
+    rows = answers(run, plan, folder, "neutral")
+    checksum = sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+    saved = read(score_file)
+    if ([r["question_id"] for r in rows] != ids or saved["response_hash"] != checksum
+            or not saved["scores"] or any(len(v) != len(ids) for v in saved["scores"].values())):
+        raise ValueError(f"Legacy responses differ from saved scores: {folder}")
+    print(f"Retaining {len(ids)} scored legacy answers in {folder}. "
+          "Verified against the original intervention file and response hash. "
+          "Per-answer intervention hashes unavailable.", flush=True)
+    return True
 
 
 def folders(run):
