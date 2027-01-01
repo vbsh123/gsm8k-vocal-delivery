@@ -59,7 +59,7 @@ def prepare():
     return spec, inputs, digest(OUT / "protocol.json")
 
 
-def original_sum(style, spec, inputs):
+def original_sum(style, spec, inputs, layer=22):
     """Recover the exact sum, never multiply a rounded direction by its count."""
     import torch
     source = prior.OUT / "ifeval" / style
@@ -74,7 +74,7 @@ def original_sum(style, spec, inputs):
     if (not 0 < count <= 254 or total.dtype != torch.float64 or total.shape != (28, 3584)
             or not total.isfinite().all() or not torch.equal((total / count).float(), saved["vectors"])):
         raise ValueError(f"Invalid 254-prompt sum for {style}")
-    return total[22].clone(), count
+    return total[layer].clone(), count
 
 
 def clip(q, style, inputs, new):
@@ -82,18 +82,22 @@ def clip(q, style, inputs, new):
     return prior.old.checked_input(root, inputs[q, "", style])
 
 
-def direction(model, sampler, style, spec, inputs, token):
+def direction(model, sampler, style, spec, inputs, token, *, out=None):
     import torch
-    total, count = original_sum(style, spec, inputs)
-    path = OUT / style / "direction.pt"
-    metadata = dict(protocol=token, style=style, layer=22, fit=spec["fit"], initial_count=count)
+    layer = spec.get("layer", 22)
+    root = OUT if out is None else out
+    if layer not in (22, 26) or (layer == 26 and root == OUT):
+        raise ValueError("Use a separate directory for the L26 fit")
+    total, count = original_sum(style, spec, inputs, layer)
+    path = root / style / "direction.pt"
+    metadata = dict(protocol=token, style=style, layer=layer, fit=spec["fit"], initial_count=count)
     for q in spec["fit"][254:]:
-        pair = OUT / style / "fit" / (q + ".pt")
+        pair = root / style / "fit" / (q + ".pt")
         if not pair.exists():
             clips = [clip(q, s, inputs, {q}) for s in ("neutral", style)]
             row, delta = prior.sweep.collect(model, sampler, clips)
             save_tensor(pair, dict(protocol=token, style=style, question=q, trace=row,
-                                   delta=None if delta is None else delta[22].clone()))
+                                   delta=None if delta is None else delta[layer].clone()))
         data = prior.sweep.overnight.tensor(pair)
         if (data["protocol"], data["style"], data["question"]) != (token, style, q):
             raise ValueError(f"Incompatible fit pair {pair}")
@@ -104,7 +108,7 @@ def direction(model, sampler, style, spec, inputs, token):
             count += 1
     vector = (total / count).float()
     if not vector.isfinite().all() or not vector.any():
-        raise ValueError("Invalid L22 vector")
+        raise ValueError(f"Invalid L{layer} vector")
     metadata["count"] = count
     if path.exists():
         saved = prior.sweep.overnight.tensor(path)
@@ -120,9 +124,10 @@ def answer_path(style, q):
     return OUT / style / "answers" / (q + ".json")
 
 
-def stamp(style, token):
+def stamp(style, token, *, out=None):
+    root = OUT if out is None else out
     return dict(protocol=token, style=style, vector=None if style == "neutral" else
-                digest(OUT / style / "direction.pt"))
+                digest(root / style / "direction.pt"))
 
 
 def check_answer(path, q, expected):
@@ -160,15 +165,17 @@ def generate():
             subprocess.run([extra.GRADE, "-u", "-m", MODULE, "score", "--style", style], check=True)
 
 
-def score(style):
-    spec = read(OUT / "protocol.json")
-    token = digest(OUT / "protocol.json")
+def score(style, *, out=None):
+    root = OUT if out is None else out
+    spec = read(root / "protocol.json")
+    token = digest(root / "protocol.json")
     release = extra.OUT / "release"
     bank = ifeval.examples(release)
     rows = []
     for label in ("neutral", style):
-        settings = stamp(label, token)
-        rows.extend(check_answer(answer_path(label, q), q, settings) for q in spec["test"])
+        settings = stamp(label, token, out=root)
+        rows.extend(check_answer(root / label / "answers" / (q + ".json"), q, settings)
+                    for q in spec["test"])
     scores = ifeval.score(release, bank, rows)
     n = len(spec["test"])
     pairs = list(zip(scores[:n], scores[n:], strict=True))
@@ -176,9 +183,10 @@ def score(style):
     for name in METRICS:
         values = [(a[name], b[name]) for a, b in pairs]
         results[name] = paired(values) if name.endswith("_prompt") else paired_instructions(values)
-    write_json(OUT / style / "paired.json", dict(settings=settings, results=results,
+    write_json(root / style / "paired.json", dict(settings=settings, results=results,
                scores={q: dict(neutral=a, edited=b) for q, (a,b) in zip(spec["test"], pairs, strict=True)}))
-    summary()
+    if root == OUT:
+        summary()
 
 
 def summary():
