@@ -38,22 +38,28 @@ MODEL = dict(model="diffa", decoder="fast_dllm", budget=1024, steps=128, block_l
                  "openai/whisper-large-v3": "06f233fe06e710322aca913c1bc4249a0d71fce1"})
 
 
-def prepare():
+def sample(run):
     package = "instruction_following_eval"
     for name, expected in ifeval.CHECKSUMS.items():
-        dest = OUT / "release" / package / name
-        for cache in (ROOT/"outputs/kimi-spoken-ifeval-remaining33/release",
+        dest = run / "release" / package / name
+        for cache in (ROOT/"outputs/kimi-written-ifeval-508/release",
+                      ROOT/"outputs/kimi-spoken-ifeval-remaining33/release",
                       ROOT/"outputs/v2/kimi-spoken-2048/ifeval/release",
                       MIX/"outputs/diffa-mix-1024/release/ifeval", ROOT/"external/ifeval"):
             src = cache / package / name
             if not dest.exists() and src.is_file() and digest(src) == expected:
                 atomic_bytes(dest, src.read_bytes())
                 break
-    bank = ifeval.examples(OUT / "release")
+    bank = ifeval.examples(run / "release")
     ids = random.Random(42).sample(sorted(bank), 100)
     signature = json.dumps([(q, bank[q]["prompt"]) for q in ids]).encode()
     if len(bank) != 541 or sha256(signature).hexdigest() != PROMPTS:
         raise ValueError("Unexpected IFEval questions")
+    return bank, ids
+
+
+def prepare():
+    bank, ids = sample(OUT)
     for style, checksum in WAV.items():
         path = OUT / "audio" / (style + ".wav")
         if not path.exists():
@@ -91,9 +97,9 @@ def environment():
     return env
 
 
-def check_weights(revisions):
+def check_weights(revisions, hub=None):
     for model, rev in MODEL["checkpoint"].items():
-        folder = HUB / ("models--" + model.replace("/", "--"))
+        folder = (hub or HUB) / ("models--" + model.replace("/", "--"))
         ref = folder / "refs/main"
         revision = revisions.get(model) or (ref.read_text().strip() if ref.exists() else None)
         snapshot = folder / "snapshots" / rev
