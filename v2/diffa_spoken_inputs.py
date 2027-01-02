@@ -100,6 +100,18 @@ def audio_folder(task):
     return folder
 
 
+def math_clip_ids(bank, styles):
+    """Reproduce the original spoken v2 clip keys for archives of the audio directory."""
+    from .azure import azure_ssml
+    pairs = {}
+    for q, item in bank.items():
+        for style in styles:
+            ssml = azure_ssml(mathif.prompt(item), style, kimi_spoken.VOICE, kimi_spoken.DEGREE)
+            key = sha256(json.dumps([q, ssml]).encode()).hexdigest()
+            pairs[key] = (q, style)
+    return pairs
+
+
 def math_audio(plan, extra=False):
     folder = audio_folder("mathif")
     styles = STYLES[2:] if extra else STYLES[:2]
@@ -109,6 +121,7 @@ def math_audio(plan, extra=False):
                for k in wanted.values()):
         name = MORE if extra else MATH
         seen = set()
+        clip_ids = None
         with tarfile.open(archive(name), "r|gz", bufsize=1024*1024) as z:
             for item in z:
                 if not item.isfile():
@@ -123,7 +136,11 @@ def math_audio(plan, extra=False):
                 if not item.name.endswith(".wav"):
                     continue
                 raw = z.extractfile(item).read()
-                if extra:
+                if extra and Path(item.name).parent.name == "audio":
+                    if clip_ids is None:
+                        clip_ids = math_clip_ids(plan["bank"], styles)
+                    pair = clip_ids.get(Path(item.name).stem)
+                elif extra:
                     pair = tuple(item.name[:-4].rsplit("/", 1))
                 else:
                     # The source order is archived with the original bank. Check each hash too.

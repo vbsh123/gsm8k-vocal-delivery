@@ -63,6 +63,26 @@ class SpokenQueue(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "1260"):
             media.math_audio(dict(records=records), extra=True)
 
+    def test_original_mathif_audio_directory_archive(self):
+        media.RAM.mkdir()
+        q = "aime_double/aime-double-0"
+        bank = {q: media.source("mathif")["bank"][q]}
+        key = "a0f53529200187b6fb136e58ba71c96bd398bbfefb0d1ba3f90aa8b7f7c370ae"
+        self.assertEqual(media.math_clip_ids(bank, ["happy"]), {key: (q, "happy")})
+        plan = dict(bank=bank, records=[dict(question_id=q, style="happy", clip="target")])
+        data = b"original audio"
+        path = self.root/"source.wav"
+        path.write_bytes(data)
+        with tarfile.open(media.RAM/media.MORE, "w:gz") as tar:
+            tar.add(path, arcname="audio/" + key + ".wav")
+            tar.add(path, arcname="audio/" + key + ".json")
+        with patch.object(media, "check_extra") as verify:
+            media.math_audio(plan, extra=True)
+            verify.assert_called_once_with([[q, "happy", sha256(data).hexdigest()]])
+        self.assertEqual((self.out/"mathif/audio/target.wav").read_bytes(), data)
+        with self.assertRaisesRegex(ValueError, "1260"):
+            media.math_audio(plan, extra=True)
+
     def test_generate_wait_resume_score_and_verify(self):
         import torch
         run = self.out / "mathif"
