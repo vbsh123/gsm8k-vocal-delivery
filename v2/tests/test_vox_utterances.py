@@ -25,3 +25,15 @@ class Utterances(unittest.TestCase):
              v.lock(Path(tmp)/"worker.lock"), patch.object(v.subprocess,"Popen") as spawn:
             v.start()
             spawn.assert_not_called()
+
+    def test_pinned_snapshots_without_main_ref(self):
+        with TemporaryDirectory() as tmp:
+            for model, rev in v.pilot.MODEL["checkpoint"].items():
+                snap = Path(tmp)/("models--"+model.replace("/", "--"))/"snapshots"/rev
+                snap.mkdir(parents=True)
+                (snap/"config.json").write_text("{}")
+                (snap/"pytorch_model.bin").write_bytes(b"weights")
+            v.check_hub(Path(tmp))
+            (snap/"pytorch_model.bin").unlink()
+            with self.assertRaisesRegex(ValueError, "Missing weights"):
+                v.check_hub(Path(tmp))

@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tarfile
+from unittest.mock import patch
 
 from . import azure, davis_ifeval as pilot, evaluation, experiment, recordings
 from .benchmarks import ifeval
@@ -72,17 +73,22 @@ def summary():
         print("Download", ARCHIVE)
 
 
+def check_hub(hub):
+    # The previous Vox transfers requested exact revisions. Its offline cache
+    # therefore contains snapshots but need not have a mutable refs/main.
+    pilot.check_weights(pilot.MODEL["checkpoint"], hub)
+
+
 def worker():
     import nltk
     from src.modeling_DIFFA import DIFFAModel
     from src.fast_dllm.model.modeling_llada import LLaDAModelLM
     from peft import get_peft_model
-    from .diffa import model_revisions
 
     for hub in (Path("/dev/shm/diffa-mix/hub"), pilot.HUB, Path("/dev/shm/diffa1/hub"),
                 ROOT.parent/".hf_home/hub"):
         try:
-            pilot.check_weights(model_revisions(), hub)
+            check_hub(hub)
         except ValueError as error:
             print(error)
             continue
@@ -91,6 +97,7 @@ def worker():
         raise FileNotFoundError("Missing complete DIFFA cache on Vox")
     # A fresh interpreter must see this hub before importing transformers.
     os.environ.update(HF_HOME=str(hub.parent), HF_HUB_CACHE=str(hub), HUGGINGFACE_HUB_CACHE=str(hub))
+    print("Verified DIFFA-2, LLaDA and Whisper in", hub)
     nltk.word_tokenize("Test.")
     for name, text in WORDS.items():
         run = OUT/name
@@ -141,7 +148,8 @@ if __name__ == "__main__":
     if args.action == "run":
         run = OUT/args.name
         plan = prepare(run, WORDS[args.name])
-        experiment.generate(run, plan)
+        with patch("v2.diffa.model_revisions", return_value=pilot.MODEL["checkpoint"]):
+            experiment.generate(run, plan)
         evaluation.evaluate(run, plan, ifeval)
     else:
         dict(start=start, summary=summary, worker=worker)[args.action]()
