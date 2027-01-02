@@ -84,3 +84,31 @@ class TestCompletion(unittest.TestCase):
              patch.object(f,"child") as child, self.assertRaises(TimeoutError):
             f.worker("kimi")
         child.assert_not_called()
+
+    def test_tracking_resume_retries_only_transient_errors(self):
+        from v2.azure import TransientTTSError
+        with patch.object(f.pair, "prepare_raw", side_effect=[TransientTTSError(), None]) as audio, \
+             patch.object(f.time, "sleep") as sleep:
+            f.recover_tracking_audio()
+            self.assertEqual(audio.call_count, 2)
+            sleep.assert_called_once_with(60)
+        with patch.object(f.pair, "prepare_raw", side_effect=ValueError("bad hash")) as audio:
+            with self.assertRaises(ValueError):
+                f.recover_tracking_audio()
+            audio.assert_called_once_with(f.kr.TRACK)
+
+    def test_tracking_reuses_completed_model_and_waits_for_gpu_leases(self):
+        lease = self.root/"lease"
+        with patch.object(f.pair, "OUT", self.root), patch.object(f.kr, "LEASE", lease), \
+             patch.object(f.pair.prior, "OUT", self.root/"prior"), \
+             patch.object(f, "recover_tracking_audio"), patch.object(f,"archive"), \
+             patch.object(f, "child"), patch.dict(f.JOBS,diffa=[("kimi","written",f.kr.TRACK)]):
+            f.pair.result("diffa", f.kr.TRACK).touch()
+            def check(*args):
+                for path in (lease, f.pair.prior.OUT/"worker.lock"):
+                    with self.assertRaises(BlockingIOError), lock(path):
+                        self.fail("queue lock not held")
+            with patch.object(f.pair,"child",side_effect=check) as child:
+                f.worker("diffa", recover=True)
+            self.assertEqual([c.args for c in child.call_args_list],
+                             [(p,"kimi",f.kr.TRACK) for p in ("generate","score")])

@@ -178,10 +178,42 @@ def child(role, action, job):
                    cwd=ROOT, env=env, check=True)
 
 
-def worker(role):
+def recover_tracking_audio():
+    """Retry the interrupted raw synthesis, keeping all validated receipts."""
+    from .azure import TransientTTSError
+    for attempt in range(4):
+        try:
+            pair.prepare_raw(kr.TRACK)
+            return
+        except TransientTTSError:
+            if attempt == 3:
+                raise
+            print("Tracking network interruption. Retrying from receipts in one minute.")
+            time.sleep(60)
+
+
+def ensure_tracking():
+    """The old worker remembers its failed audio future, even after audio is repaired."""
+    for model in pair.LAYERS:
+        if not pair.result(model, kr.TRACK).is_file():
+            pair.child("generate", model, kr.TRACK)
+            pair.child("score", model, kr.TRACK)
+
+
+def worker(role, recover=False):
     pending = list(JOBS[role])
     failed = []
     print("Waiting behind existing experiments", role)
+    if recover:
+        if role != "diffa":
+            raise ValueError("Tracking audio lives on original DIFFA")
+        try:
+            recover_tracking_audio()
+        except (OSError, ValueError, RuntimeError) as error:
+            print("Tracking audio incomplete", error)
+            failed.append(("tracking", "audio"))
+            pending = [j for j in pending if j[1:] != ("spoken", kr.TRACK)]
+            recover = False
     if role == "kimi":
         for folder in ("diffa-davis-ifeval-100", "kimi-spoken-IF-L26", "kimi-written-mathif-L22"):
             with lock(ROOT/"outputs"/folder/"worker.lock", wait=True):
@@ -191,6 +223,15 @@ def worker(role):
             if role == "diffa":
                 stack.enter_context(lock(pair.prior.OUT/"worker.lock", wait=True))
             stack.enter_context(lock(kr.LEASE, wait=True))
+            if recover:
+                try:
+                    ensure_tracking()
+                except (OSError, subprocess.CalledProcessError) as error:
+                    print("Tracking held-out run incomplete", error)
+                    failed.append(("tracking", "held-out"))
+                    pending = [j for j in pending if j[1:] != ("spoken", kr.TRACK)
+                               or pair.result(j[0], kr.TRACK).is_file()]
+                recover = False
             job = next((j for j in pending if j[1]=="written" or
                         (source(*j)/"model.json").exists()), None)
             if job:
@@ -211,7 +252,12 @@ def worker(role):
     print("All additional delivery jobs complete", role)
 
 
-def start(role):
+def start(role, recover=False):
+    if recover:
+        if role != "diffa" or not (pair.folder("diffa", kr.TRACK)/"plan.json").is_file():
+            raise ValueError("Expected the existing raw Tracking run on original DIFFA")
+        if not all(os.getenv(k) for k in ("AZURE_SPEECH_KEY", "AZURE_SPEECH_REGION")):
+            raise SystemExit("Set Azure key and region before resuming Tracking")
     needed = [pair.GRADE, kr.BUNDLE, pair.KIMI if role=="diffa" else kr.PYTHON]
     if role == "kimi":
         needed.append(SPOKEN/"gsm8k/plan.json")
@@ -225,7 +271,10 @@ def start(role):
         except BlockingIOError:
             print("Already queued", log.name)
             return
-        proc = subprocess.Popen([sys.executable, "-u", "-m", MODULE, "worker", role],
+        cmd = [sys.executable, "-u", "-m", MODULE, "worker", role]
+        if recover:
+            cmd.append("--recover-tracking")
+        proc = subprocess.Popen(cmd,
                                 cwd=ROOT, pass_fds=(lease.fileno(),), start_new_session=True,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         print("Queued", sum(SIZES[j[2]]*5 for j in JOBS[role]), "including resume. PID", proc.pid, log.name)
@@ -249,8 +298,14 @@ if __name__ == "__main__":
     parser.add_argument("action", choices=("start", "worker", "summary", "generate", "score"))
     parser.add_argument("role", choices=JOBS)
     parser.add_argument("index", type=int, nargs="?")
+    parser.add_argument("--recover-tracking", action="store_true",
+                        help="Original DIFFA only, after the Tracking audio child exited")
     a = parser.parse_args()
+    if a.recover_tracking and (a.role != "diffa" or a.action not in ("start","worker")):
+        parser.error("Tracking recovery requires start diffa")
     if a.action in ("generate", "score"):
         (generate if a.action=="generate" else score)(*JOBS[a.role][a.index])
+    elif a.action=="summary":
+        summary(a.role)
     else:
-        dict(start=start, worker=worker, summary=summary)[a.action](a.role)
+        (start if a.action=="start" else worker)(a.role, a.recover_tracking)
