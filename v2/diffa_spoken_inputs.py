@@ -68,6 +68,15 @@ def pack():
 
 
 def archive(name):
+    # A recovery worker pins individual uploads after checking the complete files.
+    pinned = os.environ.get("DIFFA_VERIFIED_UPLOADS")
+    if pinned:
+        paths = json.loads(pinned)
+        if name in paths:
+            path = Path(paths[name])
+            if path.name != name or not path.is_file():
+                raise MissingAudio(f"Missing verified input {name}")
+            return path
     for root in [RAM, ROOT.parent, ROOT / "outputs", ROOT, RAM / "audio-inbox"]:
         if (root / name).is_file():
             return root / name

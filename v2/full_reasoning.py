@@ -18,6 +18,8 @@ from .utils import ROOT, atomic_bytes, digest, freeze, lock
 
 MODULE = "v2.full_reasoning"
 OUT = ROOT / "outputs/reasoning-extra-delivery"
+if os.environ.get("DIFFA_EXTRA_IN_RAM") == "1":
+    OUT = pair.OUT / "reasoning-extra-delivery"
 SPOKEN = ROOT / "outputs/kimi-spoken-reasoning-L22"
 JOBS = {
     "kimi": [("kimi", "spoken", "gsm8k"),
@@ -142,7 +144,7 @@ def score(model, mode, task):
 
 
 def archive(role):
-    dest = ROOT.parent / f"reasoning-extra-{role}.tar.gz"
+    dest = (OUT.parent if OUT == pair.OUT/"reasoning-extra-delivery" else ROOT.parent) / f"reasoning-extra-{role}.tar.gz"
     temp = dest.with_suffix(".tmp")
     with tarfile.open(temp, "w:gz", compresslevel=1) as tar:
         for job in JOBS[role]:
