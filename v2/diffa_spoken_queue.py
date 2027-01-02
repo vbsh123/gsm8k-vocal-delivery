@@ -78,18 +78,17 @@ def export(task, *, delivery=False, scored=False):
     print("Download" if scored else "Saved answers before scoring", target, flush=True)
 
 
-def score(task):
-    run = OUT / task
+def score_run(task, run, layer):
     plan = read(run / "plan.json")
-    folders = {f"{s}-L31-answer-divergence-all-x1" for s in STYLES}
+    folders = {f"{s}-L{layer}-answer-divergence-all-x1" for s in STYLES}
     if {p.name for p in (run / "steered").iterdir()} != folders:
         raise ValueError("Missing or unexpected intervention")
     for s in STYLES:
-        vector = run / "vectors" / f"{s}-L31-answer-divergence"
+        vector = run / "vectors" / f"{s}-L{layer}-answer-divergence"
         edit = run / "steered" / (vector.name + "-all-x1")
         fit = read(vector / "fit.json")
         expected = dict(vector_sha256=digest(vector / "direction.pt"), source_benchmark=task,
-                        target_ids=sorted(plan["reasoning_split"]["test_ids"]), emotion=s, layer=31,
+                        target_ids=sorted(plan["reasoning_split"]["test_ids"]), emotion=s, layer=layer,
                         group="answer", head=None, strength=1, schedule="all", method="divergence")
         if (read(edit / "intervention.json") != expected or
                 fit["plan_sha256"] != digest(run / "plan.json") or
@@ -107,6 +106,10 @@ def score(task):
             return [{k: data[k][i]["correct"] for k in ("strict-match", "flexible-extract")}
                     for i in range(len(rows))]
     evaluation.evaluate(run, plan, bench, scorer=scorer)
+
+
+def score(task):
+    score_run(task, OUT / task, 31)
     export(task, scored=True)
 
 

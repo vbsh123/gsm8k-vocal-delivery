@@ -29,7 +29,7 @@ def add(archive, name, data):
     archive.addfile(info, io.BytesIO(data))
 
 
-def backup(root, output):
+def backup(root, output, *, gsm_only=False):
     if output.exists():
         raise FileExistsError(output)
     print("Waiting for the spoken reasoning worker", flush=True)
@@ -37,6 +37,8 @@ def backup(root, output):
         fcntl.flock(lock, fcntl.LOCK_SH)
         plans = {}
         for task, expected in EXPECTED.items():
+            if gsm_only and task != "gsm8k":
+                continue
             plans[task] = (root / task / "plan.json").read_bytes()
             plan = json.loads(plans[task])
             if (plan["benchmark"] != task or plan["placement"] != "spoken"
@@ -75,6 +77,8 @@ def backup(root, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("outputs/kimi-spoken-reasoning-L22"))
-    parser.add_argument("--output", type=Path, default=Path("/dev/shm/kimi-audio.tar.gz"))
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--gsm-only", action="store_true")
     args = parser.parse_args()
-    backup(args.root, args.output)
+    name = "kimi-gsm8k-audio.tar.gz" if args.gsm_only else "kimi-audio.tar.gz"
+    backup(args.root, args.output or Path("/dev/shm")/name, gsm_only=args.gsm_only)

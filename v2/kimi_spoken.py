@@ -43,13 +43,14 @@ def transcript(task, question):
     raise ValueError("No verified spoken protocol for " + task)
 
 
-def inputs(task, bank, instruction, ids, styles):
+def inputs(task, bank, instruction, ids, styles, *, raw=False):
     if task not in TASKS or instruction.count("problem below.") != 1:
         raise ValueError("Unsupported spoken task or instruction")
     prompt = instruction.replace("problem below.", "problem in the audio.")
     requests, records = {}, []
     for q in ids:
-        text = transcript(task, bank[q]["question"])
+        question = bank[q]["question"]
+        text = question if raw else transcript(task, question)
         for style in styles:
             ssml = azure.azure_ssml(text, style, VOICE, DEGREE)
             key = sha256(json.dumps([q, ssml]).encode()).hexdigest()

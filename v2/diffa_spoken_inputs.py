@@ -68,7 +68,7 @@ def pack():
 
 
 def archive(name):
-    for root in [RAM, ROOT.parent, ROOT / "outputs"]:
+    for root in [RAM, ROOT.parent, ROOT / "outputs", ROOT, RAM / "audio-inbox"]:
         if (root / name).is_file():
             return root / name
     raise MissingAudio(f"Supply {RAM / name}")
@@ -257,10 +257,8 @@ def prepare_if(task):
     return plan
 
 
-def prepare_reasoning(task):
+def reasoning_plan(task, run, *, raw=False):
     from .benchmarks.written import half_split
-    run = BASE / task
-    folder = audio_folder(task)
     # The original DIFFA machine may already have the verified BBH release.
     if task in reasoning.CHOICES:
         module = import_module("v2.benchmarks." + task)
@@ -273,18 +271,25 @@ def prepare_reasoning(task):
                     atomic_bytes(run / "release" / name, src.read_bytes())
     with ZipFile(reasoning.BUNDLE) as z:
         bank, prompt, fit, test = reasoning.inputs(task, z, run / "release")
-    if (fit, test) != half_split(bank):
+    if (fit, test) != half_split(bank) or any("answer" in bank[q] for q in fit):
         raise ValueError("Unexpected reasoning split")
-    media = kimi_spoken.inputs(task, bank, prompt, fit + test, STYLES)
+    media = kimi_spoken.inputs(task, bank, prompt, fit + test, STYLES, raw=raw)
     plan = dict(benchmark=task, model="diffa", budget=512, seed=42, styles=STYLES, bank=bank,
                 reasoning_split=dict(collection_ids=fit, test_ids=test),
                 layer=31, strength=1, method="divergence", schedule="all", **media)
+    return plan
+
+
+def prepare_reasoning(task, *, archive_name="kimi-audio.tar.gz"):
+    run = BASE / task
+    folder = audio_folder(task)
+    plan = reasoning_plan(task, run)
     # The Kimi backup contains WAV hashes and request metadata, never pickled objects.
     prefix = task + "/audio/"
     seen = {}
     loaded = set()
     verified = False
-    with tarfile.open(archive("kimi-audio.tar.gz"), "r|gz", bufsize=1024*1024) as tar:
+    with tarfile.open(archive(archive_name), "r|gz", bufsize=1024*1024) as tar:
         for item in tar:
             if not item.isfile():
                 continue
@@ -296,7 +301,7 @@ def prepare_reasoning(task):
             if not item.name.startswith(prefix):
                 continue
             key = Path(item.name).stem
-            if key not in media["requests"]:
+            if key not in plan["requests"]:
                 raise ValueError("Unexpected audio key")
             if item.name == prefix + key + ".json":
                 rec = json.load(tar.extractfile(item))
@@ -308,7 +313,7 @@ def prepare_reasoning(task):
                     raise ValueError("Missing WAV receipt or duplicate input")
                 store(folder, key, tar.extractfile(item).read(), seen[key])
                 loaded.add(key)
-    if not verified or seen.keys() != media["requests"].keys() or loaded != seen.keys():
+    if not verified or seen.keys() != plan["requests"].keys() or loaded != seen.keys():
         raise ValueError("Incomplete Kimi reasoning recordings")
     freeze(run / "plan.json", plan)
     return plan

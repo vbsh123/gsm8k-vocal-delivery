@@ -56,3 +56,9 @@ class BackupTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "1 missing, 1 unexpected"):
             audio.backup(self.root, self.output)
         self.assertFalse(self.output.exists())
+
+    def test_gsm_only_never_reads_other_tasks(self):
+        with patch.dict(audio.EXPECTED, bbh_multistep=1250):
+            audio.backup(self.root, self.output, gsm_only=True)
+        with tarfile.open(self.output) as archive:
+            self.assertTrue(all(n.startswith("gsm8k/") for n in archive.getnames()))
