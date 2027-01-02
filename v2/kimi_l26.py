@@ -172,12 +172,12 @@ def handoff(pid):
             os.close(fd)
 
 
-def run(pid):
+def run(pid, *, resume_written=False):
     import torch
     cohorts = prepare()
     interrupted = handoff(pid)
     with lock(full.extra.LEASE, wait=True):
-        if interrupted:
+        if interrupted or resume_written:
             # Wait for the old supervisor to exit, then restart behind this lease.
             with lock(written.OUT / "worker.lock", wait=True):
                 pass
@@ -201,7 +201,7 @@ def run(pid):
     export()
 
 
-def start(pid):
+def start(pid, *, resume_written=False):
     OUT.mkdir(parents=True, exist_ok=True)
     with (OUT / "worker.lock").open("a") as lease, (OUT / "run.log").open("a") as log:
         try:
@@ -218,6 +218,8 @@ def start(pid):
         env["NLTK_DATA"] = os.pathsep.join([str(ROOT/"outputs/qwen25-spoken-ifeval-1024-reverse-dev128/nltk"),
                                             str(full.extra.OUT/"nltk"), env.get("NLTK_DATA", "")])
         cmd = [full.extra.KIMI, "-u", "-m", MODULE, "run"]
+        if resume_written:
+            cmd.append("--resume-written")
         if pid is not None:
             cmd.extend(["--preempt-written", str(pid)])
         p = subprocess.Popen(cmd, cwd=ROOT, env=env, start_new_session=True,
@@ -230,6 +232,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("start", "run", "score", "summary"))
     parser.add_argument("--preempt-written", type=int)
+    parser.add_argument("--resume-written", action="store_true")
     parser.add_argument("--task", choices=SOURCE)
     parser.add_argument("--style", choices=STYLES)
     args = parser.parse_args()
@@ -240,4 +243,4 @@ if __name__ == "__main__":
     elif args.action == "summary":
         summary()
     else:
-        (start if args.action == "start" else run)(args.preempt_written)
+        (start if args.action == "start" else run)(args.preempt_written, resume_written=args.resume_written)
